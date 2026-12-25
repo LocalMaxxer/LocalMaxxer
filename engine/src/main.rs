@@ -509,6 +509,8 @@ fn handle(msg: Json, state: &Shared) {
                 if cfg.pc {
                     cfg.video = false;
                     cfg.bypass = true;
+                } else {
+                    cfg.mcp = a.get("mcp").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(tools::McpTool::parse).collect()).unwrap_or_default();
                 }
                 if let Some(r) = a.get("research") {
                     cfg.web_max = r.num_of("lookups").map(|v| v.clamp(1.0, 100.0) as usize).unwrap_or(cfg.web_max);
@@ -516,7 +518,7 @@ fn handle(msg: Json, state: &Shared) {
                 }
                 cfg
             });
-            let agent = agent.filter(|c| c.video || c.pc || tools::wants_tools(&messages));
+            let agent = agent.filter(|c| c.video || c.pc || !c.mcp.is_empty() || tools::wants_tools(&messages));
             match agent {
                 Some(cfg) => {
                     let (tx, rx) = std::sync::mpsc::channel();

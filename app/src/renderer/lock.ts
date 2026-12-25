@@ -102,7 +102,7 @@ export function lockScreen(root: HTMLElement, max: number, fails: number): Promi
   });
 }
 
-function modal(content: HTMLElement, onClose: () => void): { close(): void } {
+export function modal(content: HTMLElement, onClose: () => void): { close(): void } {
   const back = h('div', { class: 'modal-back' }, h('div', { class: 'modal' }, h('button', { class: 'modal-x', type: 'button', 'aria-label': 'Close', onclick: () => close() }, icon('close', 15)), content));
   const close = () => {
     back.remove();

@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld('lmx', {
   setTheme: (colors: unknown): Promise<boolean> => ipcRenderer.invoke('lmx:theme', colors),
   copy: (text: string): Promise<boolean> => ipcRenderer.invoke('lmx:copy', text),
   agentSettings: (patch?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:agentSettings', patch ?? null),
+  mcp: (req: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:mcp', req),
   chooseWorkspace: (): Promise<string | null> => ipcRenderer.invoke('lmx:chooseWorkspace'),
   perf: (patch?: unknown): Promise<{ maxSpeed: boolean } | null> => ipcRenderer.invoke('lmx:perf', patch ?? null),
   showAgentBrowser: (): Promise<boolean> => ipcRenderer.invoke('lmx:showAgentBrowser'),

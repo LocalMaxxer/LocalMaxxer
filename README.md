@@ -465,6 +465,9 @@ Yes. Gaming laptops with an 8 GB GPU, like the RTX 4060 Laptop, one of the most 
 ### Can A Local AI Search The Web And Do Research?
 Yes. Turn on Tools and Qwen 4 searches DuckDuckGo, Bing or Brave, opens the best results in a built-in browser, and answers with sources. Choose how far it digs in Settings: **Quick** (up to 4 lookups), **Balanced** (8) or **Deep** (16). A simple fact usually takes under a minute on an 8 GB GPU. The searches go straight from your PC to the search engine, with no middleman.
 
+### Does LocalMaxxer Support MCP Servers?
+Yes, servers that run on your PC (stdio). Open Settings > Tools > **Add server** and paste the server's `mcpServers` JSON or its start command. The AI asks before every action of a server until you turn on **Run without asking** for it. Servers behind a web address are not supported yet. A server is a separate program: what it sends over the internet is up to that server.
+
 ### What Is PC Maxxer?
 PC Maxxer is computer use built into LocalMaxxer, inspired by ChatGPT Skydive. Tell Qwen 4 what you want by voice or text, and it opens apps, clicks, types and fills things in on your PC while you watch. Turn on **PC Maxxer (Text)** in any chat, or click **PC Maxxer (Voice)** in the top bar and just talk. It runs fully on your PC, with no account and no usage limit.
 

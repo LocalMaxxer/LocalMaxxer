@@ -10,6 +10,7 @@ import { DocResult, readDoc, writeDoc } from './docs';
 import { Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
+import { McpHub } from './mcp';
 import { PcOverlay } from './pcOverlay';
 import { Vault, runPendingWipe, scheduleWipe, validPin } from './vault';
 import { VideoMaker, VideoToolResult } from './video';
@@ -144,6 +145,8 @@ async function repoInfo(repo: string, model: string) {
   return out;
 }
 const agentBrowser = new AgentBrowser((s) => toUI({ type: 'browser_state', ...s }));
+const mcp = new McpHub(() => path.join(app.getPath('userData'), 'mcp.json'), () => toUI({ type: 'mcp_state' }));
+let mcpDropped = 0;
 const vault = new Vault(() => app.getPath('userData'));
 const videoMaker = new VideoMaker(UI_ROOT, () => path.join(app.getPath('userData'), 'video-thumbs'), path.join(__dirname, 'videoPreload.js'));
 videoMaker.speaker = (voice, lines, files) => speak(voice, lines, files);
@@ -238,6 +241,7 @@ async function panic(): Promise<string[]> {
   vault.lock();
   engine?.stop();
   engine = null;
+  mcp.stopAll();
   agentBrowser.close();
   for (const s of [session.defaultSession, session.fromPartition('persist:lmx-agent')]) {
     await Promise.allSettled([s.clearStorageData(), s.clearCache()]);
@@ -273,6 +277,11 @@ function defaultWorkspace(): string {
   } catch {
   }
   return dir;
+}
+
+async function runMcpTool(m: { id: string; call: string; name: string; args?: Record<string, string> }): Promise<void> {
+  const r = await mcp.call(m.id, m.name, m.args ?? {});
+  engine?.send({ type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, added: 0, removed: 0 });
 }
 
 async function runBrowserTool(m: { id: string; call: string; name: string; args?: Record<string, string>; workspace?: string; resolved?: string; focus?: string }): Promise<void> {
@@ -444,7 +453,7 @@ function startEngine(): void {
       pcOverlay.onEngine(m);
       if (hidden) return;
     }
-    if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
+    if (m && m.type === 'tool_exec') void (m.kind === 'mcp' ? runMcpTool(m) : m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
     if (m && m.type === 'image_done' && typeof m.path === 'string') {
       void finishImage(m).then(() => toUI(m));
       return;
@@ -515,6 +524,7 @@ if (!gotLock) {
   app.whenReady().then(() => {
     settings = loadSettings();
     agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
+    mcp.load();
     protocol.handle('lmx', serveUI);
     videoMaker.init();
     ipcMain.handle('lmx:mediaUrl', (e, p: unknown) => (fromOurUI(e.senderFrame?.url) && typeof p === 'string' ? videoMaker.mediaUrl(ORIGIN, p) : null));
@@ -601,13 +611,23 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         delete im.edit_of;
       }
       if (type === 'generate') {
-        const g = msg as { id?: unknown; agent?: { pc?: unknown } };
+        const g = msg as { id?: unknown; context?: unknown; agent?: { pc?: unknown; video?: unknown; unattended?: unknown; mcp?: unknown } };
         if (g.agent?.pc === true && typeof g.id === 'string') {
           const ok = engine?.send(msg) ?? false;
           if (ok) pcOverlay.start(g.id);
           return ok;
         }
+        if (g.agent) {
+          delete g.agent.mcp;
+          if (g.agent.video !== true) {
+            const { tools, dropped } = mcp.forEngine(Number(g.context) || 32768, g.agent.unattended === true);
+            if (tools.length) g.agent.mcp = tools;
+            if (dropped && dropped !== mcpDropped) toUI({ type: 'mcp_dropped', count: dropped });
+            mcpDropped = dropped;
+          }
+        }
       }
+      if (type === 'cancel') mcp.cancel(String((msg as { id?: unknown }).id));
       if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
       return engine?.send(msg) ?? false;
     });
@@ -710,6 +730,23 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       }
       agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
       return { browser: settings.agentBrowser ?? 'hidden', search: settings.agentSearch ?? 'duckduckgo', workspace: settings.agentWorkspace ?? defaultWorkspace() };
+    });
+
+    ipcMain.handle('lmx:mcp', (e, req: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return null;
+      const r = req as Record<string, unknown>;
+      const name = typeof r.name === 'string' ? r.name : '';
+      try {
+        if (r.action === 'add') return typeof r.text === 'string' && r.text.length < 200_000 ? mcp.add(r.text) : { ok: false, error: 'This configuration is too long.' };
+        if (r.action === 'config') return { ok: true, config: mcp.config(name) };
+        if (r.action === 'remove') mcp.remove(name);
+        else if (r.action === 'set') mcp.set(name, r);
+        else if (r.action === 'restart') mcp.restart(name);
+        else if (r.action !== 'list') return null;
+        return { ok: true, servers: mcp.list() };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
     });
 
     ipcMain.handle('lmx:perf', (e, patch: unknown) => {
@@ -996,6 +1033,9 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     agentBrowser.close();
     engine?.stop();
   });
-  app.on('will-quit', () => engine?.killNow());
+  app.on('will-quit', () => {
+    engine?.killNow();
+    mcp.stopAll();
+  });
   app.on('window-all-closed', () => app.quit());
 }
