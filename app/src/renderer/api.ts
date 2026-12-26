@@ -135,6 +135,7 @@ export interface DlState {
   custom?: string;
   context?: number;
   loops?: LoopSettings;
+  tools?: boolean;
   variant: string;
   label: string;
   note: string;

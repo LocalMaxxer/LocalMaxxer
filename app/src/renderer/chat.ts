@@ -205,7 +205,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let effort: Effort = store.load<Effort>('effort', store.load<boolean>('thinking', false) ? 'high' : 'off');
   let toolsOn = false;
   const chatTools = (): boolean => current?.tools ?? toolsOn;
-  let permMode = store.load<'bypass' | 'ask'>('permMode', 'bypass');
+  const permissions = (id = '') => store.load<'bypass' | 'ask'>('permMode', /^(hf|local)-/.test(id) ? 'ask' : 'bypass');
   const RESEARCH = { quick: { lookups: 4, secs: 90 }, balanced: { lookups: 8, secs: 240 }, deep: { lookups: 16, secs: 600 } };
   const THINK = { short: 1000, medium: 3000, long: 12000, none: 0 };
   type Research = keyof typeof RESEARCH;
@@ -278,7 +278,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let gpuOff: string | null = null;
   const hello = greeting();
 
-  const models = () => ctx.plan.models.concat(ggufModels());
+  const models = () => ctx.plan.models.concat(ggufModels(variantOf));
   const installed = (id: string) => /^(hf|local)-/.test(id) ? variantsOf(id).some((v) => v.status === 'done') : downloaded.has(id);
   const pickedModel = () => models().find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
   const canVideo = (m: ModelRec | null | undefined): boolean => !!m && /^qwen/i.test(m.id) && m.tools !== false;
@@ -335,12 +335,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return `Video settings the user picked in the app (follow them unless their message says otherwise): ${parts.join(' ')}`;
   };
 
-  const variantOf = (id: string) => {
+  function variantOf(id: string) {
     const pick = store.load<string | null>(`variant.${id}`, null);
     if (!/^(hf|local)-/.test(id)) return pick ?? ctx.plan.models.find((x) => x.id === id)?.plan?.pack ?? null;
     const ready = variantsOf(id).filter((v) => v.status === 'done');
     return ready.find((v) => v.variant === pick)?.variant ?? ready[0]?.variant ?? null;
-  };
+  }
   const doryFor = (id: string) => variantsOf(id).find((v) => v.loops?.arch === 'dory2' && v.variant === variantOf(id));
   const effortFor = (v?: DlState): Effort => v?.loops ? v.loops.budget ? 'high' : 'off' : effort;
   const isDeep = (id: string | undefined): boolean => /^deepseek/i.test(id ?? '');
@@ -581,14 +581,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }],
         })
       : null;
+    const permMode = permissions(m?.id);
     const permPop = tOn
       ? iconPop({
           icon: permMode === 'bypass' ? 'unlock' : 'shield', tip: permMode === 'bypass' ? 'Permissions: Bypass' : 'Permissions: Ask first', on: permMode === 'ask', width: 300,
           sections: () => [{
             title: 'Permissions',
             items: [
-              { label: 'Ask first', sub: 'The AI asks before editing files, running commands or typing into web pages.', icon: 'shield', checked: permMode === 'ask', onClick: () => { permMode = 'ask'; store.save('permMode', permMode); renderControls(); } },
-              { label: 'Bypass permissions', sub: 'The AI acts without asking. File uploads still ask.', icon: 'unlock', checked: permMode === 'bypass', onClick: () => { permMode = 'bypass'; store.save('permMode', permMode); renderControls(); } },
+              { label: 'Ask first', sub: 'The AI asks before editing files, running commands or typing into web pages.', icon: 'shield', checked: permMode === 'ask', onClick: () => { store.save('permMode', 'ask'); renderControls(); } },
+              { label: 'Bypass permissions', sub: 'The AI acts without asking. File uploads still ask.', icon: 'unlock', checked: permMode === 'bypass', onClick: () => { store.save('permMode', 'bypass'); renderControls(); } },
             ],
           }],
         })
@@ -2634,11 +2635,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function historyFor(chat: Chat, upTo = chat.messages.length): EngineMsg[] {
     const from = chat.summary ? chat.summaryUpTo ?? 0 : 0;
     const out: EngineMsg[] = [];
-    if (chat.summary) out.push({ role: 'system', content: summaryNote(chat.summary, chat.summaryAsk, chat.tools ?? toolsOn) }, ...(chat.summaryKeep ?? []));
+    const tools = (chat.tools ?? toolsOn) && model()?.tools !== false;
+    if (chat.summary) out.push({ role: 'system', content: summaryNote(chat.summary, chat.summaryAsk, tools) }, ...(chat.summaryKeep ?? []));
     for (const x of chat.messages.slice(from, upTo)) {
       if (x.role === 'assistant' && x.agent && x.steps?.length) out.push(...agentHistory(x.steps, x.text, x.notes));
       else if (x.role === 'user' && x.files?.length) {
-        const fm = forModel(x.text, x.files, sees(), chat.tools ?? toolsOn);
+        const fm = forModel(x.text, x.files, sees(), tools);
         out.push(fm.images.length ? { role: 'user', content: fm.content, images: fm.images } : { role: 'user', content: fm.content });
       } else if (x.text || x.role === 'user') out.push({ role: x.role, content: x.text });
     }
@@ -2663,7 +2665,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return {
       type: 'generate', id, chat: chat.id, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effortFor(doryFor(m.id)), model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
       think_limit: THINK[thinkLimit()], plain: !useTools, ...(opts.wrap ? { summary: true, max_tokens: 500 } : {}),
-      agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: (opts.perm ?? permMode) === 'bypass', research: RESEARCH[research()], video: !!chat.video, skills: opts.skill?.dirs ?? [], used } : undefined,
+      agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: (opts.perm ?? permissions(m.id)) === 'bypass', research: RESEARCH[research()], video: !!chat.video, skills: opts.skill?.dirs ?? [], used } : undefined,
     };
   }
 
@@ -3085,7 +3087,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function createJob() {
-    const j = newJob(newId('j'), draftFolder, permMode);
+    const j = newJob(newId('j'), draftFolder, permissions());
     jobs.unshift(j);
     saveJobs();
     openJob(j);
@@ -3184,7 +3186,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function jobModel(kind: string): ModelRec | null {
     const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && downloaded.has(x.id) && (kind !== 'video' || canVideo(x));
     const cur = pickedModel();
-    if (usable(cur)) return cur;
+    if (usable(cur) && !/^(hf|local)-/.test(cur.id)) return cur;
     const all = ctx.plan.models.filter(usable);
     return all.find((x) => /qwen/i.test(x.id)) ?? all[0] ?? null;
   }
@@ -3920,7 +3922,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   renderAll();
   let custom = '';
   watch(appEl, () => {
-    const key = ggufModels().flatMap((m) => variantsOf(m.id).map((v) => `${m.id}/${v.variant}/${v.status}/${v.loops?.arch}`)).join(',');
+    const key = ggufModels().flatMap((m) => variantsOf(m.id).map((v) => `${m.id}/${v.variant}/${v.status}/${v.loops?.arch}/${v.tools}`)).join(',');
     if (custom === key) return;
     custom = key;
     renderAll();

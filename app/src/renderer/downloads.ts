@@ -47,14 +47,16 @@ export function variantsOf(model: string): DlState[] {
   return items.filter((x) => x.model === model && !x.drafter);
 }
 
-export function ggufModels(): ModelRec[] {
+export function ggufModels(selected?: (model: string) => string | null): ModelRec[] {
   const models = new Map<string, ModelRec>();
   for (const v of items) {
     if (!v.custom || models.has(v.model)) continue;
     const name = v.custom.replace(/-GGUF$/i, '');
     const context = v.context || 8192;
+    const variant = selected?.(v.model);
+    const ready = variantsOf(v.model).find((x) => x.status === 'done' && (!variant || x.variant === variant));
     models.set(v.model, {
-      id: v.model, name, short: name.split('/').pop(), maker: v.custom.split('/')[0], tools: false, vision: false,
+      id: v.model, name, short: name.split('/').pop(), maker: v.custom.split('/')[0], tools: !!ready?.tools, vision: false,
       context: String(context), context_max: context, context_max_model: context, blurb: v.note, released: '', available_in: 'llama.cpp',
       aa_index: null, fits: true, best: false, fastest: false,
     });
