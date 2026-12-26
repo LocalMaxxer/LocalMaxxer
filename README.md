@@ -427,6 +427,14 @@ Extra models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases). In
 
 Use a text chat GGUF supported by your version of llama.cpp. The built-in models keep using the LocalMaxxer engine. Tools, PC Maxxer and video generation stay with the built-in models that support them.
 
+### Dory 2 and looped models
+
+Open **Settings → Models → Hugging Face** and pick [Dory 2](https://huggingface.co/Me-Daniel/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF). Start with **Q4_K_M** (2.7 GB). You need a `llama-server` built with Dory 2 support. Follow [NVIDIA's build instructions](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF#llamacpp) and use **Choose llama-server** to select it.
+
+The [Dory 2 preset](https://www.youtube.com/watch?v=pOXjgLcSyN4) starts at 2 loops, 512 thinking tokens and a separate KV cache for each loop. A loop runs the same block of layers again for each token. Try 1 loop for speed or 4 for harder questions. You can turn thinking off independently, or raise the limit to 4,000 tokens for math. **Last loop only** saves cache memory but can hurt long document answers. On a 4 GB GPU, start with 8K context.
+
+LocalMaxxer reads the GGUF header for both downloaded and local files. **Loops per token** also lets you reduce the number of passes on Nanbeige and variable-loop Inkling 2 models. Changes are saved for that version and take effect on the next load, including through the local API. Dory 2 skips thinking for summaries and when the requested output limit is no larger than the thinking budget.
+
 ## Use LocalMaxxer From Other Apps
 
 Turn on **Settings → Local API → Enable local API server**. The server is off by default. Point an OpenAI-compatible client at `http://127.0.0.1:8317/v1` or change the port before turning it on.
