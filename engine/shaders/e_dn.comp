@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 1u;
+layout(constant_id = 1) const uint KIND = 15u;
+#include "fast.glsl"
+#include "expert.glsl"
+
+layout(push_constant) uniform P {
+    U32 tab;
+    U32 pairs;
+    F32 pw;
+    U128 x;
+    F32 o;
+    U64 grid;
+    uint cols;
+    uint rows;
+    uint most;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 64u + lane;
+    float y[N];
+    [[unroll]] for (uint t = 0u; t < N; t++) y[t] = 0.0;
+    uint nb = p.cols >> 5;
+    if (p.tab.v[7] != 0u) open_book(p.grid);
+    for (uint i = 0u; i < p.most; i++) {
+        uint tb = i * 8u;
+        uint pc = min(p.tab.v[tb + 7u], N);
+        if (pc == 0u) break;
+        uint ps = p.tab.v[tb + 6u];
+        U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
+        float acc[N];
+        [[unroll]] for (uint t = 0u; t < N; t++) acc[t] = 0.0;
+        Span xs[N];
+        for (uint sb = 0u; sb < p.cols >> 8; sb++) {
+            if (((sb * 8u) & (HALF - 1u)) == 0u) {
+                [[unroll]] for (uint t = 0u; t < N; t++) xs[t] = span(p.x, (ps + min(t, pc - 1u)) * ((nb * 10u) >> 2), nb, sb * 8u);
+            }
+            Part d = grab(dw, row, p.cols, sb);
+            [[unroll]] for (uint ib = 0u; ib < 8u; ib++) {
+                uint v[8];
+                float k;
+                float z;
+                read8(d, ib, v, k, z);
+                uint b = sb * 8u + ib;
+                [[unroll]] for (uint t = 0u; t < N; t++) {
+                    if (t < pc) {
+                        uvec4 a;
+                        uvec4 c;
+                        vec2 e;
+                        ask(xs[t], p.x, (ps + t) * ((nb * 10u) >> 2), nb, b, a, c, e);
+                        acc[t] += k * (e.x * float(dot32(v, a, c)) + z * e.y);
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint t = 0u; t < N; t++) {
+            if (t < pc) {
+                uint who = p.pairs.v[ps + t];
+                float w = p.pw.v[ps + t];
+                [[unroll]] for (uint j = 0u; j < N; j++) {
+                    if (j == who) y[j] += w * acc[t];
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < N; t++) p.o.v[t * p.rows + row] = y[t];
+}

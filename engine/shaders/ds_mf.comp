@@ -1,0 +1,58 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 w;
+    F32 x;
+    F32 y;
+    uint rows;
+    uint cols;
+    uint w_stride;
+    uint x_stride;
+    uint y_stride;
+    uint nx;
+} p;
+
+shared vec4 ws[256];
+shared vec4 xs[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 32u;
+    uint h0 = gl_WorkGroupID.y * 16u;
+    uint r = tid & 31u;
+    uint h = (tid >> 5) * 2u;
+    float a0 = 0.0;
+    float a1 = 0.0;
+    for (uint c = 0u; c < p.cols; c += 32u) {
+        {
+            uint wr = r0 + (tid >> 3);
+            uint b = wr * p.w_stride + c + (tid & 7u) * 4u;
+            ws[tid] = wr < p.rows ? vec4(p.w.v[b], p.w.v[b + 1u], p.w.v[b + 2u], p.w.v[b + 3u]) : vec4(0.0);
+        }
+        if (tid < 128u) {
+            uint xr = h0 + (tid >> 3);
+            uint b = xr * p.x_stride + c + (tid & 7u) * 4u;
+            xs[tid] = xr < p.nx ? vec4(p.x.v[b], p.x.v[b + 1u], p.x.v[b + 2u], p.x.v[b + 3u]) : vec4(0.0);
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            vec4 w = ws[r * 8u + k];
+            a0 += dot(w, xs[h * 8u + k]);
+            a1 += dot(w, xs[h * 8u + 8u + k]);
+        }
+        barrier();
+    }
+    if (r0 + r < p.rows) {
+        if (h0 + h < p.nx) p.y.v[(h0 + h) * p.y_stride + r0 + r] = a0;
+        if (h0 + h + 1u < p.nx) p.y.v[(h0 + h + 1u) * p.y_stride + r0 + r] = a1;
+    }
+}

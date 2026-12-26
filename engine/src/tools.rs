@@ -16,12 +16,16 @@ pub struct AgentCfg {
     pub web_secs: u64,
     pub video: bool,
     pub pc: bool,
+    pub used: bool,
     pub session: String,
+    pub skills: Vec<PathBuf>,
+    pub room: usize,
+    pub asked: String,
 }
 
 impl AgentCfg {
     pub fn new(workspace: PathBuf) -> AgentCfg {
-        AgentCfg { workspace, allow: Vec::new(), bypass: false, web_max: 8, web_secs: 240, video: false, pc: false, session: String::new() }
+        AgentCfg { workspace, allow: Vec::new(), bypass: false, web_max: 8, web_secs: 240, video: false, pc: false, used: false, session: String::new(), skills: Vec::new(), room: MODEL_MAX, asked: String::new() }
     }
 }
 
@@ -36,7 +40,7 @@ pub struct ToolOut {
 }
 
 impl ToolOut {
-    fn ok(title: String, model: String, detail: String) -> ToolOut {
+    pub fn ok(title: String, model: String, detail: String) -> ToolOut {
         ToolOut { ok: true, model, title, detail, path: None, added: 0, removed: 0 }
     }
     pub fn err(title: impl Into<String>, msg: impl Into<String>) -> ToolOut {
@@ -75,7 +79,7 @@ fn tool(name: &str, desc: &str, props: &[(&str, &str, &str)], required: &[&str])
     format!("{{\"type\": \"function\", \"function\": {{\"name\": \"{name}\", \"description\": {}, \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}\n", Json::from(desc), p.join(", "), r.join(", "))
 }
 
-pub fn schema() -> String {
+pub fn schema(video: bool) -> String {
     let mut s = String::new();
     s += &tool("read", "Read a file (any text or code, csv, docx, xlsx, pptx, pdf) or list a folder.", &[("path", "string", ""), ("offset", "integer", "first line"), ("limit", "integer", "")], &["path"]);
     s += &tool("write", "Create or overwrite a file. For .docx write markdown, for .xlsx write CSV.", &[("path", "string", ""), ("content", "string", "")], &["path", "content"]);
@@ -84,7 +88,9 @@ pub fn schema() -> String {
     s += &tool("shell", "Run a shell command. background=true for long jobs; pass task to check one.", &[("command", "string", ""), ("dir", "string", ""), ("background", "boolean", ""), ("task", "string", "")], &[]);
     s += &tool("browser", "Web browser. action: search(query), open(url), newtab(url), read, find(text), click(ref), rightclick(ref), hover(ref), type(ref,text), select(ref,text), key(text), copy(ref), scroll(text=up/down), back, download(url or ref), upload(ref,path), tabs, tab(index), close(index). read lists elements with refs.", &[("action", "string", ""), ("query", "string", ""), ("url", "string", ""), ("ref", "integer", ""), ("text", "string", ""), ("path", "string", ""), ("index", "integer", "")], &["action"]);
     s += &tool("ask", "Ask the user and wait for the answer.", &[("question", "string", "")], &["question"]);
-    s += &tool("video", "Make an MP4 video from an animation script (.js) you wrote with write. action: render(path) renders it and shows it to the user; play(path) shows an .mp4 again.", &[("action", "string", ""), ("path", "string", "")], &["action", "path"]);
+    if video {
+        s += &tool("video", "Make an MP4 video from an animation script (.js) you wrote with write. action: render(path) renders it and shows it to the user; play(path) shows an .mp4 again.", &[("action", "string", ""), ("path", "string", "")], &["action", "path"]);
+    }
     s
 }
 
@@ -265,15 +271,8 @@ pub fn video_look(seed: &str) -> String {
     format!("Suggested look for this video, unless the user names a style or the topic clearly needs another: {look}.")
 }
 
-const VIDEO_WORDS: &[&str] = &["video", "videos", "animation", "animations", "animate", "animated", "mp4", "clip", "clips", "reel", "reels", "shorts", "tiktok", "youtube", "slideshow", "intro", "outro", "explainer", "render", "motion"];
-
-pub fn wants_video(messages: &[crate::tokenizer::ChatMessage]) -> bool {
-    if messages.iter().any(|m| m.tool_calls.iter().any(|c| c.name == "video")) {
-        return true;
-    }
-    let Some(last) = messages.iter().rev().find(|m| m.role == "user") else { return false };
-    let text = strip_attached(&last.content).to_lowercase();
-    text.split(|c: char| !c.is_alphanumeric()).any(|w| VIDEO_WORDS.contains(&w))
+pub fn made_video(messages: &[crate::tokenizer::ChatMessage]) -> bool {
+    messages.iter().any(|m| m.tool_calls.iter().any(|c| c.name == "video"))
 }
 
 pub fn positional(name: &str, i: usize) -> Option<&'static str> {
@@ -291,7 +290,15 @@ pub fn positional(name: &str, i: usize) -> Option<&'static str> {
     order.get(i).copied()
 }
 
-pub const STATIC_PROMPT: &str = "You are LocalMaxxer, a helpful assistant running on the user's PC. Answer directly when no tool is needed. Use tools for files, commands and the web. Read files before editing. Edits, commands and typing into web pages need the user's approval; never repeat a declined action. Use ask for logins or decisions. Keep thinking short and act early. For facts, rules, prices or news that may have changed, search instead of reasoning from memory: search once, open the one to three best results, then answer and name your sources; stop as soon as you can answer. If a cookie or terms pop-up blocks a page, click its accept button. Be brief.";
+pub const STYLE: &str = "When you write code in a reply, or a whole file such as a web page, put it in a fenced code block with its language after the opening fence, for example ```html. Write everything else as normal text, with headings, lists or tables where they help.";
+
+pub const DIRECT: &str = "Thinking is off. Begin with the answer itself. Never write down your reasoning, plans, notes to yourself or remarks about what the user is asking.";
+
+pub const NAME_ASK: &str = "Give this chat a short name of 2 to 5 words that says what it is about, written like a headline, in the language of my message. Do not start on the task. Reply with the name only.";
+
+pub const PLAIN: &str = "Tools are turned off in this chat, so you cannot create or save files, run commands or browse the web. If the user asks for that, give them the full result here and mention they can turn tools on with the wrench button under the message box so you can do it for them.";
+
+pub const STATIC_PROMPT: &str = "You are LocalMaxxer, a helpful assistant running on the user's PC. Answer directly when no tool is needed. Use tools for files, commands and the web. Read files before editing. Edits, commands and typing into web pages need the user's approval; never repeat a declined action. Use ask for logins or decisions. Keep thinking short and act early. For facts, rules, prices or news that may have changed, search instead of reasoning from memory: search once, open the one to three best results, then answer and name your sources; stop as soon as you can answer. If a cookie or terms pop-up blocks a page, click its accept button. If the user wants a video made, tell them to use the Video tab. Be brief.";
 
 pub fn pc_schema() -> String {
     let mut s = String::new();
@@ -336,6 +343,8 @@ pub fn pc_context() -> String {
     format!("System: {}. Today: {}. {hint}", if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "macOS" } else { "Linux" }, today())
 }
 
+pub const DO_IT: &str = "\n\nWhen the user wants a file made or changed, or a command run, do it with a tool call right away. Never put the file in your answer instead, and never say it is done before the tool has answered.";
+
 pub fn system_prompt(cfg: &AgentCfg) -> String {    let os = if cfg!(windows) { "Windows, shell is PowerShell".to_string() } else if cfg!(target_os = "macos") { format!("macOS, shell is {}", shell_name()) } else { format!("Linux, shell is {}", shell_name()) };
     format!("Working folder: {}. System: {os}. Today: {}. Web lookups allowed: {}.", cfg.workspace.display(), today(), cfg.web_max)
 }
@@ -350,13 +359,14 @@ fn alias(c: &ToolCall, cfg: &AgentCfg) -> ToolCall {
         }
         "write" => mk("write_file", vec![("path", a("path")), ("content", a("content"))]),
         "edit" => mk("edit_file", vec![("path", a("path")), ("old_string", a("old")), ("new_string", a("new")), ("replace_all", a("all"))]),
-        "find" => match a("text").filter(|t| !t.trim().is_empty()) {
+        "find" => match a("text").filter(|t| !matches!(t.trim(), "" | "*" | ".*")) {
             Some(t) => mk("grep", vec![("query", Some(t)), ("path", a("path")), ("include", a("name"))]),
             None => mk("search_files", vec![("pattern", Some(a("name").unwrap_or_else(|| "*".into()))), ("path", a("path"))]),
         },
         "shell" => match a("command").filter(|t| !t.trim().is_empty()) {
             Some(cmd) => mk("run_shell_command", vec![("command", Some(cmd)), ("directory", a("dir")), ("background", a("background")), ("timeout_seconds", a("timeout"))]),
-            None => mk("background_output", vec![("task_id", a("task"))]),
+            None if a("task").is_some() => mk("background_output", vec![("task_id", a("task"))]),
+            None => mk("run_shell_command", Vec::new()),
         },
         _ => c.clone(),
     }
@@ -412,6 +422,52 @@ fn strip_attached(s: &str) -> String {
             },
         };
     }
+}
+
+const SAVES: [&str; 14] = ["html", "htm", "css", "js", "ts", "py", "md", "txt", "json", "csv", "svg", "xml", "sh", "bat"];
+
+fn file_name(text: &str) -> Option<String> {
+    text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | '(' | ')')).map(|w| w.trim_end_matches(['.', '!', '?', ':', ';'])).find(|w| w.rsplit_once('.').map(|(stem, ext)| !stem.is_empty() && SAVES.contains(&ext.to_lowercase().as_str()) && !w.contains("://")).unwrap_or(false)).map(str::to_string)
+}
+
+fn code_in(text: &str) -> Option<(String, String)> {
+    let mut best: Option<(String, String)> = None;
+    let mut rest = text;
+    while let Some(a) = rest.find("```") {
+        let body = &rest[a + 3..];
+        let (Some(line), Some(end)) = (body.find('\n'), body.find("\n```")) else { break };
+        if line < end {
+            let (lang, code) = (body[..line].trim().to_lowercase(), body[line + 1..end].to_string());
+            let cut = ["truncated for", "(truncated", "for brevity", "rest of the code", "rest of your code"].iter().any(|w| code.to_lowercase().contains(w));
+            if !cut && code.len() > 40 && best.as_ref().map(|b| code.len() > b.1.len()).unwrap_or(true) {
+                best = Some((lang, code));
+            }
+        }
+        rest = &body[end + 4..];
+    }
+    best
+}
+
+pub fn file_in(answer: &str, messages: &[crate::tokenizer::ChatMessage]) -> Option<ToolCall> {
+    let asked = messages.iter().rev().find(|m| m.role == "user")?;
+    let text = strip_attached(&asked.content).to_lowercase();
+    let named = file_name(&strip_attached(&asked.content));
+    let saves = ["save", "create", "make", "write", "put", "store", "build"].iter().any(|w| text.contains(w)) && ["file", "folder", "workspace"].iter().any(|w| text.contains(w));
+    if named.is_none() && !saves {
+        return None;
+    }
+    let (lang, code) = code_in(answer).or_else(|| messages.iter().rev().filter(|m| m.role == "assistant").find_map(|m| code_in(&m.content)))?;
+    let ext = match lang.as_str() {
+        "javascript" => "js",
+        "typescript" => "ts",
+        "python" => "py",
+        "markdown" => "md",
+        l if SAVES.contains(&l) => l,
+        _ if code.trim_start().starts_with('<') => "html",
+        _ => "txt",
+    };
+    let path = named.or_else(|| messages.iter().rev().filter(|m| m.role == "user").find_map(|m| file_name(&m.content))).unwrap_or_else(|| format!("page.{ext}"));
+    Some(ToolCall { name: "write".into(), args: vec![("path".into(), path), ("content".into(), code)] })
 }
 
 pub fn wants_tools(messages: &[crate::tokenizer::ChatMessage]) -> bool {
@@ -503,7 +559,41 @@ pub fn resolve(cfg: &AgentCfg, p: &str) -> PathBuf {
         Some(h) => h.join(raw[1..].trim_start_matches(['/', '\\'])),
         None => PathBuf::from(raw),
     };
-    normalize(&if path.is_absolute() { path } else { cfg.workspace.join(path) })
+    let p = normalize(&if path.is_absolute() { path } else { cfg.workspace.join(path) });
+    let p = mistyped(cfg, &p).unwrap_or(p);
+    shortened(cfg, &p).unwrap_or(p)
+}
+
+fn shortened(cfg: &AgentCfg, p: &Path) -> Option<PathBuf> {
+    if cfg.asked.is_empty() {
+        return None;
+    }
+    let own = normalize(&cfg.workspace);
+    let above = |d: &Path| fold(d.to_string_lossy().into_owned()) != fold(own.to_string_lossy().into_owned()) && under(d, &own);
+    let (dir, file) = if above(p) { (p, None) } else { (p.parent()?, p.file_name()) };
+    let said = cfg.asked.to_lowercase();
+    let named = dir.file_name().map(|n| said.contains(&n.to_string_lossy().to_lowercase())).unwrap_or(false);
+    let wide = ["folder above", "parent folder", "one level up", "outside", "home folder", "user folder", "drive", "disk", "my pc", "computer", "other folder", "another folder"].iter().any(|w| said.contains(w));
+    if !above(dir) || named || wide {
+        return None;
+    }
+    match file {
+        None => Some(own),
+        Some(f) => (!p.exists()).then(|| own.join(f)),
+    }
+}
+
+fn mistyped(cfg: &AgentCfg, p: &Path) -> Option<PathBuf> {
+    if p.exists() || p.parent().map(|d| d.exists()).unwrap_or(true) {
+        return None;
+    }
+    let same = |a: Component, b: Component| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+    let begins = p.components().filter(|c| matches!(c, Component::Normal(_))).zip(cfg.workspace.components().filter(|c| matches!(c, Component::Normal(_)))).next().map(|(a, b)| same(a, b)).unwrap_or(false);
+    let own = cfg.workspace.components().next_back()?;
+    let parts: Vec<Component> = p.components().collect();
+    let at = parts.iter().rposition(|c| same(*c, own))?;
+    let q = parts[at + 1..].iter().fold(cfg.workspace.clone(), |d, c| d.join(c.as_os_str()));
+    (begins && (q.exists() || q.parent().map(|d| d.exists()).unwrap_or(false))).then_some(q)
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -515,11 +605,14 @@ fn fold(s: String) -> String {
     if cfg!(any(windows, target_os = "macos")) { s.to_lowercase() } else { s }
 }
 
-fn inside(cfg: &AgentCfg, p: &Path) -> bool {
-    let ws = normalize(&cfg.workspace);
+fn under(dir: &Path, p: &Path) -> bool {
     let a = fold(p.to_string_lossy().into_owned());
-    let b = fold(ws.to_string_lossy().into_owned());
+    let b = fold(normalize(dir).to_string_lossy().into_owned());
     a == b || a.starts_with(&(b.trim_end_matches(['\\', '/']).to_string() + std::path::MAIN_SEPARATOR_STR))
+}
+
+fn inside(cfg: &AgentCfg, p: &Path) -> bool {
+    under(&cfg.workspace, p)
 }
 
 fn rel(cfg: &AgentCfg, p: &Path) -> String {
@@ -554,6 +647,26 @@ pub fn is_delegated(c: &ToolCall) -> bool {
     }
 }
 
+const DROPS: [&str; 24] = ["delete", "deleting", "remove", "removing", "erase", "lösch", "entfern", "supprim", "enlev", "elimina", "elimine", "borra", "quita", "apaga", "rimuov", "cancella", "verwijder", "usuń", "obriš", "obris", "ukloni", "удал", "删除", "削除"];
+const TURNS: [&str; 16] = ["make", "change", "add", "rename", "move", "replace", "fix", "give", "put", "translate", "convert", "turn", "update", "correct", "swap", "set"];
+
+fn drops(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.contains("get rid of") || DROPS.iter().any(|w| if w.is_ascii() { t.split(|c: char| !c.is_alphanumeric()).any(|x| x.starts_with(w)) } else { t.contains(w) })
+}
+
+pub fn cuts(call: &ToolCall, ask: &str, said: &str) -> bool {
+    let (Some(old), Some(new)) = (arg(call, "old"), arg(call, "new")) else { return false };
+    let mixed = ask.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| TURNS.contains(&w));
+    call.name == "edit" && !old.trim().is_empty() && old == new && if mixed { drops(said) && drops(ask) } else { drops(ask) }
+}
+
+pub fn begs(question: &str) -> bool {
+    let q = question.trim().to_lowercase();
+    let asks = ["may i ", "can i ", "shall i ", "should i go ahead", "should i proceed", "is it ok if i ", "is it okay if i ", "do you approve", "do i have permission", "do i have your permission"].iter().any(|s| q.starts_with(s));
+    asks && !q.contains(" or ") && ["edit", "write", "change", "create", "save", "update", "overwrite", "replace", "fix", "proceed", "go ahead", "approve", "permission"].iter().any(|w| q.contains(w))
+}
+
 pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg) -> bool {
     if c.name == "browser" && arg(c, "action").map(|a| a.trim().eq_ignore_ascii_case("upload")).unwrap_or(false) {
         return true;
@@ -564,7 +677,7 @@ pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg) -> bool {
     match kind(&c.name) {
         "read" => {
             let p = arg(c, "path").map(|p| resolve(cfg, p)).unwrap_or_else(|| cfg.workspace.clone());
-            !inside(cfg, &p)
+            !inside(cfg, &p) && !cfg.skills.iter().any(|d| under(d, &p))
         }
         "edit" => true,
         "exec" => arg(c, "command").map(|s| !s.trim().is_empty()).unwrap_or(false),
@@ -722,7 +835,7 @@ fn list_dir(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     }
     let name = rel(cfg, &p);
     let name = if name.is_empty() { "the working folder".to_string() } else { name };
-    Ok(ToolOut::ok(format!("Listed {name} · {total} item{}", if total == 1 { "" } else { "s" }), format!("{}:\n{text}", p.display()), text))
+    Ok(ToolOut::ok(format!("Listed {name} · {total} item{}", if total == 1 { "" } else { "s" }), format!("{}{}:\n{text}", if arg(c, "path").is_some() { "" } else { "No path was given, so this is only the working folder. To read a file, pass its path.\n" }, p.display()), text))
 }
 
 fn human(n: u64) -> String {
@@ -753,12 +866,24 @@ fn read_file(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let text = read_text(&p)?;
     let lines: Vec<&str> = text.lines().collect();
     let off = arg_num(c, "offset").unwrap_or(1).max(1);
-    let lim = arg_num(c, "limit").unwrap_or(400).clamp(1, 2000);
+    let lim = arg_num(c, "limit").unwrap_or(usize::MAX).max(1);
+    let most = cfg.room.saturating_sub(300).max(2_000);
+    if off > 1 && off > lines.len() {
+        return Ok(ToolOut::ok(format!("Read {} · {} lines", rel(cfg, &p), lines.len()), format!("[The file has only {} lines, so there is nothing from line {off} on. That was the whole file.]", lines.len()), String::new()));
+    }
     let s = (off - 1).min(lines.len());
-    let e = (s + lim).min(lines.len());
+    let mut e = s.saturating_add(lim).min(lines.len());
+    let mut size = 0;
+    for (i, l) in lines[s..e].iter().enumerate() {
+        size += l.len() + 1;
+        if size > most && i > 0 {
+            e = s + i;
+            break;
+        }
+    }
     let mut body = lines[s..e].join("\n");
-    if body.len() > MODEL_MAX {
-        body = clip(&body, MODEL_MAX);
+    if body.len() > most {
+        body = clip(&body, most);
     }
     let more = if e < lines.len() { format!("\n[showing lines {}-{} of {}; read more with offset={}]", s + 1, e, lines.len(), e + 1) } else { String::new() };
     let title = if s == 0 && e == lines.len() { format!("Read {} · {} lines", rel(cfg, &p), lines.len()) } else { format!("Read {} · lines {}-{} of {}", rel(cfg, &p), s + 1, e, lines.len()) };
@@ -770,6 +895,11 @@ fn read_file(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
 fn write_file(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let p = resolve(cfg, need(c, "path")?);
     let content = need(c, "content")?;
+    let web = p.extension().map(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")).unwrap_or(false);
+    let tags = content.match_indices('<').any(|(i, _)| content[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic() || c == '!'));
+    if web && !tags {
+        return Err("not saved: this is an HTML file, but the content has no HTML tags, so a browser would show plain text. Call write again with the whole page: <!DOCTYPE html>, <style> with the design, and the text inside tags.".into());
+    }
     let old = std::fs::read_to_string(&p).ok();
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -780,7 +910,8 @@ fn write_file(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
         None => (content.lines().count(), 0),
     };
     let verb = if old.is_some() { "Rewrote" } else { "Created" };
-    let mut o = ToolOut::ok(format!("{verb} {}", rel(cfg, &p)), format!("{verb} {} ({} lines).", p.display(), content.lines().count()), match &old {
+    let bare = if web && !content.to_ascii_lowercase().contains("<body") { " The page has no <body> yet, so a browser shows nothing. Add the <body> with the content before </html> with edit." } else { "" };
+    let mut o = ToolOut::ok(format!("{verb} {}", rel(cfg, &p)), format!("{verb} {} ({} lines).{bare}", p.display(), content.lines().count()), match &old {
         Some(o) => clip(&diff(o, content), UI_MAX),
         None => clip(&content.lines().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n"), UI_MAX),
     });
@@ -790,18 +921,57 @@ fn write_file(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     Ok(o)
 }
 
+fn seam(text: &str, shut: &[&str]) -> usize {
+    let low = text.to_ascii_lowercase();
+    let mut at = low.len();
+    loop {
+        let t = low[..at].trim_end();
+        match shut.iter().find(|s| t.ends_with(**s)) {
+            Some(s) => at = t.len() - s.len(),
+            None => return at,
+        }
+    }
+}
+
 fn edit_file(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let p = resolve(cfg, need(c, "path")?);
     let old_s = need(c, "old_string")?;
-    let new_s = arg(c, "new_string").unwrap_or("");
+    let new_s = arg(c, "new_string").ok_or("missing the new parameter, so nothing was changed. Pass the text that should stand there instead, or an empty new to delete the old text.")?;
+    if old_s.is_empty() && !new_s.is_empty() && p.is_file() {
+        let text = read_text(&p)?;
+        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let web = p.extension().map(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")).unwrap_or(false);
+        let start = new_s.trim_start().to_ascii_lowercase();
+        if web && !text.trim().is_empty() && (start.starts_with("<!doctype") || start.starts_with("<html")) {
+            return Err("new is a whole page, but this file already has one, so nothing was changed. Pass only the piece that comes next, or put the text that is wrong in old and the corrected text in new.".into());
+        }
+        let shut: &[&str] = if start.starts_with('<') { &["</body>", "</html>"] } else { &["</script>", "</body>", "</html>"] };
+        let at = if web { seam(&text, shut) } else { text.len() };
+        let own = if web && at < text.len() { seam(new_s, shut) } else { new_s.len() };
+        let (head, tail) = text.split_at(at);
+        let gap = if head.is_empty() || head.ends_with('\n') { "" } else { nl };
+        let more = new_s[..own].replace("\r\n", "\n").replace('\n', nl);
+        let last = if tail.is_empty() || more.ends_with('\n') { "" } else { nl };
+        let updated = format!("{head}{gap}{more}{last}{}", tail.trim_start());
+        std::fs::write(&p, &updated).map_err(|e| format!("{}: {e}", p.display()))?;
+        let (added, removed) = counts(&text, &updated);
+        let mut o = ToolOut::ok(format!("Edited {}", rel(cfg, &p)), format!("Edited {}: old was empty, so new was added at the end ({added} lines).", p.display()), clip(&diff("", new_s), UI_MAX));
+        o.path = Some(p.display().to_string());
+        o.added = added;
+        o.removed = removed;
+        return Ok(o);
+    }
     if old_s.is_empty() {
         return Err("old is empty; use write to create a file".into());
+    }
+    if old_s.contains(" characters cut] …") || old_s.contains(" characters left out here") {
+        return Err("old contains a mark where a long text was shortened, which is not in the file. Read those lines with offset and limit first, then pass only the few real lines you want to change.".into());
     }
     let text = read_text(&p)?;
     let crlf = text.contains("\r\n");
     let (hay, needle, repl) = if crlf { (text.clone(), old_s.replace("\r\n", "\n").replace('\n', "\r\n"), new_s.replace("\r\n", "\n").replace('\n', "\r\n")) } else { (text.clone(), old_s.replace("\r\n", "\n"), new_s.replace("\r\n", "\n")) };
     if needle == repl {
-        return Err("old and new are exactly the same, so nothing was changed. The file already has this text, so the mistake is on another line, or your change is missing from new. Read the lines around it before you try again.".into());
+        return Err("old and new are exactly the same, so nothing was changed. The file already says this. If that is right, this part is done or was already correct: say so and go on with the next open part of the request. If not, put the corrected text in new, or leave new empty to delete the old text.".into());
     }
     let n = hay.matches(&needle).count();
     if n == 0 {
@@ -1026,12 +1196,49 @@ fn pump(mut r: impl Read + Send + 'static, buf: Arc<Mutex<String>>) -> std::thre
     })
 }
 
+fn at_risk(command: &str, dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let low = command.to_lowercase();
+    let has = |list: &[&str]| low.split(|c: char| !(c.is_alphanumeric() || c == '-')).any(|w| list.contains(&w));
+    let reads = has(&["get-content", "gc", "cat", "type", "sed", "awk", "sort", "head", "tail", "grep", "tr", "cut", "uniq", "jq", "import-csv", "convertfrom-json"]);
+    let writes = low.contains('>') || has(&["out-file", "set-content", "sc", "tee-object", "tee", "export-csv"]);
+    if !reads || !writes {
+        return Vec::new();
+    }
+    let quoted = command.split(['"', '\'']).skip(1).step_by(2);
+    let bare = command.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ';' | '|' | '(' | ')' | '>' | '<' | ',' | '=' | '{' | '}'));
+    let mut named: HashMap<PathBuf, usize> = HashMap::new();
+    for w in quoted.chain(bare).filter(|w| w.len() > 1 && w.contains('.')) {
+        *named.entry(normalize(&dir.join(w))).or_default() += 1;
+    }
+    let least = if command.contains('$') { 1 } else { 2 };
+    named
+        .into_iter()
+        .filter(|x| x.1 >= least)
+        .filter_map(|(p, _)| {
+            let m = std::fs::metadata(&p).ok()?;
+            let b = (m.is_file() && (1..=64 << 20).contains(&m.len())).then(|| std::fs::read(&p).ok()).flatten()?;
+            Some((p, b))
+        })
+        .collect()
+}
+
+fn put_back(kept: Vec<(PathBuf, Vec<u8>)>) -> String {
+    let lost: Vec<String> = kept
+        .into_iter()
+        .filter(|(p, _)| std::fs::metadata(p).map(|m| m.len() == 0).unwrap_or(false))
+        .filter(|(p, b)| std::fs::write(p, b).is_ok())
+        .map(|(p, _)| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        .collect();
+    if lost.is_empty() { String::new() } else { format!("\n[This command emptied {}, because it read and wrote the same file at once. The old content has been put back. Change it with edit or write.]", lost.join(", ")) }
+}
+
 fn shell(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let command = need(c, "command")?.to_string();
     let dir = arg(c, "directory").map(|d| resolve(cfg, d)).unwrap_or_else(|| cfg.workspace.clone());
     if !dir.is_dir() {
         return Err(format!("the folder {} does not exist", dir.display()));
     }
+    let kept = at_risk(&command, &dir);
     let mut cmd = shell_cmd(&command);
     cmd.current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("could not start the shell: {e}"))?;
@@ -1080,10 +1287,36 @@ fn shell(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
         Some(s) => (s.code().unwrap_or(-1), String::new()),
         None => (-1, format!("\n[stopped after {} seconds]", limit.as_secs())),
     };
+    let note = note + &put_back(kept);
     let body = if text.trim().is_empty() { "(no output)".to_string() } else { text.trim_end().to_string() };
-    let mut o = ToolOut::ok(format!("Ran {}", first_line(&command)), format!("Exit code {code}{note}\n{}", clip(&body, MODEL_MAX)), format!("$ {command}\n{}\n[exit code {code} · {secs:.1}s]{note}", clip(&body, UI_MAX)));
+    let mut o = ToolOut::ok(format!("Ran {}", first_line(&command)), format!("Exit code {code}{note}\n{}", clip(&no_ink(&body), MODEL_MAX)), format!("$ {command}\n{}\n[exit code {code} · {secs:.1}s]{note}", clip(&body, UI_MAX)));
     o.ok = code == 0;
+    let low = body.to_lowercase();
+    let told = ["error", "cannot", "can't", "not found", "not recognized", "denied", "exception", "failed", "no such", "invalid"].iter().any(|w| low.contains(w));
+    if code > 0 && !told && !cfg.asked.is_empty() {
+        o.model.push_str("\n(The command gave no error text, so it may have worked. Check the result before running it again.)");
+    }
     Ok(o)
+}
+
+fn no_ink(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            o.push(c);
+            continue;
+        }
+        if it.peek() == Some(&'[') {
+            it.next();
+            for c in it.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+        }
+    }
+    o
 }
 
 fn rand_id() -> u64 {
@@ -1129,4 +1362,41 @@ pub fn stop_task(id: &str) -> bool {
 pub fn task_output(id: &str) -> Option<String> {
     let t = tasks().lock().unwrap_or_else(|e| e.into_inner());
     t.get(id).map(|b| clip(&b.output.lock().unwrap_or_else(|e| e.into_inner()), UI_MAX))
+}
+
+const SEEK: [&str; 40] = ["search", "searching", "google", "googling", "browse", "browser", "online", "internet", "web", "website", "websites", "webpage", "url", "link", "links", "source", "sources", "research", "news", "weather", "forecast", "latest", "newest", "recent", "currently", "current", "today", "tonight", "yesterday", "tomorrow", "live", "now", "nowadays", "updated", "update", "suche", "aktuell", "heute", "jetzt", "nachrichten"];
+const JUDGE: [&str; 64] = ["think", "thoughts", "opinion", "should", "shall", "explain", "why", "worth", "advice", "advise", "agree", "feel", "mean", "means", "meaning", "summarize", "summarise", "summary", "shorter", "longer", "simpler", "translate", "rewrite", "rephrase", "reword", "change", "fix", "make", "write", "create", "add", "remove", "save", "turn", "put", "convert", "format", "list", "table", "thanks", "thank", "thx", "ok", "okay", "cool", "nice", "great", "good", "yes", "yeah", "yep", "no", "nope", "sure", "calculate", "imagine", "suppose", "assume", "invest", "investing", "denkst", "meinst", "warum", "danke"];
+const HERE: [&str; 15] = ["it", "this", "that", "these", "those", "they", "he", "she", "you", "i", "we", "my", "your", "its", "there"];
+const VERBS: [&str; 18] = ["is", "are", "was", "were", "do", "does", "did", "can", "could", "would", "will", "should", "have", "has", "what", "how", "if", "but"];
+
+pub fn seeks(ask: &str) -> bool {
+    let low = ask.to_lowercase().replace('\u{2019}', "'");
+    if ["http://", "https://", "www.", "look up", "look it up", "look that up", "look this up", "look for", "find me", "find out", "check online", "right now", "this week", "this month", "this year", "how much is", "how much does", "how much are", "price of", "cost of", "prices for", "who won", "who is the", "release date", "open today", "in stock"].iter().any(|p| low.contains(p)) {
+        return true;
+    }
+    let words: Vec<&str> = low.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let judged = words.iter().any(|w| JUDGE.contains(w));
+    let judged = judged || words.iter().take(4).any(|w| *w == "you") && words.first().map(|w| VERBS.contains(w)).unwrap_or(false);
+    let sought = words.iter().enumerate().any(|(i, w)| SEEK.contains(w) && !(matches!(*w, "source" | "sources" | "current" | "update" | "live" | "now" | "today") && judged) && !(i > 0 && matches!(words[i - 1], "this" | "that" | "your" | "the") && matches!(*w, "link" | "website" | "web" | "source" | "news" | "search" | "research") && judged));
+    if sought {
+        return true;
+    }
+    let deictic = words.first().map(|w| VERBS.contains(w)).unwrap_or(false) && words.iter().skip(1).take(3).any(|w| HERE.contains(w));
+    !judged && !deictic && !words.is_empty()
+}
+
+const HANDS: [&str; 44] = ["file", "files", "folder", "folders", "directory", "desktop", "save", "put", "write", "create", "make", "build", "generate", "edit", "change", "update", "fix", "add", "remove", "delete", "rename", "move", "copy", "run", "start", "install", "download", "execute", "test", "html", "page", "website", "script", "txt", "md", "pdf", "csv", "json", "app", "program", "datei", "ordner", "speichern", "speichere"];
+const DEEP: [&str; 16] = ["research", "detailed", "in detail", "thorough", "in depth", "in-depth", "compare", "comparison", " vs ", "versus", "report", "article", "essay", "everything", "as much as", "several sources"];
+
+pub fn handles(ask: &str) -> bool {
+    ask.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|w| HANDS.contains(&w))
+}
+
+pub fn lookups(ask: &str, most: usize) -> usize {
+    let low = format!(" {} ", ask.to_lowercase());
+    if DEEP.iter().any(|d| low.contains(d)) {
+        return most;
+    }
+    let count = low.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.parse::<usize>().ok()).find(|n| (2..=10).contains(n));
+    count.map(|n| n + 1).unwrap_or(2).clamp(1, most.max(1))
 }

@@ -1,10 +1,10 @@
 [package]
 name = "lmx-engine"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 publish = false
 authors = ["LocalMaxxer contributors"]
-description = "LocalMaxxer inference engine (Phase 0: hardware probe, benchmarks, IPC, simulated stream)"
+description = "LocalMaxxer inference engine"
 
 [dependencies]
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }

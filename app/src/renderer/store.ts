@@ -1,13 +1,58 @@
 const SECURE = new Set(['chats', 'jobs', 'lastFolder', 'tasksCleared']);
 let vault: Record<string, unknown> | null = null;
+let pin = false;
+let dirty = false;
+let failed: (() => void) | null = null;
 let flushTimer: number | undefined;
 
-function flush(): void {
-  window.clearTimeout(flushTimer);
-  flushTimer = window.setTimeout(() => {
-    if (vault) void window.lmx.vaultSave(JSON.parse(JSON.stringify(vault)));
-  }, 400);
+async function write(): Promise<void> {
+  if (!vault) return;
+  dirty = false;
+  const ok = pin ? await window.lmx.vaultSave(JSON.parse(JSON.stringify(vault))) : await window.lmx.bookSave(JSON.stringify(vault));
+  if (!ok) {
+    dirty = true;
+    failed?.();
+  }
 }
+
+function flush(): void {
+  dirty = true;
+  window.clearTimeout(flushTimer);
+  flushTimer = window.setTimeout(() => void write(), 400);
+}
+
+export function onSaveFailed(cb: () => void): void {
+  failed = cb;
+}
+
+export async function openBook(): Promise<void> {
+  const text = await window.lmx.bookLoad();
+  if (text) {
+    vault = JSON.parse(text) as Record<string, unknown>;
+    return;
+  }
+  const old: Record<string, unknown> = {};
+  for (const k of SECURE) {
+    const raw = localStorage.getItem(`lmx.${k}`);
+    if (raw !== null) old[k] = JSON.parse(raw);
+  }
+  const next = JSON.stringify(old);
+  if (!(await window.lmx.bookSave(next)) || (await window.lmx.bookLoad()) !== next) return;
+  vault = old;
+  for (const k of SECURE) {
+    const raw = localStorage.getItem(`lmx.${k}`);
+    if (raw === null) continue;
+    localStorage.removeItem(`lmx.${k}`);
+    try {
+      localStorage.setItem(`lmx-before-0.3.${k}`, raw);
+    } catch {
+    }
+  }
+}
+
+window.addEventListener('pagehide', () => {
+  if (vault && dirty && !pin) window.lmx.bookSaveNow(JSON.stringify(vault));
+});
 
 export function load<T>(key: string, fallback: T): T {
   if (vault && SECURE.has(key)) return key in vault ? (vault[key] as T) : fallback;
@@ -54,26 +99,29 @@ export function secureData(): Record<string, unknown> {
 
 export function useVault(data: Record<string, unknown>): void {
   vault = { ...data };
+  pin = true;
   for (const k of SECURE) {
     try {
       localStorage.removeItem(`lmx.${k}`);
+      localStorage.removeItem(`lmx-before-0.3.${k}`);
     } catch {
     }
   }
 }
 
 export function leaveVault(data: Record<string, unknown>): void {
-  vault = null;
-  for (const [k, v] of Object.entries(data)) save(k, v);
+  vault = { ...data };
+  pin = false;
+  flushNow();
 }
 
 export function vaultOn(): boolean {
-  return vault !== null;
+  return vault !== null && pin;
 }
 
 export function flushNow(): void {
   window.clearTimeout(flushTimer);
-  if (vault) void window.lmx.vaultSave(JSON.parse(JSON.stringify(vault)));
+  void write();
 }
 
 export function plainSnapshot(): Record<string, string> {

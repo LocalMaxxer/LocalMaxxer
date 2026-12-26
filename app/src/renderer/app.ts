@@ -1,9 +1,11 @@
 import { Bench, HwReport, Plan, initEvents, on, send } from './api.js';
 import { demoHw, demoPlan, withBits } from './tiers.js';
 import { runMain } from './chat.js';
-import { initDownloads } from './downloads.js';
+import { hasQwen4, initDownloads, onDownloads } from './downloads.js';
 import { h, icon, logo, pcMark, themeMark } from './dom.js';
+import { playIntro } from './intro.js';
 import { lockScreen, setupPin } from './lock.js';
+import { askUpdate, inTime, showNewVersion } from './newver.js';
 import { runOnboarding } from './onboarding.js';
 import { initTips } from './tips.js';
 import * as store from './store.js';
@@ -18,7 +20,19 @@ function titlebar(): HTMLElement {
   let imaging = false;
   const pcIc = pcMark(18);
   pcIc.classList.add('dim');
-  const pcBtn = h('button', { class: 'tb-btn tb-pc', type: 'button', 'data-tip': 'PC Maxxer (Voice): talk, and Qwen 4 uses your computer', 'aria-label': 'PC Maxxer (Voice)', onclick: () => window.dispatchEvent(new CustomEvent('lmx:pcvoice')) });
+  const pcBtn = h('button', { class: 'tb-btn tb-pc', type: 'button', 'data-tip': 'PC Maxxer (Voice): talk, and Qwen 4 uses your computer', 'aria-label': 'PC Maxxer (Voice)', onclick: () => window.dispatchEvent(new CustomEvent('lmx:pcvoice')) }) as HTMLButtonElement;
+  let picked = /^qwen4/i.test(store.load<string>('model', ''));
+  const pcReady = () => {
+    const ok = hasQwen4() && picked;
+    pcBtn.disabled = !ok;
+    pcBtn.dataset.tip = ok ? 'PC Maxxer (Voice): talk, and Qwen 4 uses your computer' : hasQwen4() ? 'PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.' : 'PC Maxxer needs Qwen 4. Download it in Settings.';
+  };
+  window.addEventListener('lmx:picked', (e) => {
+    picked = (e as CustomEvent<boolean>).detail;
+    pcReady();
+  });
+  onDownloads(pcReady);
+  pcReady();
   const dot = h('span', { class: 'status-dot' });
   const label = h('span', { class: 'tb-label' }, 'No model loaded');
 
@@ -116,9 +130,16 @@ async function boot(): Promise<void> {
   const shell = document.getElementById('shell')!;
   const root = h('div', { class: 'root' });
   shell.append(titlebar(), root);
+  const known = store.load<boolean>('onboarded', false) && !window.lmx.onboard && !window.lmx.demo;
+  const early = known ? askUpdate() : null;
+  const intro = playIntro(() => {
+    const seen = Array.from(document.querySelectorAll('.start-inner > .logo, .iv-empty > .logo, .lock-logo .logo, .hero-logo .logo')).map((e) => e.getBoundingClientRect());
+    return seen.find((r) => r.width > 0) ?? null;
+  });
   setWindowIcon();
   const lock = await window.lmx.lockState();
   if (lock?.enabled) store.useVault(await lockScreen(root, lock.max, lock.fails));
+  else await store.openBook();
   void initDownloads();
 
   const start = (step: 'welcome' | 'scan') =>
@@ -126,12 +147,14 @@ async function boot(): Promise<void> {
       runMain(root, r, () => start('scan'));
     });
 
-  const onboarded = store.load<boolean>('onboarded', false);
   const hw = store.load<HwReport | null>('hw', null);
   const plan = store.load<Plan | null>('plan', null);
   const bench = store.load<Bench | null>('bench', null);
-  if (onboarded && hw && plan && !window.lmx.onboard) {
+  if (store.load<boolean>('onboarded', false) && hw && plan && !window.lmx.onboard) {
     runMain(root, { hw: demoHw(hw), bench, plan: demoPlan(plan), modelId: store.load<string | null>('model', null) }, () => start('scan'));
+    if (!window.lmx.demo) void intro.then(() => inTime(early ?? askUpdate())).then(async (u) => {
+      if (u && (await showNewVersion(u))) window.dispatchEvent(new CustomEvent('lmx:update-now', { detail: u }));
+    });
   } else {
     start('welcome');
   }

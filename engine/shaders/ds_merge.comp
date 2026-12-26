@@ -1,0 +1,80 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 36) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 tab;
+    U32 o;
+    uint n;
+    uint row;
+} p;
+
+const uint K = 6u;
+const uint MOST = 48u;
+const uint NONE = 0xFFFFFFFFu;
+
+shared uint id[36];
+shared uint fst[36];
+
+void main() {
+    uint q = gl_LocalInvocationID.x;
+    uint total = min(p.n * K, 36u);
+    uint t = q / K;
+    uint k = q % K;
+    uint src = t * p.row + 8u + 8u * k;
+    bool ok = q < total && k < p.tab.v[t * p.row];
+    uint rec[8];
+    if (ok) {
+        [[unroll]] for (uint j = 0u; j < 8u; j++) rec[j] = p.tab.v[src + j];
+    }
+    uint me = ok ? rec[6] : NONE;
+    id[q] = me;
+    barrier();
+    uint f = NONE;
+    if (ok) {
+        [[dont_unroll]] for (uint j = 0u; j <= q; j++) {
+            if (id[j] == me) {
+                f = j;
+                break;
+            }
+        }
+    }
+    fst[q] = f;
+    barrier();
+    uint pairs = 8u * MOST;
+    uint share = pairs + 64u;
+    uint per = share + 64u;
+    uint seat = 0u;
+    uint start = 0u;
+    uint cnt = 0u;
+    uint nth = 0u;
+    uint nx = 0u;
+    [[dont_unroll]] for (uint j = 0u; j < total; j++) {
+        uint g = fst[j];
+        if (g == NONE) continue;
+        nx += uint(g == j);
+        if (!ok) continue;
+        nth += uint(g == j && j < f);
+        start += uint(g < f);
+        cnt += uint(g == f);
+        seat += uint(g == f && j < q);
+    }
+    if (ok && f == q) {
+        [[unroll]] for (uint j = 0u; j < 6u; j++) p.o.v[8u * nth + j] = rec[j];
+        p.o.v[8u * nth + 6u] = start;
+        p.o.v[8u * nth + 7u] = cnt;
+    }
+    if (q >= nx && q < total) p.o.v[8u * q + 7u] = 0u;
+    if (ok) {
+        uint c = start + seat;
+        p.o.v[pairs + c] = t;
+        p.o.v[share + c] = rec[7];
+        p.o.v[per + q] = c + 1u;
+    } else if (q < total) {
+        p.o.v[per + q] = 0u;
+    }
+}

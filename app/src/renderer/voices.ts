@@ -1,6 +1,6 @@
 import { DlState } from './api.js';
 import { fmt, h, icon } from './dom.js';
-import { downloadLine, notifyDownloads, variantsOf, watch } from './downloads.js';
+import { running, downloadLine, notifyDownloads, variantsOf, watch } from './downloads.js';
 import { select } from './select.js';
 
 export const VIDEO_VOICES: { id: string; label: string }[] = [
@@ -12,7 +12,7 @@ export const VIDEO_VOICES: { id: string; label: string }[] = [
 
 const state = (): DlState | undefined => variantsOf('kokoro').find((x) => x.variant === 'v1');
 const act = (a: 'start' | 'pause' | 'remove') => void window.lmx.download(a, 'kokoro', 'v1');
-const busy = (s: DlState | undefined) => s?.status === 'downloading' || s?.status === 'checking' || s?.status === 'verifying';
+const busy = running;
 const percent = (s: DlState | undefined) => (s && s.total > 0 ? Math.min(100, (100 * s.done) / s.total) : 0);
 const megabytes = (s: DlState | undefined) => `${fmt((s?.total ?? 0) / 1e6)} MB`;
 

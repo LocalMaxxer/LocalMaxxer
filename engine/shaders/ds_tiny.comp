@@ -1,0 +1,112 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 lg;
+    F32 bias;
+    U32 at;
+    U32 tab;
+    U32 say;
+    uint layer;
+    uint off_up;
+    uint off_down;
+    uint n;
+    uint top;
+} p;
+
+const uint NE = 128u;
+const uint NONE = 0xFFFFFFFFu;
+const uint MOST = 15u;
+
+uvec2 plus(uvec2 a, uint n) {
+    uint lo = a.x + n;
+    return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
+}
+
+void main() {
+    uint who[MOST];
+    float much[MOST];
+    uint most = p.n * p.top;
+    for (uint t = 0u; t < p.n; t++) {
+        vec3 tr = vec3(-3.0e38);
+        vec3 ts = vec3(0.0);
+        uvec3 te = uvec3(0u);
+        vec3 br = vec3(-3.0e38);
+        vec3 bs = vec3(0.0);
+        uvec3 be = uvec3(NONE);
+        for (uint e = 0u; e < NE; e++) {
+            float v = p.lg.v[t * NE + e];
+            float s = sqrt(v > 20.0 ? v : (v < -8.0 ? exp(v) : log(1.0 + exp(v))));
+            float r = s + p.bias.v[p.layer * NE + e];
+            if (r > tr.x) {
+                tr = vec3(r, tr.xy);
+                ts = vec3(s, ts.xy);
+                te = uvec3(e, te.xy);
+            } else if (r > tr.y) {
+                tr = vec3(tr.x, r, tr.y);
+                ts = vec3(ts.x, s, ts.y);
+                te = uvec3(te.x, e, te.y);
+            } else if (r > tr.z) {
+                tr.z = r;
+                ts.z = s;
+                te.z = e;
+            }
+            uint i = 2u * (p.layer * NE + e);
+            if ((p.at.v[i] | p.at.v[i + 1u]) == 0u) continue;
+            if (r > br.x) {
+                br = vec3(r, br.xy);
+                bs = vec3(s, bs.xy);
+                be = uvec3(e, be.xy);
+            } else if (r > br.y) {
+                br = vec3(br.x, r, br.y);
+                bs = vec3(bs.x, s, bs.y);
+                be = uvec3(be.x, e, be.y);
+            } else if (r > br.z) {
+                br.z = r;
+                bs.z = s;
+                be.z = e;
+            }
+        }
+        for (uint j = 0u; j < p.top; j++) {
+            who[t * p.top + j] = be[j];
+            much[t * p.top + j] = bs[j] / (ts.x + ts.y + ts.z + 1.0e-20) * 1.5;
+        }
+        for (uint j = 0u; j < 3u; j++) p.say.v[p.layer * 24u + t * 3u + j] = te[j];
+    }
+    uint pairs = MOST * 8u;
+    uint share = pairs + 16u;
+    uint np = 0u;
+    uint nx = 0u;
+    for (uint t = 0u; t < most; t++) {
+        uint e = who[t];
+        if (e == NONE) continue;
+        uint i = 2u * (p.layer * NE + e);
+        uvec2 g = uvec2(p.at.v[i], p.at.v[i + 1u]);
+        uvec2 u = plus(g, p.off_up);
+        uvec2 d = plus(g, p.off_down);
+        uint tb = nx * 8u;
+        p.tab.v[tb] = g.x;
+        p.tab.v[tb + 1u] = g.y;
+        p.tab.v[tb + 2u] = u.x;
+        p.tab.v[tb + 3u] = u.y;
+        p.tab.v[tb + 4u] = d.x;
+        p.tab.v[tb + 5u] = d.y;
+        p.tab.v[tb + 6u] = np;
+        uint np0 = np;
+        for (uint k = t; k < most; k++) {
+            if (who[k] != e) continue;
+            who[k] = NONE;
+            p.tab.v[pairs + np] = k / p.top;
+            p.tab.v[share + np] = floatBitsToUint(much[k]);
+            np++;
+        }
+        p.tab.v[tb + 7u] = np - np0;
+        nx++;
+    }
+    for (; nx < most; nx++) p.tab.v[nx * 8u + 7u] = 0u;
+}

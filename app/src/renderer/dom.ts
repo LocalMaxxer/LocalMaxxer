@@ -1,6 +1,9 @@
 type Child = Node | string | number | null | undefined | false;
 type Attrs = Record<string, unknown> | null;
 
+export const PC = window.lmx.platform === 'darwin' ? 'Mac' : 'PC';
+export const KEY = PC === 'Mac' ? '⌘' : 'Ctrl+';
+
 const PHASE: [RegExp, number][] = [[/\bspinner(-sm|-xs)?\b/, 900], [/\b(sp-dot|job-dot)\b/, 1400], [/\bchip-dot\b.*\bloading\b|\bloading\b.*\bchip-dot\b/, 1000]];
 
 export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Attrs, ...children: (Child | Child[])[]): HTMLElementTagNameMap[K] {
@@ -93,6 +96,7 @@ const ICONS: Record<string, string[]> = {
   terminal: ['M4 5h16v14H4z', 'M8 10l3 2-3 2', 'M13 15h3'],
   globe: ['M12 3a9 9 0 1 0 0 18a9 9 0 1 0 0-18', 'M3 12h18', 'M12 3c3 3.5 3 14.5 0 18', 'M12 3c-3 3.5-3 14.5 0 18'],
   file: ['M6 3h8l4 4v14H6z', 'M14 3v4h4'],
+  book: ['M12 6.8C9.9 5.3 7 4.7 3.2 4.9v12.9c3.8-.2 6.7.4 8.8 1.9 2.1-1.5 5-2.1 8.8-1.9V4.9c-3.8-.2-6.7.4-8.8 1.9z', 'M12 6.8v12.9', 'M6.3 8.9c1.2.1 2.2.3 3.1.7M6.3 12.2c1.2.1 2.2.3 3.1.7', 'M16.3 8.3l.75 2.05 2.05.75-2.05.75-.75 2.05-.75-2.05-2.05-.75 2.05-.75z'],
   doc: ['M6 3h8l4 4v14H6z', 'M14 3v4h4', 'M9 12h6', 'M9 16h6'],
   memory: ['M5 7h14v10H5z', 'M8 7V4M12 7V4M16 7V4M8 20v-3M12 20v-3M16 20v-3'],
   palette: ['M12 3a9 9 0 1 0 0 18c1 0 1.5-.8 1.5-1.6 0-1.2-1-1.6-1-2.6 0-.9.7-1.6 1.6-1.6H17a4 4 0 0 0 4-4C21 6.5 17 3 12 3z', 'M7.5 11.5h.01M10 7.5h.01M14.5 7.5h.01'],

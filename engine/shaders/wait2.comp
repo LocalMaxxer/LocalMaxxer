@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile coherent buffer Mail { uint v[]; };
+
+layout(push_constant) uniform P {
+    Mail mail;
+    U32 tab;
+    Mail doom;
+    Mail late;
+    uint seq;
+    uint max_iter;
+    uint n_tok;
+    uint tab_stride;
+    uint max_total;
+    uint land;
+} p;
+
+void main() {
+    uint total = 0u;
+    for (uint t = 0u; t < p.n_tok; t++) total += p.tab.v[t * p.tab_stride + 1u];
+    if (total == 0u && p.land == 0u) return;
+    if (p.doom.v[0] == p.seq) return;
+    uint spent = p.doom.v[2] == p.seq ? p.doom.v[1] : 0u;
+    uint lim = spent < p.max_total ? min(p.max_iter, p.max_total - spent) : 0u;
+    uint i = 0u;
+    if (total != 0u) {
+        for (; i < lim; i++) {
+            if (p.mail.v[64] == p.seq) break;
+        }
+    }
+    if (p.land != 0u) {
+        for (; i < lim; i++) {
+            if (p.late.v[0] == p.seq) break;
+        }
+    }
+    memoryBarrierBuffer();
+    if (i >= lim) {
+        p.doom.v[0] = p.seq;
+        return;
+    }
+    p.doom.v[1] = spent + i;
+    p.doom.v[2] = p.seq;
+}

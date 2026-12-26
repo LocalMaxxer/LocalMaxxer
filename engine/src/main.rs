@@ -4,19 +4,27 @@ mod turbo;
 mod turbodata;
 mod trainer;
 mod tools;
+mod deepseek;
+mod fetch;
+mod form;
 mod gguf;
 mod gmodel;
 mod gpu;
 mod hw;
 mod image;
 mod ipc;
+mod iq1grid;
 mod iqgrid;
 mod json;
 mod kernels;
 mod model;
+#[cfg(target_arch = "aarch64")]
+mod neon;
 mod pool;
 mod quant;
+mod leash;
 mod runtime;
+mod simd;
 mod tokenizer;
 mod tuner;
 mod tts;
@@ -126,7 +134,8 @@ fn model_state(s: &State, reason: &str) -> Json {
         .set("loaded_secs", s.model.as_ref().map(|m| m.since.elapsed().as_secs()))
         .set("context", s.model.as_ref().map(|m| m.context))
         .set("variant", s.model.as_ref().and_then(|m| m.variant.clone()))
-        .set("turbo", s.model.as_ref().map(|m| m.engine.turbo))
+        .set("turbo", s.model.as_ref().map(|m| if m.engine.deep.is_some() { m.turbo } else { m.engine.turbo }))
+        .set("gpu_off", s.model.as_ref().and_then(|m| m.engine.slow.clone()))
         .set("idle_unload_secs", s.idle_unload_secs)
         .set("image", image::ACTIVE.load(Ordering::SeqCst))
         .set("image_busy", image::BUSY.load(Ordering::SeqCst))
@@ -151,13 +160,26 @@ fn context_of(msg: &Json) -> usize {
 }
 
 fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool) -> Result<(), String> {
-    if lock(state).model.as_ref().map(|m| m.id == id && m.context == context && m.turbo == turbo && (variant.is_none() || m.variant.as_deref() == variant)).unwrap_or(false) {
+    let context = match catalog::MODELS.iter().find(|m| m.id == id && m.arch == deepseek::ARCH) {
+        Some(_) => context.min(deepseek::most_context(ensure_hw(state).primary_gpu().map(|g| g.usable_vram_bytes()).unwrap_or(0))),
+        None => context,
+    };
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = lock(state).model.as_mut().filter(|m| m.engine.deep.is_some()) {
+        m.turbo = turbo;
+    }
+    if lock(state).model.as_ref().map(|m| m.id == id && m.context == context && m.turbo == turbo && variant.map(|v| runtime::variant_for(id, v) == m.variant).unwrap_or(true)).unwrap_or(false) {
         return Ok(());
     }
     if image::BUSY.load(Ordering::SeqCst) {
         return Err("An image is being made right now. Wait for it to finish, or stop it in the Image tab.".into());
     }
+    let old = lock(state).model.as_ref().filter(|m| m.engine.deep.is_some()).map(|m| Arc::downgrade(&m.engine));
     unload(&mut lock(state));
+    if let Some(old) = old {
+        runtime::let_go(old);
+    }
     image::ACTIVE.store(false, Ordering::SeqCst);
     let prefer = {
         let h = ensure_hw(state);
@@ -168,7 +190,9 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
     let (engine, used) = runtime::load(id, compute_threads(), context, prefer.as_deref(), turbo)?;
     let engine = Arc::new(engine);
     let weak = Arc::downgrade(&engine);
-    runtime::start_ram_warm(&engine);
+    if !cfg!(target_os = "macos") {
+        runtime::start_ram_warm(&engine);
+    }
     runtime::WARMING.store(true, Ordering::Relaxed);
     std::thread::spawn(move || runtime::warm(weak));
     let mut s = lock(state);
@@ -321,10 +345,29 @@ fn handle(msg: Json, state: &Shared) {
             let video = msg.bool_of("video").unwrap_or(false);
             let engine = lock(state).model.as_ref().map(|m| Arc::clone(&m.engine));
             if let Some(engine) = engine {
+                let shared = Arc::clone(state);
                 std::thread::spawn(move || {
+                    let engine = if cfg!(target_os = "macos") {
+                        let held = Arc::downgrade(&engine);
+                        drop(engine);
+                        while held.strong_count() > 0 && (runtime::WARMING.load(Ordering::Relaxed) || !lock(&shared).gens.is_empty()) {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        let Some(engine) = held.upgrade() else { return };
+                        engine
+                    } else {
+                        engine
+                    };
                     let t = Instant::now();
-                    match runtime::prime(&engine, effort, video) {
-                        Ok(true) => ipc::log("info", format!("tool prefix cached in {:.1}s", t.elapsed().as_secs_f64())),
+                    let r = runtime::prime(&engine, effort, video);
+                    if !runtime::has_tool_base(&engine, effort, video) {
+                        ipc::send(&Json::obj().set("type", "prime_stopped"));
+                    }
+                    match r {
+                        Ok(true) => {
+                            ipc::log("info", format!("tool prefix cached in {:.1}s", t.elapsed().as_secs_f64()));
+                            runtime::settle(&engine);
+                        }
                         Ok(false) => {}
                         Err(e) => ipc::log("error", format!("tool prefix cache failed: {e}")),
                     }
@@ -464,11 +507,20 @@ fn handle(msg: Json, state: &Shared) {
             let cancel = Arc::new(AtomicBool::new(false));
             let wanted = msg.str_of("model").map(str::to_string);
             let want_variant = msg.str_of("variant").map(str::to_string);
+            if msg.get("agent").and_then(|a| a.bool_of("pc")).unwrap_or(false) && !wanted.as_deref().unwrap_or("").starts_with("qwen4") {
+                ipc::send(&error(Some(&gid), "PC Maxxer works with Qwen 4 only."));
+                return;
+            }
+            if msg.get("agent").and_then(|a| a.bool_of("video")).unwrap_or(false) && !wanted.as_deref().unwrap_or("").starts_with("qwen") {
+                ipc::send(&error(Some(&gid), "Videos work with Qwen models only."));
+                return;
+            }
+            let resolved = wanted.as_deref().zip(want_variant.as_deref()).map(|(m, v)| runtime::variant_for(m, v));
             let mismatch = {
                 let s = lock(state);
                 match (&s.model, &wanted) {
                     (None, _) => true,
-                    (Some(m), Some(w)) => &m.id != w || (want_variant.is_some() && m.variant != want_variant),
+                    (Some(m), Some(w)) => &m.id != w || resolved.as_ref().map(|v| v != &m.variant).unwrap_or(false),
                     _ => false,
                 }
             };
@@ -499,13 +551,20 @@ fn handle(msg: Json, state: &Shared) {
             let effort = if on_pc { tokenizer::Effort::Off } else { msg.str_of("effort").and_then(tokenizer::Effort::parse).unwrap_or(tokenizer::Effort::Off) };
             let mut params = runtime::GenParams::for_effort(effort, max_tokens);
             params.think_limit = msg.num_of("think_limit").map(|v| v.max(0.0) as usize).unwrap_or(0);
+            params.summary = msg.bool_of("summary").unwrap_or(false);
+            params.fold = msg.bool_of("fold").unwrap_or(false);
+            params.plain = msg.bool_of("plain").unwrap_or(false);
+            params.name = msg.bool_of("name").unwrap_or(false);
+            params.real = !turbo_of(&msg);
             let agent = msg.get("agent").map(|a| {
                 let mut cfg = tools::AgentCfg::new(a.str_of("workspace").map(std::path::PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(default_workspace));
                 cfg.allow = a.get("allow").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 cfg.bypass = a.bool_of("bypass").unwrap_or(false);
                 cfg.video = a.bool_of("video").unwrap_or(false);
                 cfg.pc = a.bool_of("pc").unwrap_or(false);
+                cfg.used = a.bool_of("used").unwrap_or(false);
                 cfg.session = a.str_of("session").unwrap_or("").to_string();
+                cfg.skills = a.get("skills").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(std::path::PathBuf::from)).filter(|p| p.is_dir()).collect()).unwrap_or_default();
                 if cfg.pc {
                     cfg.video = false;
                     cfg.bypass = true;
@@ -516,12 +575,17 @@ fn handle(msg: Json, state: &Shared) {
                 }
                 cfg
             });
-            let agent = agent.filter(|c| c.video || c.pc || tools::wants_tools(&messages));
+            let asked = &messages[..messages.len() - (params.summary as usize).min(messages.len())];
+            let wanted = tools::wants_tools(asked);
+            let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
+            let request = if engine.deep.is_some() { messages.iter().filter(|m| m.role == "user").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n") } else { String::new() };
+            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
             match agent {
                 Some(cfg) => {
                     let (tx, rx) = std::sync::mpsc::channel();
                     lock(&state).agents.insert(gid.clone(), tx);
                     std::thread::spawn(move || {
+                        runtime::await_warm(&cancel);
                         runtime::generate_agent(engine, gid.clone(), messages, params, cancel, cfg, rx);
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
@@ -531,6 +595,7 @@ fn handle(msg: Json, state: &Shared) {
                 }
                 None => {
                     std::thread::spawn(move || {
+                        runtime::await_warm(&cancel);
                         runtime::generate(engine, gid.clone(), messages, params, cancel);
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
@@ -774,7 +839,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
     }    let use_gpu = std::env::var("LMX_CPU").is_err();
     let mut gm = if use_gpu {
         let probe = hw::probe();
-        let gpu_info = probe.primary_gpu().filter(|g| g.discrete).map(|g| (g.index, g.usable_vram_bytes()));
+        let gpu_info = probe.compute_gpu().map(|g| (g.index, g.usable_vram_bytes()));
         match gpu_info {
             Some((i, budget)) => {
                 let t_up = std::time::Instant::now();
@@ -1381,6 +1446,27 @@ fn main() {
                 }
             }
         }
+        Some("download") => {
+            let Some(p) = args.get(1) else {
+                eprintln!("usage: lmx-engine download <job.json>");
+                std::process::exit(2);
+            };
+            if args.get(2).map(String::as_str) != Some("--own") && os::start_alone(&["download", p, "--own"]) {
+                std::process::exit(0);
+            }
+            std::process::exit(fetch::run(std::path::Path::new(p)));
+        }
+        Some("deepseek-starts") => {
+            let Some(out) = args.get(1) else {
+                eprintln!("usage: lmx-engine deepseek-starts <file>");
+                std::process::exit(2);
+            };
+            let r = runtime::load("deepseek-v4.1-flash", 4, 16384, Some("ud_iq1_s"), false).and_then(|(e, _)| runtime::make_starts(&e, std::path::Path::new(out)));
+            if let Err(e) = r {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Some("generate") => {
             let (Some(p), Some(msg)) = (args.get(1), args.get(2)) else {
                 eprintln!("usage: lmx-engine generate <first-shard.gguf> <message> [max_new_tokens] [xhigh|high|low|off]");
@@ -1409,8 +1495,8 @@ fn main() {
                 let cfg = tools::AgentCfg::new(default_workspace());
                 let msgs = [tokenizer::ChatMessage::new("system", tools::STATIC_PROMPT), tokenizer::ChatMessage::new("system", tools::system_prompt(&cfg)), tokenizer::ChatMessage::new("user", "List the files here.")];
                 let plain = tokenizer::chat_prompt(&t, &msgs[2..], tokenizer::Effort::Off).map(|v| v.len()).unwrap_or(0);
-                let base = tokenizer::chat_prompt_full(&t, &msgs[..1], tokenizer::Effort::Off, Some(&tools::schema()), false).map(|v| v.len()).unwrap_or(0);
-                let full = tokenizer::chat_prompt_with(&t, &msgs, tokenizer::Effort::Off, Some(&tools::schema())).map(|v| v.len()).unwrap_or(0);
+                let base = tokenizer::chat_prompt_full(&t, &msgs[..1], tokenizer::Effort::Off, Some(&tools::schema(false)), false).map(|v| v.len()).unwrap_or(0);
+                let full = tokenizer::chat_prompt_with(&t, &msgs, tokenizer::Effort::Off, Some(&tools::schema(false))).map(|v| v.len()).unwrap_or(0);
                 println!("plain chat prompt: {plain} tokens · tools prompt: {full} tokens, of which {base} are cached once per model load");
             }
             _ => eprintln!("usage: lmx-engine agent-prompt <gguf>"),

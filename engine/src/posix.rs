@@ -10,6 +10,7 @@ extern "C" {
     fn getrusage(who: c_int, usage: *mut [c_long; 18]) -> c_int;
     fn setpriority(which: c_int, who: u32, prio: c_int) -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
+    fn flock(fd: c_int, how: c_int) -> c_int;
     fn sysconf(name: c_int) -> c_long;
     fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -205,7 +206,17 @@ pub fn process_memory() -> Option<(u64, u64)> {
     Some((rss, anon))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn process_memory() -> Option<(u64, u64)> {
+    extern "C" {
+        fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *mut c_void) -> c_int;
+    }
+    let mut r = [0u64; 64];
+    let ok = unsafe { proc_pid_rusage(std::process::id() as c_int, 2, r.as_mut_ptr() as *mut c_void) } == 0;
+    ok.then_some((r[8], r[9]))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn process_memory() -> Option<(u64, u64)> {
     let r = rusage()?;
     let peak = r[4] as u64;
@@ -256,6 +267,22 @@ fn sysctl_u64(name: &str) -> Option<u64> {
         8 => u64::from_le_bytes(buf),
         _ => return None,
     })
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn cpu_brand() -> Option<String> {
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    if unsafe { sysctlbyname(c"machdep.cpu.brand_string".as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&buf[..len.min(buf.len())]).trim_matches(char::from(0)).trim().to_string();
+    (!s.is_empty()).then_some(s)
+}
+
+#[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+pub fn cpu_brand() -> Option<String> {
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -460,6 +487,17 @@ pub fn unicode_category(c: char) -> i8 {
 
 pub fn vulkan_get_instance_proc_addr() -> Option<*mut c_void> {
     use std::os::unix::ffi::OsStrExt;
+    #[cfg(target_os = "macos")]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            for (k, v) in [("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0"), ("MVK_CONFIG_LOG_LEVEL", "1")] {
+                if std::env::var_os(k).is_none() {
+                    std::env::set_var(k, v);
+                }
+            }
+        });
+    }
     let names: &[&str] = if cfg!(target_os = "macos") { &["libvulkan.1.dylib", "libvulkan.dylib", "libMoltenVK.dylib"] } else { &["libvulkan.so.1", "libvulkan.so"] };
     let mut dirs: Vec<std::path::PathBuf> = Vec::new();
     if cfg!(target_os = "macos") {
@@ -483,4 +521,106 @@ pub fn vulkan_get_instance_proc_addr() -> Option<*mut c_void> {
         }
     }
     None
+}
+
+const DIRECT_PAGE: usize = 4096;
+#[cfg(target_os = "linux")]
+const DIRECT: i32 = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0x10000 } else { 0x4000 };
+
+#[cfg(target_os = "linux")]
+pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).custom_flags(DIRECT).open(path).or_else(|_| std::fs::File::open(path))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+pub fn open_wide(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    open_raw(path)
+}
+
+pub fn read_at(f: &std::fs::File, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut got = 0;
+    while got < buf.len() {
+        let n = match f.read_at(&mut buf[got..], off + got as u64) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if n == 0 {
+            break;
+        }
+        got += n;
+        if n % DIRECT_PAGE != 0 {
+            break;
+        }
+    }
+    Ok(got)
+}
+
+pub fn read_many(f: &std::fs::File, at: &[u64], bufs: &mut [u8]) -> Result<(), String> {
+    if at.is_empty() {
+        return Ok(());
+    }
+    let each = bufs.len() / at.len() / DIRECT_PAGE * DIRECT_PAGE;
+    let list: Vec<(u64, usize, usize)> = at.iter().enumerate().map(|(i, o)| (*o, i * each, each)).collect();
+    read_spans(f, &list, bufs)
+}
+
+pub fn read_spans(f: &std::fs::File, list: &[(u64, usize, usize)], buf: &mut [u8]) -> Result<(), String> {
+    let mut jobs: Vec<(u64, &mut [u8])> = Vec::with_capacity(list.len());
+    let (mut rest, mut from) = (buf, 0);
+    for (off, at, len) in list {
+        let (_, r) = rest.split_at_mut(at - from);
+        let (a, r) = r.split_at_mut(*len);
+        jobs.push((*off, a));
+        rest = r;
+        from = at + len;
+    }
+    let per = jobs.len().div_ceil(8).max(1);
+    let bad = std::sync::Mutex::new(None);
+    std::thread::scope(|s| {
+        for part in jobs.chunks_mut(per) {
+            let bad = &bad;
+            s.spawn(move || {
+                for (off, buf) in part.iter_mut() {
+                    if let Err(e) = read_at(f, *off, buf) {
+                        *bad.lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+                    }
+                }
+            });
+        }
+    });
+    bad.into_inner().unwrap_or_else(|p| p.into_inner()).map_or(Ok(()), Err)
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_write_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().write(true).custom_flags(DIRECT).open(path).or_else(|_| std::fs::OpenOptions::new().write(true).open(path))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_write_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).open(path)
+}
+
+pub fn write_at(f: &std::fs::File, off: u64, buf: &[u8]) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(f, buf, off)
+}
+
+pub fn mark_sparse(_f: &std::fs::File) {}
+
+pub fn start_alone(_: &[&str]) -> bool {
+    false
+}
+
+pub fn lock_file(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
+    (unsafe { flock(f.as_raw_fd(), 6) } == 0).then_some(f)
 }

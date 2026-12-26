@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 x;
+    F32 tab;
+    uint len;
+    uint per;
+    float dir;
+} p;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationID.x;
+    uint tb = (row / p.per) * 64u;
+    float c = p.tab.v[tb + i];
+    float s = p.tab.v[tb + 32u + i] * p.dir;
+    uint b = (row + 1u) * p.len - 64u + 2u * i;
+    float x1 = p.x.v[b];
+    float x2 = p.x.v[b + 1u];
+    p.x.v[b] = x1 * c - x2 * s;
+    p.x.v[b + 1u] = x1 * s + x2 * c;
+}

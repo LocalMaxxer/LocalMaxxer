@@ -12,6 +12,7 @@ pub enum ChatStyle {
     Harmony,
     Glm,
     Gemma,
+    DeepSeek,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -24,9 +25,13 @@ pub struct Pre {
 pub const PRE_QWEN: Pre = Pre { marks: true, digits: 1, o200k: false };
 pub const PRE_LLAMA3: Pre = Pre { marks: false, digits: 3, o200k: false };
 pub const PRE_O200K: Pre = Pre { marks: true, digits: 3, o200k: true };
+pub const PRE_DS: Pre = Pre { marks: true, digits: 0, o200k: false };
+
+const THINK: [(&str, &str); 7] = [("<think>", "</think>"), ("<|channel>", "<channel|>"), ("<thinking>", "</thinking>"), ("<seed:think>", "</seed:think>"), ("[THINK]", "[/THINK]"), ("<|START_THINKING|>", "<|END_THINKING|>"), ("<|think_start|>", "<|think_end|>")];
 
 pub struct Tokenizer {
     pub style: ChatStyle,
+    thinks: bool,
     pub lfm_tools: bool,
     pub pre: Pre,
     pub bos: Option<u32>,
@@ -37,6 +42,7 @@ pub struct Tokenizer {
     cache: Mutex<HashMap<Vec<u8>, Vec<u32>>>,
     merges: Option<HashMap<Vec<u8>, u32>>,
     byte_ids: Vec<u32>,
+    said: Mutex<HashMap<u64, Vec<u32>>>,
 }
 
 fn byte_chars() -> [char; 256] {
@@ -101,7 +107,7 @@ impl Tokenizer {
         }
         let eos = g.u64("tokenizer.ggml.eos_token_id").ok_or("eos token id missing")? as u32;
         let bos = g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
-        Ok(Tokenizer { style: ChatStyle::Gemma, lfm_tools: false, pre: PRE_QWEN, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: Some(merges), byte_ids })
+        Ok(Tokenizer { style: ChatStyle::Gemma, thinks: true, lfm_tools: false, pre: PRE_QWEN, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: Some(merges), byte_ids, said: Default::default() })
     }
 
     fn encode_spm_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
@@ -160,6 +166,7 @@ impl Tokenizer {
             "qwen4" | "qwen35" | "qwen2" => PRE_QWEN,
             "lfm2" | "llama-bpe" | "llama3" | "smaug-bpe" | "glm4" => PRE_LLAMA3,
             "gpt-4o" | "o200k" => PRE_O200K,
+            "joyai-llm" => PRE_DS,
             other => return Err(format!("unsupported pre-tokenizer '{other}'")),
         };
         let tokens = g.get("tokenizer.ggml.tokens").and_then(|v| v.as_arr()).ok_or("vocabulary missing")?;
@@ -196,11 +203,29 @@ impl Tokenizer {
         }
         let eos = g.u64("tokenizer.ggml.eos_token_id").ok_or("eos token id missing")? as u32;
         let tpl = g.str("tokenizer.chat_template").unwrap_or("");
-        let style = if tpl.contains("<|channel|>") { ChatStyle::Harmony } else if tpl.contains("[gMASK]") { ChatStyle::Glm } else if tpl.contains("Reasoning effort") || tpl.is_empty() { ChatStyle::Qwen4 } else if tpl.contains("enable_thinking") { ChatStyle::QwenHybrid } else if tpl.contains("<think>") && !tpl.contains("reasoning_content") { ChatStyle::ThinkPlain } else { ChatStyle::QwenPlain };
+        let style = if specials_by_text.contains_key(DSML) { ChatStyle::DeepSeek } else if tpl.contains("<|channel|>") { ChatStyle::Harmony } else if tpl.contains("[gMASK]") { ChatStyle::Glm } else if tpl.contains("Reasoning effort") || tpl.is_empty() { ChatStyle::Qwen4 } else if tpl.contains("enable_thinking") { ChatStyle::QwenHybrid } else if tpl.contains("<think>") && !tpl.contains("reasoning_content") { ChatStyle::ThinkPlain } else { ChatStyle::QwenPlain };
         let head: String = tpl.chars().take(400).collect();
-        let bos = if head.contains("bos_token") { g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32) } else { None };
+        let bos = if style == ChatStyle::DeepSeek || head.contains("bos_token") { g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32) } else { None };
         let lfm_tools = tpl.contains("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_end|>");
-        Ok(Tokenizer { style, lfm_tools, pre, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: None, byte_ids: Vec::new() })
+        let thinks = THINK.iter().any(|(a, _)| tpl.contains(a));
+        Ok(Tokenizer { style, thinks, lfm_tools, pre, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: None, byte_ids: Vec::new(), said: Default::default() })
+    }
+
+    pub fn remember(&self, reasoning: &str, content: &str, calls: &[ToolCall], ids: &[u32]) {
+        if let Ok(mut m) = self.said.lock() {
+            if m.len() > 4000 {
+                m.clear();
+            }
+            if self.style == ChatStyle::DeepSeek {
+                m.insert(said_key("", content, calls), ids.to_vec());
+            }
+            m.insert(said_key(reasoning, content, calls), ids.to_vec());
+        }
+    }
+
+    fn recall(&self, m: &ChatMessage) -> Option<Vec<u32>> {
+        let said = self.said.lock().ok()?;
+        said.get(&said_key(&m.reasoning, &m.content, &m.tool_calls)).or_else(|| said.get(&said_key("", &m.content, &m.tool_calls))).cloned()
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -209,6 +234,21 @@ impl Tokenizer {
 
     pub fn special(&self, text: &str) -> Option<u32> {
         self.specials_by_text.get(text).copied()
+    }
+
+    pub fn think_marks(&self) -> Option<(u32, u32)> {
+        THINK.iter().find_map(|(a, b)| Some((self.special(a)?, self.special(b)?)))
+    }
+
+    pub fn reply_at(&self, ids: &[u32]) -> Option<usize> {
+        let from = ids.len().saturating_sub(16);
+        let starts: Vec<u32> = ["<|im_start|>", "<|assistant|>", "<|turn>", "<|start|>", "<｜Assistant｜>"].iter().filter_map(|t| self.special(t)).collect();
+        ids[from..].iter().rposition(|t| starts.contains(t)).map(|i| from + i)
+    }
+
+    pub fn opens_think(&self, ids: &[u32]) -> bool {
+        let Some((open, shut)) = self.think_marks() else { return false };
+        ids[ids.len().saturating_sub(8)..].iter().rev().find(|t| **t == open || **t == shut) == Some(&open)
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
@@ -351,6 +391,9 @@ fn is_nl(c: char) -> bool {
 }
 pub fn pretokenize_with(text: &str, pre: Pre) -> Vec<&str> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if pre.digits == 0 {
+        return split_ds(text, &chars);
+    }
     let n = chars.len();
     let at = |i: usize| chars[i].1;
     let byte_at = |i: usize| if i < n { chars[i].0 } else { text.len() };
@@ -360,6 +403,98 @@ pub fn pretokenize_with(text: &str, pre: Pre) -> Vec<&str> {
         let end = match_at(&chars, i, &at, pre);
         let end = if end <= i { i + 1 } else { end };
         out.push(&text[byte_at(i)..byte_at(end)]);
+        i = end;
+    }
+    out
+}
+
+fn split_ds<'a>(text: &'a str, chars: &[(usize, char)]) -> Vec<&'a str> {
+    let n = chars.len();
+    let pos = |i: usize| if i < n { chars[i].0 } else { text.len() };
+    let at = |i: usize| chars[i].1;
+    let cjk = |c: char| matches!(c as u32, 0x4E00..=0x9FA5 | 0x3040..=0x30FF);
+    let ps = |c: char| if c.is_ascii() { c.is_ascii_punctuation() } else { (19..=29).contains(&unicode_category(c)) };
+    let lm = |c: char| is_l(c) || is_m(c);
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let s = i;
+        if is_n(at(i)) {
+            while i < n && i - s < 3 && is_n(at(i)) {
+                i += 1;
+            }
+            out.push(&text[pos(s)..pos(i)]);
+            continue;
+        }
+        if cjk(at(i)) {
+            while i < n && cjk(at(i)) {
+                i += 1;
+            }
+            out.push(&text[pos(s)..pos(i)]);
+            continue;
+        }
+        let mut end = i;
+        while end < n && !is_n(at(end)) && !cjk(at(end)) {
+            end += 1;
+        }
+        let mut loose = i;
+        while i < end {
+            let c = at(i);
+            let mut j = i;
+            if c.is_ascii_punctuation() && i + 1 < end && at(i + 1).is_ascii_alphabetic() {
+                j = i + 1;
+                while j < end && at(j).is_ascii_alphabetic() {
+                    j += 1;
+                }
+            }
+            if j == i {
+                let k = if !is_nl(c) && !is_l(c) && !ps(c) && i + 1 < end && lm(at(i + 1)) { i + 1 } else { i };
+                if lm(at(k)) {
+                    j = k;
+                    while j < end && lm(at(j)) {
+                        j += 1;
+                    }
+                }
+            }
+            if j == i {
+                let k = if c == ' ' && i + 1 < end && ps(at(i + 1)) { i + 1 } else { i };
+                if ps(at(k)) {
+                    j = k;
+                    while j < end && ps(at(j)) {
+                        j += 1;
+                    }
+                    while j < end && is_nl(at(j)) {
+                        j += 1;
+                    }
+                }
+            }
+            if j == i && is_s(c) {
+                let mut run = i;
+                while run < end && is_s(at(run)) {
+                    run += 1;
+                }
+                j = if let Some(k) = (i..run).rev().find(|&k| is_nl(at(k))) {
+                    k + 1
+                } else if run == end || run - i < 2 {
+                    run
+                } else {
+                    run - 1
+                };
+            }
+            if j == i {
+                i += 1;
+                continue;
+            }
+            if loose < i {
+                out.push(&text[pos(loose)..pos(i)]);
+            }
+            out.push(&text[pos(i)..pos(j)]);
+            i = j;
+            loose = j;
+        }
+        if loose < end {
+            out.push(&text[pos(loose)..pos(end)]);
+        }
         i = end;
     }
     out
@@ -605,10 +740,128 @@ pub fn chat_prompt_with(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
 }
 
 pub fn supports_tools(tok: &Tokenizer) -> bool {
-    if tok.lfm_tools {
+    if tok.lfm_tools || tok.style == ChatStyle::DeepSeek {
         return true;
     }
     !matches!(tok.style, ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma) && tok.special("<tool_call>").is_some() && tok.special("</tool_call>").is_some()
+}
+
+pub const DSML: &str = "｜DSML｜";
+const DS_TOOLS: &str = "## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"$TOOL_NAME\">\n<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n...\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n...\n</｜DSML｜ invoke>\n</｜DSML｜ calls>\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\nOtherwise, output directly after </think> with tool calls or final response.\n\n### Available Tool Schemas\n\n";
+const DS_RULE: &str = "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n";
+
+fn said_key(reasoning: &str, content: &str, calls: &[ToolCall]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    reasoning.trim().hash(&mut h);
+    content.trim().hash(&mut h);
+    for c in calls {
+        c.name.hash(&mut h);
+        for (k, v) in &c.args {
+            k.hash(&mut h);
+            v.trim_end().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+pub fn encode_marked(tok: &Tokenizer, text: &str, ids: &mut Vec<u32>) {
+    let mut rest = text;
+    while let Some((at, mark)) = [DSML, "<think>", "</think>"].iter().filter_map(|m| rest.find(m).map(|i| (i, *m))).min() {
+        ids.extend(tok.encode(&rest[..at]));
+        match tok.special(mark) {
+            Some(id) => ids.push(id),
+            None => ids.extend(tok.encode(mark)),
+        }
+        rest = &rest[at + mark.len()..];
+    }
+    ids.extend(tok.encode(rest));
+}
+
+fn plain_json(v: &str) -> bool {
+    let t = v.trim();
+    matches!(t, "true" | "false" | "null") || (t == v && t.parse::<f64>().is_ok() && t.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-')))
+}
+
+fn deepseek_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {
+    let sp = |t: &str| tok.special(t).ok_or(format!("vocabulary has no {t}"));
+    let (sys, user, asst, open, shut) = (sp("<｜System｜>")?, sp("<｜User｜>")?, sp("<｜Assistant｜>")?, sp("<think>")?, sp("</think>")?);
+    let think = effort != Effort::Off;
+    let mut ids: Vec<u32> = tok.bos.into_iter().collect();
+    let lead = messages.first().filter(|m| m.role == "system" || m.role == "developer");
+    if lead.is_some() || think || tools.is_some() {
+        ids.push(sys);
+        let mut head = String::new();
+        if think {
+            let n = match effort {
+                Effort::XHigh => 100,
+                Effort::High => 75,
+                _ => 50,
+            };
+            head += &format!("Reasoning Effort: {n} (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
+        }
+        head += lead.map(|m| m.content.as_str()).unwrap_or("");
+        ids.extend(tok.encode(&head));
+    }
+    if let Some(t) = tools {
+        let list: Vec<&str> = t.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| l.strip_prefix("{\"type\": \"function\", \"function\": ").and_then(|r| r.strip_suffix('}')).unwrap_or(l)).collect();
+        encode_marked(tok, &format!("\n\n{DS_TOOLS}"), &mut ids);
+        ids.extend(tok.encode(&format!("{}{DS_RULE}", list.join("\n"))));
+    }
+    let mut turn: Vec<String> = Vec::new();
+    let flush = |turn: &mut Vec<String>, ids: &mut Vec<u32>| {
+        if !turn.is_empty() {
+            ids.push(user);
+            ids.extend(tok.encode(&turn.join("\n\n")));
+            turn.clear();
+        }
+    };
+    let more = if lead.is_some() { messages[1..].iter().take_while(|m| m.role == "system" || m.role == "developer").count() } else { 0 };
+    for m in &messages[lead.is_some() as usize..][..more] {
+        ids.extend(tok.encode(&format!("\n\n{}", m.content)));
+    }
+    for m in &messages[lead.is_some() as usize + more..] {
+        match m.role.as_str() {
+            "user" => turn.push(m.content.clone()),
+            "tool" => turn.push(format!("<tool_result>{}</tool_result>", m.content)),
+            "system" | "developer" => {
+                flush(&mut turn, &mut ids);
+                ids.push(sys);
+                ids.extend(tok.encode(&m.content));
+            }
+            "assistant" => {
+                flush(&mut turn, &mut ids);
+                ids.push(asst);
+                if let Some(v) = tok.recall(m) {
+                    ids.extend(v);
+                } else {
+                    ids.push(shut);
+                    ids.extend(tok.encode(m.content.trim()));
+                    if !m.tool_calls.is_empty() {
+                        encode_marked(tok, &format!("\n\n<{DSML} calls>\n"), &mut ids);
+                        for c in &m.tool_calls {
+                            encode_marked(tok, &format!("<{DSML} invoke name=\"{}\">\n", c.name), &mut ids);
+                            for (k, v) in &c.args {
+                                encode_marked(tok, &format!("<{DSML} parameter name=\"{k}\" string=\"{}\">", !plain_json(v)), &mut ids);
+                                ids.extend(tok.encode(v));
+                                encode_marked(tok, &format!("</{DSML} parameter>\n"), &mut ids);
+                            }
+                            encode_marked(tok, &format!("</{DSML} invoke>\n"), &mut ids);
+                        }
+                        encode_marked(tok, &format!("</{DSML} calls>"), &mut ids);
+                    }
+                }
+                ids.push(tok.eos);
+            }
+            other => return Err(format!("unsupported role '{other}'")),
+        }
+    }
+    flush(&mut turn, &mut ids);
+    if add_gen {
+        ids.push(asst);
+        ids.push(if think { open } else { shut });
+    }
+    Ok(ids)
 }
 
 fn gemma_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, add_gen: bool) -> Result<Vec<u32>, String> {
@@ -726,6 +979,11 @@ fn harmony_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, add
     if add_gen {
         ids.push(start);
         ids.extend(tok.encode("assistant"));
+        if effort == Effort::Off {
+            ids.push(chan);
+            ids.extend(tok.encode("final"));
+            ids.push(msg);
+        }
     }
     Ok(ids)
 }
@@ -784,6 +1042,7 @@ fn lfm_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: 
         ids.extend(tok.encode("\n"));
     }
     let last_user = messages.iter().rposition(|m| m.role == "user");
+    let shut = if effort == Effort::Off { think.0.into_iter().chain(think.1).collect() } else { Vec::new() };
     for (i, m) in messages.iter().enumerate() {
         if Some(i) == skip {
             continue;
@@ -804,6 +1063,8 @@ fn lfm_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: 
                         ids.push(a);
                         ids.extend(tok.encode(m.reasoning.trim()));
                         ids.push(b);
+                    } else {
+                        ids.extend(&shut);
                     }
                 }
                 ids.extend(tok.encode(m.content.trim()));
@@ -818,17 +1079,33 @@ fn lfm_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: 
             other => return Err(format!("unsupported role '{other}'")),
         }
     }
-    let _ = effort;
     if add_gen {
         ids.push(start);
         ids.extend(tok.encode("assistant\n"));
+        ids.extend(&shut);
     }
     Ok(ids)
+}
+
+pub fn close_think(tok: &Tokenizer, ids: &mut Vec<u32>) {
+    let (Some(open), Some(shut)) = (tok.special("<think>"), tok.special("</think>")) else { return };
+    match ids.iter().rposition(|t| *t == open) {
+        Some(i) if i + 1 == ids.len() => ids.push(shut),
+        Some(i) if i + 2 == ids.len() && ids[i + 1] != shut => {
+            ids.extend(tok.encode("\n"));
+            ids.push(shut);
+            ids.extend(tok.encode("\n\n"));
+        }
+        _ => {}
+    }
 }
 
 pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {
     if tok.lfm_tools {
         return lfm_prompt(tok, messages, effort, tools, add_gen);
+    }
+    if tok.style == ChatStyle::DeepSeek {
+        return deepseek_prompt(tok, messages, effort, tools, add_gen);
     }
     if tok.style == ChatStyle::Harmony {
         return harmony_prompt(tok, messages, effort, add_gen);
@@ -887,6 +1164,13 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
             "assistant" => {
                 ids.push(start);
                 ids.extend(tok.encode("assistant\n"));
+                if let Some(v) = tok.recall(m).filter(|_| style == ChatStyle::Qwen4) {
+                    ids.push(think);
+                    ids.extend(v);
+                    ids.push(end);
+                    ids.extend(tok.encode("\n"));
+                    continue;
+                }
                 if style == ChatStyle::Qwen4 {
                     ids.push(think);
                     ids.extend(tok.encode(m.reasoning.trim()));
@@ -937,7 +1221,13 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
                 ids.extend(tok.encode("\n"));
             }
         }
-        ChatStyle::QwenPlain | ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma => {}
+        ChatStyle::QwenPlain if tok.thinks && effort == Effort::Off => {
+            ids.push(think);
+            ids.extend(tok.encode("\n\n"));
+            ids.push(think_end);
+            ids.extend(tok.encode("\n\n"));
+        }
+        ChatStyle::QwenPlain | ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::DeepSeek => {}
         ChatStyle::ThinkPlain => {
             if effort == Effort::Off {
                 ids.push(think);

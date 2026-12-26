@@ -189,6 +189,7 @@ export class PcOverlay {
       thickFrame: false,
       alwaysOnTop: true,
       type: process.platform === 'darwin' ? 'panel' : 'toolbar',
+      ...(process.platform === 'darwin' ? { enableLargerThanScreen: true } : {}),
       show: false,
       title: o.title ?? 'PC Maxxer',
       webPreferences: webPrefs(o.preload),

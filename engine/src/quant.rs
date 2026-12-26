@@ -254,6 +254,20 @@ fn block(ty: u32, b: &[u8], y: &mut [f32]) {
                 }
             }
         }
+        19 => {
+            let d = h(b, 0);
+            for ib in 0..8 {
+                let qh = rd16(b, 34 + 2 * ib) as usize;
+                let delta = if qh & 0x8000 != 0 { -0.125 } else { 0.125 };
+                let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+                for l in 0..4 {
+                    let g = crate::iq1grid::IQ1_PACKED[b[2 + 4 * ib + l] as usize | (((qh >> (3 * l)) & 7) << 8)];
+                    for j in 0..8 {
+                        y[32 * ib + 8 * l + j] = dl * (((g >> (2 * j)) & 3) as f32 - 1.0 + delta);
+                    }
+                }
+            }
+        }
         16 => {
             let d = h(b, 0);
             for ib in 0..8 {
@@ -340,7 +354,7 @@ fn block(ty: u32, b: &[u8], y: &mut [f32]) {
 }
 
 pub fn supported(ty: u32) -> bool {
-    matches!(ty, 0 | 1 | 30 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 20 | 21 | 22 | 23 | 39)
+    matches!(ty, 0 | 1 | 30 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 39)
 }
 
 pub fn dequantize(ty: u32, src: &[u8], n: usize, out: &mut [f32]) -> Result<(), String> {

@@ -1,0 +1,38 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "fast.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 x;
+    U32 o;
+    uint cols;
+    uint n;
+} p;
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    uint nb = p.cols >> 5;
+    if (b >= p.n * nb) return;
+    uint t = b / nb;
+    uint c = b - t * nb;
+    vec4 v[8];
+    vec4 m = vec4(0.0);
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        v[k] = p.x.v[b * 8u + k];
+        m = max(m, abs(v[k]));
+    }
+    float top = max(max(m.x, m.y), max(m.z, m.w));
+    float inv = top > 0.0 ? 127.0 / top : 0.0;
+    ivec4 s = ivec4(0);
+    uint d = t * nb * 10u;
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        ivec4 q = ivec4(roundEven(v[k] * inv));
+        s += q;
+        p.o.v[d + c * 8u + k] = bytes4(q);
+    }
+    p.o.v[d + nb * 8u + 2u * c] = floatBitsToUint(top / 127.0);
+    p.o.v[d + nb * 8u + 2u * c + 1u] = floatBitsToUint(top / 127.0 * float(s.x + s.y + s.z + s.w));
+}

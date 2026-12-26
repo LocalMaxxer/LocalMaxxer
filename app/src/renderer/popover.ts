@@ -17,8 +17,8 @@ export interface PopSection {
 
 let closeOpen: (() => void) | null = null;
 
-export function iconPop(opts: { icon: string | SVGElement; tip: string; on?: boolean; disabled?: boolean; sections: () => PopSection[]; label?: string; width?: number }): HTMLElement {
-  const btn = h('button', { class: `ctl-icon ${opts.on ? 'on' : ''} ${opts.label ? 'with-label' : ''}`, type: 'button', 'data-tip': opts.tip, 'aria-label': opts.tip, 'aria-haspopup': 'menu', 'aria-expanded': 'false', disabled: !!opts.disabled },
+export function iconPop(opts: { icon: string | SVGElement; tip: string; on?: boolean; off?: boolean; disabled?: boolean; sections: () => PopSection[]; label?: string; width?: number }): HTMLElement {
+  const btn = h('button', { class: `ctl-icon ${opts.on ? 'on' : ''} ${opts.off ? 'off' : ''} ${opts.label ? 'with-label' : ''}`, type: 'button', 'data-tip': opts.tip, 'aria-label': opts.tip, 'aria-haspopup': 'menu', 'aria-expanded': 'false', disabled: !!opts.disabled },
     typeof opts.icon === 'string' ? icon(opts.icon, 16) : opts.icon,
     opts.label ? h('span', { class: 'ctl-icon-label' }, opts.label) : null,
   ) as HTMLButtonElement;

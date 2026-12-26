@@ -1,0 +1,45 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 1u;
+#include "fast.glsl"
+
+layout(push_constant) uniform P {
+    U128 qs;
+    F32 sc;
+    U128 x;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint x_stride;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint nb = p.cols >> 5;
+    float acc[N];
+    [[unroll]] for (uint t = 0u; t < N; t++) acc[t] = 0.0;
+    Span xs[N];
+    for (uint b = 0u; b < nb; b += 4u) {
+        if ((b & (HALF - 1u)) == 0u) {
+            [[unroll]] for (uint t = 0u; t < N; t++) xs[t] = span(p.x, t * p.x_stride, nb, b);
+        }
+        uvec4 q[8];
+        float s[4];
+        [[unroll]] for (uint k = 0u; k < 8u; k++) q[k] = p.qs.v[((g * nb + b) * 2u + k) * 64u + lane];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) s[k] = p.sc.v[(g * nb + b + k) * 64u + lane];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            uvec4 u = q[2u * k];
+            uvec4 v = q[2u * k + 1u];
+            [[unroll]] for (uint t = 0u; t < N; t++) {
+                uvec4 a;
+                uvec4 c;
+                vec2 e;
+                ask(xs[t], p.x, t * p.x_stride, nb, b + k, a, c, e);
+                acc[t] += s[k] * e.x * float(dot4(u.x, a.x) + dot4(u.y, a.y) + dot4(u.z, a.z) + dot4(u.w, a.w) + dot4(v.x, c.x) + dot4(v.y, c.y) + dot4(v.z, c.z) + dot4(v.w, c.w));
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < N; t++) p.y.v[t * p.rows + g * 64u + lane] = acc[t];
+}

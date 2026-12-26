@@ -1,12 +1,14 @@
-type Family = 'c' | 'py' | 'sh' | 'ps' | 'sql' | 'html' | 'css' | 'json' | 'yaml' | 'diff' | 'plain';
+import { posix, powershell } from './shell.js';
+
+type Family = 'c' | 'py' | 'sh' | 'bash' | 'ps' | 'sql' | 'html' | 'css' | 'json' | 'yaml' | 'diff' | 'plain';
 
 const ALIASES: Record<string, Family> = {
   js: 'c', javascript: 'c', jsx: 'c', ts: 'c', typescript: 'c', tsx: 'c', mjs: 'c', cjs: 'c', node: 'c',
   java: 'c', c: 'c', h: 'c', cpp: 'c', 'c++': 'c', cc: 'c', hpp: 'c', cs: 'c', csharp: 'c', go: 'c', golang: 'c',
   rust: 'c', rs: 'c', kotlin: 'c', kt: 'c', swift: 'c', php: 'c', dart: 'c', scala: 'c', zig: 'c', glsl: 'c', hlsl: 'c', wgsl: 'c', objc: 'c', groovy: 'c', gradle: 'c',
   python: 'py', py: 'py', python3: 'py', ruby: 'py', rb: 'py',
-  bash: 'sh', sh: 'sh', shell: 'sh', zsh: 'sh', console: 'sh', terminal: 'sh', dockerfile: 'sh', docker: 'sh', makefile: 'sh', make: 'sh',
-  powershell: 'ps', ps1: 'ps', pwsh: 'ps', ps: 'ps', bat: 'ps', cmd: 'ps', batch: 'ps',
+  bash: 'bash', sh: 'bash', shell: 'bash', zsh: 'bash', fish: 'bash', ksh: 'bash', console: 'bash', terminal: 'bash', dockerfile: 'sh', docker: 'sh', makefile: 'sh', make: 'sh',
+  powershell: 'ps', ps1: 'ps', pwsh: 'ps', ps: 'ps', psm1: 'ps', psd1: 'ps', bat: 'ps', cmd: 'ps', batch: 'ps',
   sql: 'sql', mysql: 'sql', postgres: 'sql', postgresql: 'sql', sqlite: 'sql',
   html: 'html', htm: 'html', xhtml: 'html', xml: 'html', svg: 'html', vue: 'html', svelte: 'html', xaml: 'html', astro: 'html',
   css: 'css', scss: 'css', sass: 'css', less: 'css',
@@ -19,7 +21,6 @@ const C_KW = 'abstract as async await break case catch class const continue crat
 const C_TYPES = 'bool boolean byte char double f32 f64 float i8 i16 i32 i64 i128 int isize long number object short str string String u8 u16 u32 u64 u128 uint usize Vec Option Result Some None Ok Err any unknown never undefined';
 const PY_KW = 'and as assert async await break class continue def del elif else except False finally for from global if import in is lambda None nonlocal not or pass raise return True try while with yield match case self print len range end begin module require puts unless';
 const SH_KW = 'if then else elif fi for while until do done case esac in function return exit export local readonly echo cd ls cp mv rm mkdir sudo source set unset shift break continue true false FROM RUN CMD COPY ADD ENV WORKDIR EXPOSE ENTRYPOINT ARG USER VOLUME';
-const PS_KW = 'begin break catch class continue data do dynamicparam else elseif end exit filter finally for foreach from function if in param process return switch throw trap try until using var while true false null';
 const SQL_KW = 'select from where insert into values update set delete create table drop alter add column index primary key foreign references join left right inner outer full on group by order having limit offset as and or not null is in like between distinct union all case when then else end exists default unique view returning with';
 
 function words(list: string, ci = false): RegExp {
@@ -30,7 +31,6 @@ const C_KW_RE = words(C_KW);
 const C_TYPE_RE = words(C_TYPES);
 const PY_KW_RE = words(PY_KW);
 const SH_KW_RE = words(SH_KW);
-const PS_KW_RE = words(PS_KW, true);
 const SQL_KW_RE = words(SQL_KW, true);
 
 type Emit = (text: string, cls: string | null) => void;
@@ -49,7 +49,7 @@ function ident(kw: RegExp, types: RegExp | null, text: string, next: string, pre
   return null;
 }
 
-const SPECS: Record<Exclude<Family, 'html' | 'css'>, Spec> = {
+const SPECS: Record<Exclude<Family, 'html' | 'css' | 'bash' | 'ps'>, Spec> = {
   c: {
     re: /(?<com>\/\/[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|(?<str>`(?:\\[\s\S]|[^`\\])*`?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n]){0,8}'?)|(?<num>\b(?:0x[\da-fA-F_]+|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?)[a-zA-Z0-9]*\b)|(?<attr>#\[[^\]\n]*\]|@[A-Za-z_]\w*)|(?<arrow>=>)|(?<id>[A-Za-z_$][\w$]*!?)/g,
     classify: (g, t, next, prev) => {
@@ -69,19 +69,6 @@ const SPECS: Record<Exclude<Family, 'html' | 'css'>, Spec> = {
   sh: {
     re: /(?<com>(?:^|(?<=\s))#[^\n]*)|(?<str>"(?:\\.|[^"\\])*"?|'[^']*'?)|(?<var>\$\{[^}\n]*\}|\$[A-Za-z_]\w*|\$[0-9@#?*$!])|(?<flag>(?<=\s)--?[A-Za-z][\w-]*)|(?<num>\b\d+\b)|(?<id>[A-Za-z_][\w.-]*)/gm,
     classify: (g, t) => (g.com ? 'com' : g.str ? 'str' : g.var ? 'var' : g.flag ? 'attr' : g.num ? 'num' : SH_KW_RE.test(t) ? 'kw' : null),
-  },
-  ps: {
-    re: /(?<com>#[^\n]*|<#[\s\S]*?(?:#>|$)|(?:^|(?<=\s))(?:REM|::)[^\n]*)|(?<str>"(?:`.|[^"`])*"?|'[^']*'?)|(?<var>\$[A-Za-z_][\w:]*|%[A-Za-z_]\w*%)|(?<flag>(?<=\s)-[A-Za-z][\w]*)|(?<num>\b\d+(?:\.\d+)?\b)|(?<id>[A-Za-z_][\w-]*)/gm,
-    classify: (g, t) => {
-      if (g.com) return 'com';
-      if (g.str) return 'str';
-      if (g.var) return 'var';
-      if (g.flag) return 'attr';
-      if (g.num) return 'num';
-      if (PS_KW_RE.test(t)) return 'kw';
-      if (/^[A-Z][a-z]+-[A-Z][A-Za-z]+$/.test(t)) return 'fn';
-      return null;
-    },
   },
   sql: {
     re: /(?<com>--[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|(?<str>'(?:''|[^'])*'?|"[^"\n]*"?)|(?<num>\b\d+(?:\.\d+)?\b)|(?<id>[A-Za-z_]\w*)/g,
@@ -270,6 +257,46 @@ export function familyOf(lang: string): Family {
   return ALIASES[l] ?? 'plain';
 }
 
+function tokenize(code: string, fam: Family, emit: Emit): void {
+  if (fam === 'html') htmlTokens(code, emit);
+  else if (fam === 'css') cssTokens(code, emit, false);
+  else if (fam === 'bash') posix(code, emit);
+  else if (fam === 'ps') powershell(code, emit);
+  else runSpec(code, SPECS[fam], emit);
+}
+
+export function langOf(path?: string): string {
+  const name = (path ?? '').trim().split(/[\\/]/).pop()?.toLowerCase() ?? '';
+  const dot = name.lastIndexOf('.');
+  const ext = dot >= 0 ? name.slice(dot + 1) : name;
+  return Object.hasOwn(ALIASES, ext) ? ext : '';
+}
+
+export function sniff(code: string): string {
+  const t = code.trimStart().slice(0, 4000);
+  if (/^<(?:!doctype|\?xml|!--|[a-z][\w-]*[\s>/])/i.test(t)) return 'html';
+  if (/^[[{]\s*(?:"|\]|\}|\{|\[)/.test(t)) return 'json';
+  if (/^(?:from [\w.]+ import |import [\w.]+(?: as \w+)?\s*$|def \w+\(|class \w+[:(])/m.test(t)) return 'py';
+  const script = /\b(?:const|let|var|function|return|export|import)\b|=>/.test(t);
+  if (!script && /[^{};]+\{\s*$/m.test(t) && /^\s*[\w-]+\s*:\s*[^;{}]+;/m.test(t)) return 'css';
+  if (script && /[;{}()]/.test(t)) return 'js';
+  return '';
+}
+
+export type Line = [string, string | null][];
+
+export function lineTokens(code: string, lang: string): Line[] {
+  if (!lang || code.length > 400_000) return code.split('\n').map((l) => (l ? [[l, null]] : []));
+  const out: Line[] = [[]];
+  tokenize(code, familyOf(lang), (text, cls) => {
+    text.split('\n').forEach((part, i) => {
+      if (i) out.push([]);
+      if (part) out[out.length - 1].push([part, cls]);
+    });
+  });
+  return out;
+}
+
 export function highlight(code: string, lang: string): DocumentFragment {
   const frag = document.createDocumentFragment();
   if (code.length > 200_000) {
@@ -294,9 +321,7 @@ export function highlight(code: string, lang: string): DocumentFragment {
     s.textContent = text;
     frag.append(s);
   };
-  if (fam === 'html') htmlTokens(code, emit);
-  else if (fam === 'css') cssTokens(code, emit, false);
-  else runSpec(code, SPECS[fam], emit);
+  tokenize(code, fam, emit);
   if (plain) frag.append(plain);
   return frag;
 }

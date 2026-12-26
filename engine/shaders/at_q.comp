@@ -1,0 +1,32 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U2 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 x;
+    F32 rope;
+    U2 o;
+    uint n;
+} p;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= p.n * 1024u) return;
+    uint head = id >> 4;
+    uint b = id & 15u;
+    uint rb = (head >> 6) * 64u + (b & 1u) * 16u;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        vec4 v = p.x.v[id * 8u + i];
+        if (b >= 14u) {
+            vec2 c = vec2(p.rope.v[rb + 2u * i], p.rope.v[rb + 2u * i + 1u]);
+            vec2 s = vec2(p.rope.v[rb + 32u + 2u * i], p.rope.v[rb + 33u + 2u * i]);
+            v = vec4(v.x * c.x - v.y * s.x, v.x * s.x + v.y * c.x, v.z * c.y - v.w * s.y, v.z * s.y + v.w * c.y);
+        }
+        p.o.v[id * 8u + i] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+    }
+}

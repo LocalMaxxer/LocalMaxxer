@@ -1,5 +1,6 @@
 import { h, icon } from './dom.js';
 import { highlight } from './highlight.js';
+import { bareCode, bareTable, proseBox, unbox } from './bare.js';
 
 export function copyButton(getText: () => string, label = 'Copy'): HTMLButtonElement {
   const text = h('span', null, label);
@@ -19,20 +20,74 @@ export function copyButton(getText: () => string, label = 'Copy'): HTMLButtonEle
   return btn;
 }
 
+const WEB = /^(?:https?:\/\/|www\.)[^\s<>"]+$/i;
+
+function link(url: string, ...label: Node[]): HTMLElement {
+  const to = /^www\./i.test(url) ? `https://${url}` : url;
+  const el = h('a', { class: 'md-link', href: to, title: to }, ...(label.length ? label : [document.createTextNode(url)]));
+  el.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    void window.lmx.openLink(to);
+  });
+  return el;
+}
+
+function trimUrl(raw: string): string {
+  let u = raw.replace(/[.,;:!?…]+$/, '');
+  while (/[)\]]$/.test(u)) {
+    const [open, shut] = u.endsWith(')') ? ['(', ')'] : ['[', ']'];
+    if (u.split(open).length >= u.split(shut).length) break;
+    u = u.slice(0, -1).replace(/[.,;:!?…]+$/, '');
+  }
+  return u;
+}
+
+export function linkify(text: string): Node[] {
+  const out: Node[] = [];
+  let last = 0;
+  for (const m of text.matchAll(/(?<![\w/@.])(?:https?:\/\/|www\.)[^\s<>"']+/gi)) {
+    const url = trimUrl(m[0]);
+    if (!/[^/]\.?[^/.]/.test(url.replace(/^https?:\/\//i, ''))) continue;
+    const i = m.index ?? 0;
+    if (i > last) out.push(document.createTextNode(text.slice(last, i)));
+    out.push(link(url));
+    last = i + url.length;
+  }
+  if (last < text.length) out.push(document.createTextNode(text.slice(last)));
+  return out;
+}
+
 function inline(text: string): Node[] {
   const out: Node[] = [];
-  const re = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)\s]+\)|\*[^*\s][^*]*\*|~~[^~]+~~)/g;
+  const re = /(<https?:\/\/[^>\s]+>|(?<![\w/@.])(?:https?:\/\/|www\.)[^\s<>"'`|*]+|\*\*[^*]+\*\*|(?<![\w_])__(?![a-z0-9]+__)[^_\n]+__(?![\w_])|<br\s*\/?>|<(?:b|strong|i|em|u|code|kbd|del|s|mark|sub|sup)>[^<]*<\/(?:b|strong|i|em|u|code|kbd|del|s|mark|sub|sup)>|`[^`]+`|\[[^\]]+\]\((?:[^()\s]|\([^()\s]*\))+(?:\s+"[^"]*")?\)|\*[^*\s][^*]*\*|~~[^~]+~~)/g;
   let last = 0;
   for (const m of text.matchAll(re)) {
     const i = m.index ?? 0;
     if (i > last) out.push(document.createTextNode(text.slice(last, i)));
     const tok = m[0];
-    if (tok.startsWith('**')) out.push(h('strong', null, ...inline(tok.slice(2, -2))));
-    else if (tok.startsWith('`')) out.push(h('code', null, tok.slice(1, -1)));
+    if (/^(?:https?:|www\.)/i.test(tok)) {
+      out.push(...linkify(tok));
+      last = i + tok.length;
+      continue;
+    }
+    if (/^<https?:/i.test(tok)) out.push(link(tok.slice(1, -1)));
+    else if (/^<br/i.test(tok)) out.push(h('br', null));
+    else if (tok.startsWith('<')) {
+      const [, tag, body] = /^<(\w+)>([^<]*)</.exec(tok) ?? [];
+      const as = ({ b: 'strong', strong: 'strong', i: 'em', em: 'em', code: 'code', kbd: 'code', del: 'del', s: 'del', u: 'u', mark: 'mark', sub: 'sub', sup: 'sup' } as const)[tag as 'b'] ?? 'span';
+      out.push(h(as, null, ...(as === 'code' as string ? [body] : inline(body ?? ''))));
+    } else if (tok.startsWith('__')) out.push(h('strong', null, ...inline(tok.slice(2, -2))));
+    else if (tok.startsWith('**')) out.push(h('strong', null, ...inline(tok.slice(2, -2))));
+    else if (tok.startsWith('`')) {
+      const body = tok.slice(1, -1);
+      out.push(WEB.test(body) ? link(body, h('code', null, body)) : h('code', null, body));
+    }
     else if (tok.startsWith('~~')) out.push(h('del', null, tok.slice(2, -2)));
     else if (tok.startsWith('[')) {
-      const lm = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(tok);
-      out.push(h('span', { class: 'md-link', title: lm ? lm[2] : '' }, lm ? lm[1] : tok));
+      const lm = /^\[([^\]]+)\]\((\S+?)(?:\s+"[^"]*")?\)$/.exec(tok);
+      if (lm && WEB.test(lm[2])) out.push(link(lm[2], ...(WEB.test(lm[1]) ? [document.createTextNode(lm[1])] : inline(lm[1]))));
+      else out.push(...(lm ? inline(lm[1]) : [document.createTextNode(tok)]));
     } else out.push(h('em', null, tok.slice(1, -1)));
     last = i + tok.length;
   }
@@ -40,6 +95,7 @@ function inline(text: string): Node[] {
   return out;
 }
 
+const ITEM = /^\s*([-*+•◦‣▪●–]|\d+[.)])\s+/;
 const SEP = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
 
 function cells(line: string): string[] {
@@ -67,17 +123,35 @@ function cells(line: string): string[] {
 }
 
 function table(header: string, sep: string, rows: string[]): HTMLElement {
-  const heads = cells(header);
-  const aligns = cells(sep).map((a) => (a.startsWith(':') && a.endsWith(':') ? 'center' : a.endsWith(':') ? 'right' : 'left'));
+  return grid(cells(header), cells(sep), rows.map(cells));
+}
+
+function grid(heads: string[], sep: string[], rows: string[][]): HTMLElement {
+  const aligns = sep.map((a) => (a.startsWith(':') && a.endsWith(':') ? 'center' : a.endsWith(':') ? 'right' : 'left'));
   const cell = (tag: 'th' | 'td', text: string, k: number) => h(tag, { style: { textAlign: aligns[k] ?? 'left' } }, ...inline(text));
-  const body = rows.map((r) => {
-    const cs = cells(r);
+  const body = rows.map((cs) => {
     return h('tr', null, ...heads.map((_, k) => cell('td', cs[k] ?? '', k)));
   });
   return h('div', { class: 'md-table' }, h('table', null, h('thead', null, h('tr', null, ...heads.map((t, k) => cell('th', t, k)))), h('tbody', null, ...body)));
 }
 
-export function renderMarkdown(src: string): DocumentFragment {
+export function openFence(line: string): { lang: string; rest: number } {
+  const head = /^\s*```[ \t]*([\w+#.-]*)[ \t]*/.exec(line);
+  if (!head) return { lang: '', rest: line.length };
+  const glued = head[0].length < line.length && /^[<{(\[/*'"@!:;=]/.test(line.slice(head[0].length));
+  return glued ? { lang: head[1], rest: head[0].length } : { lang: line.trim().slice(3).trim(), rest: line.length };
+}
+
+export function codeShell(lang: string, getText: () => string): { block: HTMLElement; code: HTMLElement } {
+  const code = h('code', null);
+  const block = h('div', { class: 'code-block' },
+    h('div', { class: 'code-head' }, h('span', { class: 'code-lang' }, lang || 'text'), copyButton(getText)),
+    h('pre', { class: 'code', 'data-lang': lang || null }, code),
+  );
+  return { block, code };
+}
+
+export function renderMarkdown(src: string, top = true): DocumentFragment {
   const frag = document.createDocumentFragment();
   const lines = src.replace(/\r\n/g, '\n').split('\n');
   let i = 0;
@@ -90,26 +164,41 @@ export function renderMarkdown(src: string): DocumentFragment {
   };
   while (i < lines.length) {
     const line = lines[i];
-    const fence = /^(\s*)```/.exec(line);
+    const fence = /^(\s*)(?:```|~~~)/.exec(line);
     if (fence) {
       flush();
-      const lang = line.trim().slice(3).trim();
-      const body: string[] = [];
+      const mark = line.trimStart()[0];
+      const { lang, rest } = openFence(line.replace(/^(\s*)~~~/, '$1```'));
+      const body: string[] = rest < line.length ? [line.slice(rest)] : [];
       const pad = fence[1].length;
       i++;
-      while (i < lines.length && !/^\s*```/.test(lines[i])) {
+      const close = mark === '~' ? /^\s*~~~/ : /^\s*```/;
+      while (i < lines.length && !close.test(lines[i])) {
         const b = lines[i++];
         const lead = /^\s*/.exec(b)?.[0].length ?? 0;
         body.push(b.slice(Math.min(pad, lead)));
       }
       i++;
+      const open = proseBox(lang, top && !frag.childNodes.length) ? unbox(body, lang) : null;
+      if (open !== null) {
+        frag.appendChild(renderMarkdown(open));
+        continue;
+      }
       const code = body.join('\n');
-      frag.appendChild(
-        h('div', { class: 'code-block' },
-          h('div', { class: 'code-head' }, h('span', { class: 'code-lang' }, lang || 'text'), copyButton(() => code)),
-          h('pre', { class: 'code', 'data-lang': lang || null }, h('code', null, highlight(code, lang))),
-        ),
-      );
+      const shell = codeShell(lang, () => code);
+      shell.code.append(highlight(code, lang));
+      frag.appendChild(shell.block);
+      continue;
+    }
+    const bare = bareCode(lines, i, true);
+    if (bare) {
+      flush();
+      const code = lines.slice(i, bare.end).join('\n').trimEnd();
+      const shell = codeShell(bare.lang, () => code);
+      shell.code.append(highlight(code, bare.lang));
+      frag.appendChild(shell.block);
+      i = bare.end;
+      if (/^\s*(```|~~~)\s*$/.test(lines[i] ?? '')) i++;
       continue;
     }
     if (line.includes('|') && i + 1 < lines.length && SEP.test(lines[i + 1]) && lines[i + 1].includes('-')) {
@@ -122,11 +211,25 @@ export function renderMarkdown(src: string): DocumentFragment {
       frag.appendChild(table(header, sep, rows));
       continue;
     }
+    const loose = bareTable(lines, i);
+    if (loose) {
+      flush();
+      frag.appendChild(grid(loose.rows[0], [], loose.rows.slice(1)));
+      i = loose.end;
+      continue;
+    }
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
     if (heading) {
       flush();
       const level = heading[1].length;
       frag.appendChild(h(level === 1 ? 'h3' : level === 2 ? 'h4' : 'h5', null, ...inline(heading[2].replace(/\s+#+\s*$/, ''))));
+      i++;
+      continue;
+    }
+    if (para.length === 1 && /^(=+|-{3,})\s*$/.test(line)) {
+      const text = para[0];
+      para = [];
+      frag.appendChild(h(line.startsWith('=') ? 'h3' : 'h4', null, ...inline(text)));
       i++;
       continue;
     }
@@ -145,13 +248,13 @@ export function renderMarkdown(src: string): DocumentFragment {
       frag.appendChild(bq);
       continue;
     }
-    if (/^\s*([-*+]|\d+[.)])\s+/.test(line)) {
+    if (ITEM.test(line)) {
       flush();
       const ordered = /^\s*\d+[.)]/.test(line);
       const list = h(ordered ? 'ol' : 'ul', null);
       const startOf = (l: string) => Number(/^\s*(\d+)[.)]/.exec(l)?.[1] ?? '1');
       if (ordered && startOf(line) !== 1) list.setAttribute('start', String(startOf(line)));
-      const isItem = (l: string) => /^\s*([-*+]|\d+[.)])\s+/.test(l);
+      const isItem = (l: string) => ITEM.test(l);
       const sameKind = (l: string) => /^\s{2,}/.test(l) || ordered === /^\s*\d+[.)]/.test(l);
       let gap = false;
       while (i < lines.length) {
@@ -170,7 +273,7 @@ export function renderMarkdown(src: string): DocumentFragment {
         if (isItem(l)) {
           const nested = /^\s{2,}/.test(l) && list.lastElementChild;
           if (!nested && !sameKind(l)) break;
-          const item = h('li', null, ...inline(l.replace(/^\s*([-*+]|\d+[.)])\s+/, '')));
+          const item = h('li', null, ...inline(l.replace(ITEM, '')));
           if (nested) {
             const parent = list.lastElementChild as HTMLElement;
             let sub = parent.querySelector(':scope > ul, :scope > ol');

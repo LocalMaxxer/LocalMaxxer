@@ -278,10 +278,15 @@ function pdfText(buf: Buffer): string {
   return text;
 }
 
-function window_(text: string, offset?: number, limit?: number): { body: string; note: string } {
+function window_(text: string, offset?: number, limit?: number, room = 40_000): { body: string; note: string } {
   const lines = text.split('\n');
   const s = Math.max(0, (offset ?? 1) - 1);
-  const e = Math.min(lines.length, s + (limit ?? 400));
+  const last = Math.min(lines.length, s + (limit ?? lines.length));
+  let e = s;
+  for (let size = 0; e < last; e++) {
+    size += lines[e].length + 1;
+    if (size > room && e > s) break;
+  }
   const more = e < lines.length ? `\n… ${lines.length - e} more lines. Read again with offset=${e + 1}.` : '';
   return { body: lines.slice(s, e).join('\n'), note: more };
 }
@@ -299,7 +304,7 @@ export function docPlainText(file: string): string | null {
   }
 }
 
-export function readDoc(file: string, offset?: number, limit?: number): DocResult {
+export function readDoc(file: string, offset?: number, limit?: number, room?: number): DocResult {
   const ext = path.extname(file).toLowerCase();
   const name = path.basename(file);
   if (!fs.existsSync(file)) return { ok: false, text: `File not found: ${file}`, title: `${name} not found` };
@@ -312,7 +317,7 @@ export function readDoc(file: string, offset?: number, limit?: number): DocResul
     const z = readZip(buf);
     text = ext === '.docx' ? docxText(z) : ext === '.xlsx' || ext === '.xlsm' ? xlsxText(z) : ext === '.pptx' ? pptxText(z) : ext === '.odt' ? odtText(z) : '';
   }
-  const w = window_(text, offset, limit);
+  const w = window_(text, offset, limit, room);
   const lines = text.split('\n').length;
   return { ok: true, text: w.body.slice(0, UI_MAX), model: `${file} (${lines} lines of text):\n${w.body}${w.note}`, title: `Read ${name} · ${lines} lines`, path: file };
 }

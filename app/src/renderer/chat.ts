@@ -1,11 +1,13 @@
 import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
-import { tiers as sharedTiers, myTier, withBits, needRam } from './tiers.js';
+import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
-import { Step, ToolHandlers, agentHistory, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
-import { clear, fmt, h, icon, logo, pcMark, fitRow } from './dom.js';
-import { chooseFolder, downloadPanel, modelsFolder, variantsOf, watch } from './downloads.js';
+import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
+import { clear, fmt, h, icon, logo, pcMark, fitRow, PC, KEY } from './dom.js';
+import { emptyCard, pixelText } from './empty.js';
+import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, watch, hasQwen4 } from './downloads.js';
 import { VIDEO_VOICES, voiceControl, voiceReady, voiceSettings } from './voices.js';
-import { copyButton, renderMarkdown } from './markdown.js';
+import { copyButton, renderMarkdown, linkify } from './markdown.js';
+import { endStream, streamMarkdown } from './stream.js';
 import { primaryGpu } from './onboarding.js';
 import { Job, JobRun, VIDEO_FORMATS, describe, jobPage, newJob, nextRun, whenText } from './jobs.js';
 import { askPin, confirmPanic, lockOrSetup, setupPin } from './lock.js';
@@ -19,6 +21,8 @@ import { notify, setNotesRight } from './notes.js';
 import { select } from './select.js';
 import { ThemePref, setThemePref, themePref } from './theme.js';
 import * as store from './store.js';
+import { SkillUse, createSkills } from './skills.js';
+import { COMPACT_ASK, GO_ON, GO_ON_TOOLS, WRAP_UP, charsOf, lastPart, plainNotes, sound, summaryNote, digest, budget, type Pace } from './compact.js';
 
 interface Stats {
   tokens: number;
@@ -27,6 +31,7 @@ interface Stats {
   prompt_tokens: number;
   prefilled_tokens: number;
   context_used?: number;
+  parts?: { system: number; tools: number; calls: number; chat: number };
   context_full?: boolean;
   actions?: number;
   files_changed?: number;
@@ -41,17 +46,54 @@ interface Msg {
   thinkMs?: number;
   stats?: Stats;
   cancelled?: boolean;
+  live?: boolean;
   cutoff?: boolean;
   agent?: boolean;
   steps?: Step[];
+  notes?: TurnNote[];
   at?: number;
   ms?: number;
   files?: FileRef[];
+  skills?: string[];
+  auto?: boolean;
+}
+
+const endSteps = (steps: Step[]): Step[] => steps.filter((s) => s.status !== 'prep').map((s) => (s.t === 'tool' && (s.status === 'ask' || s.status === 'question' || s.status === 'running' || s.status === 'pending') ? { ...s, status: 'error', title: s.title ?? `${s.label ?? s.name} was stopped` } : s));
+
+const reopened = (m: Msg): Msg => {
+  if (!m.live) return m;
+  const { live: _, ...rest } = m;
+  return { ...rest, cancelled: true, ...(m.reasoning ? { thinkMs: m.thinkMs ?? 0 } : {}), ...(m.steps ? { steps: endSteps(m.steps) } : {}) };
+};
+
+interface RunOpts {
+  thinking?: boolean;
+  perm?: 'bypass' | 'ask';
+  tools?: boolean;
+  model?: string;
+  skill?: SkillUse;
+  hops?: number;
+  wrap?: boolean;
+}
+
+interface Fold {
+  upTo: number;
+  keep: EngineMsg[];
+  ask: string;
+  rate: number;
+  tries: number;
+  opts: RunOpts;
+  then?: 'answer' | 'go on' | 'wrap up';
+  next?: 'digest' | 'notes';
+  read?: number;
+  most: number;
+  ms: number;
 }
 
 interface Chat {
   id: string;
   title: string;
+  named?: boolean;
   created: number;
   updated: number;
   model?: string;
@@ -59,12 +101,15 @@ interface Chat {
   ctxUsed?: number;
   summary?: string;
   summaryUpTo?: number;
+  summaryKeep?: EngineMsg[];
+  summaryAsk?: string;
   allow?: string[];
   folder?: string;
   jobId?: string;
   tools?: boolean;
   video?: boolean;
   pc?: boolean;
+  skills?: string[];
   vfmt?: string;
   vsound?: string;
   vlen?: string;
@@ -147,10 +192,10 @@ let tbCleanup: (() => void) | null = null;
 export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): void {
   let chats: Chat[] = store
     .load<Chat[]>('chats', [])
-    .map((c) => ({ ...c, updated: c.updated ?? c.created ?? Date.now() }))
+    .map((c) => ({ ...c, updated: c.updated ?? c.created ?? Date.now(), messages: c.messages.map(reopened) }))
     .sort((a, b) => b.updated - a.updated);
   let current: Chat | null = null;
-  let active: { id: string; msg: Msg; body: HTMLElement; sentAt: number; firstAt: number | null; tokens: number; thinkAt: number | null; kind: 'chat' | 'compact'; upTo?: number; turn: number; chat?: Chat; promptTokens?: number; turnTokens?: number; meterAt?: number } | null = null;
+  let active: { id: string; msg: Msg; body: HTMLElement; sentAt: number; firstAt: number | null; tokens: number; thinkAt: number | null; kind: 'chat' | 'compact'; fold?: Fold; opts?: RunOpts; turn: number; chat?: Chat; ttftText?: string; rateText?: string; promptTokens?: number; turnTokens?: number; meterAt?: number; lastAt?: number; genMs?: number; genTokens?: number } | null = null;
   let renderQueued = false;
   let query = '';
   let pendingDelete: string | null = null;
@@ -158,7 +203,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let collapsed = store.load<boolean>('sidebarCollapsed', false);
   type Effort = 'off' | 'low' | 'high' | 'xhigh';
   let effort: Effort = store.load<Effort>('effort', store.load<boolean>('thinking', false) ? 'high' : 'off');
-  let thinking = effort !== 'off';
   let toolsOn = false;
   const chatTools = (): boolean => current?.tools ?? toolsOn;
   let permMode = store.load<'bypass' | 'ask'>('permMode', 'bypass');
@@ -183,9 +227,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return p;
   }
   let agentCfg: AgentSettings | null = null;
-  let maxSpeed = false;
+  let maxSpeed = true;
   void window.lmx.perf().then((p) => {
-    maxSpeed = !!p?.maxSpeed;
+    maxSpeed = p?.maxSpeed !== false;
   });
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
@@ -207,7 +251,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.imagesDir().then((d) => (imagesRoot = d));
   let videoDraft: { id: string; folder: string } | null = null;
   let pcOn = false;
-  const isPcChat = (): boolean => !isVideoChat() && !!(current ? current.pc ?? pcOn : pcOn);
+  const qwenPicked = (): boolean => hasQwen4() && /^qwen4/i.test(pickedModel()?.id ?? '');
+  const isPcChat = (): boolean => qwenPicked() && !isVideoChat() && !!(current ? current.pc ?? pcOn : pcOn);
   const pcModel = () => ctx.plan.models.find((m) => /^qwen4/i.test(m.id)) ?? null;
   const PC_MIN_CTX = 32768;
   let videosRoot: string | null = null;
@@ -230,9 +275,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let loadedVariant: string | null = null;
   let downloaded = new Set<string>();
   let mem: { ram_mb: number | null; vram_mb: number | null } = { ram_mb: null, vram_mb: null };
+  let gpuOff: string | null = null;
   const hello = greeting();
 
-  const model = () => ctx.plan.models.find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
+  const pickedModel = () => ctx.plan.models.find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
+  const canVideo = (m: ModelRec | null | undefined): boolean => !!m && /^qwen/i.test(m.id) && m.tools !== false;
+  const videoModel = (): ModelRec | null => (canVideo(pickedModel()) ? pickedModel() : ctx.plan.models.find((m) => canVideo(m) && downloaded.has(m.id)) ?? ctx.plan.models.find(canVideo) ?? null);
+  const model = () => (isVideoChat() ? videoModel() ?? pickedModel() : pickedModel());
   const short = (m: ModelRec | null) => m?.short ?? m?.name ?? 'the model';
   const haveModel = () => !!model() && downloaded.has(model()!.id);
   const ctxSteps = () => CTX_STEPS.filter((s) => s <= (model()?.context_max_model ?? 32768));
@@ -280,16 +329,37 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   };
 
   const variantOf = (id: string) => store.load<string | null>(`variant.${id}`, null) ?? ctx.plan.models.find((x) => x.id === id)?.plan?.pack ?? null;
-  const turboOf = (_id: string) => true;
+  const isDeep = (id: string | undefined): boolean => /^deepseek/i.test(id ?? '');
+  const deepTurbo = (): boolean => store.load<boolean>('deepTurbo', true);
+  const turboOf = (id: string): boolean => !isDeep(id) || deepTurbo();
+  const setDeepTurbo = (on: boolean): void => {
+    if (active || on === deepTurbo()) return;
+    store.save('deepTurbo', on);
+    if (loadedId && isDeep(loadedId)) loadModel(loadedId);
+    renderControls();
+  };
   const loadModel = (id: string) => {
     loading = true;
     loadedVariant = variantOf(id);
     renderControls();
     renderNav();
-    send({ type: 'load', model: id, context: contextLen(), variant: variantOf(id) ?? undefined, turbo: turboOf(id) });
+    whenFree(() => send({ type: 'load', model: id, context: contextLen(), variant: variantOf(id) ?? undefined, turbo: turboOf(id) }));
   };
-  const unloadModel = () => send({ type: 'unload' });
+  const unloadModel = () => whenFree(() => send({ type: 'unload' }));
 
+  let draftSkills: string[] = [];
+  const skillMenu = createSkills({
+    picked: () => (current ? current.skills ?? [] : draftSkills),
+    pick: (ids) => {
+      if (current) {
+        current.skills = ids;
+        if (current.messages.length) persist();
+      } else draftSkills = ids;
+    },
+    context: () => contextLen(),
+    locked: () => !!active,
+    toast: (t) => toast(t),
+  });
   const ctlRow = h('div', { class: 'ctl-row' });
   const vidRow = h('div', { class: 'vid-row hidden' });
   const vidVoice = voiceControl({ cls: 'iv-size iv-sel', value: () => videoPick().voice, pick: (v) => setVideoPick('voice', v), disabled: () => !!active });
@@ -308,8 +378,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (!pickerMenu.contains(t) && !t.closest?.('.ctl-model')) closePicker();
   };
   function modelList(close: () => void, loadNow: boolean): HTMLElement[] {
-    const ready = ctx.plan.models.filter((m) => m.runs !== false && (downloaded.has(m.id) || variantsOf(m.id).some((v) => v.status === 'done')));
-    if (!ready.length) return [h('div', { class: 'ctl-empty' }, 'No models downloaded yet')];
+    const ready = ctx.plan.models.filter((m) => m.runs !== false && (downloaded.has(m.id) || variantsOf(m.id).some((v) => v.status === 'done')) && (loadNow || !isVideoChat() || canVideo(m)));
+    if (!ready.length) return [h('div', { class: 'ctl-empty' }, !loadNow && isVideoChat() ? 'No Qwen model downloaded yet' : 'No models downloaded yet')];
     return ready.flatMap((m) => {
       const vs = variantsOf(m.id).filter((v) => v.status === 'done');
       return (vs.length ? vs : [null]).map((v) => {
@@ -327,7 +397,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             if (reload) loadModel(m.id);
             else if (loadNow && loadedId !== m.id && !loading && !active) loadModel(m.id);
           },
-        }, h('span', { class: 'ctl-item-name' }, m.name), h('span', { class: 'ctl-item-sub' }, [v?.label, isLoaded ? 'Loaded' : null, m.turbo ? 'Turbo' : null].filter(Boolean).join(' · ')));
+        }, h('span', { class: 'ctl-item-name' }, m.name), h('span', { class: 'ctl-item-sub' }, [v?.label, isLoaded ? 'Loaded' : null, m.turbo && turboOf(m.id) ? 'Turbo' : null].filter(Boolean).join(' · ')));
       });
     });
   }
@@ -410,6 +480,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function selectModel(id: string) {
     ctx.modelId = id;
     store.save('model', id);
+    if (!/^qwen4/i.test(id)) {
+      pcOn = false;
+      if (current?.pc) current.pc = false;
+    }
     if (current) {
       current.model = id;
       if (current.messages.length) persist();
@@ -420,6 +494,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function renderControls() {
     const m = model();
+    window.dispatchEvent(new CustomEvent('lmx:picked', { detail: qwenPicked() }));
     const have = haveModel();
     const on = !!m && loadedId === m.id;
     const state = loading ? 'loading' : on ? 'on' : 'off';
@@ -427,7 +502,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       h('span', { class: `chip-dot ${state}` }), h('span', { class: 'chip-text' }, m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m)), icon('chevron', 13));
     const tooSmall = (s: number) => isVideoChat() && s < VIDEO_MIN_CTX;
     const ctxSel = select(
-      ctxSteps().map((s) => ({ value: String(s), label: `${ctxLabel(s)} context`, disabled: s > ctxMax() || tooSmall(s), sub: s > ctxMax() ? 'Does not fit in this PC’s memory' : tooSmall(s) ? 'Too small for videos: the video guide and script need about 20K' : undefined })),
+      ctxSteps().map((s) => ({ value: String(s), label: `${ctxLabel(s)} context`, disabled: s > ctxMax() || tooSmall(s), sub: s > ctxMax() ? `Does not fit in this ${PC}’s memory` : tooSmall(s) ? 'Too small for videos: the video guide and script need about 20K' : undefined })),
       String(contextLen()),
       (v) => {
         const n = Number(v);
@@ -445,7 +520,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const canTools = m?.tools !== false;
     const tOn = chatTools() && canTools;
     const toolsPop = !canTools ? h('button', { class: 'ctl-icon', type: 'button', disabled: true, 'data-tip': `Tools: ${short(m)} can only chat for now` }, icon('wrench', 16)) : iconPop({
-      icon: 'wrench', tip: tOn ? 'Tools: on' : 'Tools: off', on: tOn, width: 310,
+      icon: 'wrench', tip: tOn ? 'Tools: on' : 'Tools: off', on: tOn, off: !tOn, width: 310,
       sections: () => [{
         title: 'Tools in this chat',
         items: [
@@ -454,9 +529,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         ],
       }],
     });
-    const folderPop = true
+    const folderPop = tOn
       ? iconPop({
-          icon: 'folder', tip: ws ? `Folder: ${wsName}` : 'Choose a folder', on: !!ws, disabled: !!active, width: 300,
+          icon: 'folder', tip: ws ? `Folder: ${wsName}` : 'Choose a folder', on: !!ws, off: !ws, disabled: !!active, width: 300,
           sections: () => [{
             title: 'Working folder',
             items: [
@@ -467,11 +542,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }],
         })
       : null;
-    const EFFORTS: [Effort, string, string][] = [['off', 'Off', 'Answers right away.'], ['high', 'On', 'Thinks step by step first. Slower, smarter.']];
+    const EFFORTS: [Effort, string, string][] = [['high', 'On', 'Thinks step by step first. Slower, smarter.'], ['off', 'Off', 'Answers right away.']];
     const thinkPop = iconPop({
-      icon: 'brain', tip: effort === 'off' ? 'Thinking: off' : 'Thinking: on', on: effort !== 'off',
-      sections: () => [{ title: 'Thinking', items: EFFORTS.map(([v, label, sub]) => ({ label, sub, checked: (effort === 'off') === (v === 'off'), onClick: () => { effort = v; thinking = v !== 'off'; store.save('effort', v); store.save('thinking', thinking); renderControls(); } })) }],
+      icon: 'brain', tip: effort === 'off' ? 'Thinking: off' : 'Thinking: on', on: effort !== 'off', off: effort === 'off',
+      sections: () => [{ title: 'Thinking', items: EFFORTS.map(([v, label, sub]) => ({ label, sub, checked: (effort === 'off') === (v === 'off'), onClick: () => { effort = v; store.save('effort', v); store.save('thinking', v !== 'off'); renderControls(); } })) }],
     });
+    const turboPop = isDeep(m?.id)
+      ? iconPop({
+          icon: 'bolt', tip: deepTurbo() ? 'DeepSeek Turbo: on' : 'DeepSeek Turbo: off', on: deepTurbo(), off: !deepTurbo(), disabled: !!active || loading,
+          sections: () => [{
+            title: 'DeepSeek Turbo',
+            items: [
+              { label: 'On', sub: 'Much faster, less accurate.', checked: deepTurbo(), onClick: () => setDeepTurbo(true) },
+              { label: 'Off', sub: 'Much slower, more accurate.', checked: !deepTurbo(), onClick: () => setDeepTurbo(false) },
+            ],
+          }],
+        })
+      : null;
     const permPop = tOn
       ? iconPop({
           icon: permMode === 'bypass' ? 'unlock' : 'shield', tip: permMode === 'bypass' ? 'Permissions: Bypass' : 'Permissions: Ask first', on: permMode === 'ask', width: 300,
@@ -482,17 +569,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
               { label: 'Bypass permissions', sub: 'The AI acts without asking. File uploads still ask.', icon: 'unlock', checked: permMode === 'bypass', onClick: () => { permMode = 'bypass'; store.save('permMode', permMode); renderControls(); } },
             ],
           }],
-        })
-      : null;
-    const engineName = { duckduckgo: 'DuckDuckGo', bing: 'Bing', brave: 'Brave Search' } as const;
-    const curEngine = (agentCfg?.search ?? 'duckduckgo') as keyof typeof engineName;
-    const searchPop = tOn
-      ? iconPop({
-          icon: 'globe', tip: `Web: ${engineName[curEngine]}`, on: false, width: 280,
-          sections: () => [
-            { title: 'Search engine', items: (Object.keys(engineName) as (keyof typeof engineName)[]).map((k) => ({ label: engineName[k], checked: curEngine === k, onClick: async () => { agentCfg = await window.lmx.agentSettings({ search: k }); renderControls(); } })) },
-
-          ],
         })
       : null;
     const vid = isVideoChat();
@@ -539,7 +615,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ));
       if (isEmptyChat()) {
         vidRow.append(
-          h('button', { class: 'btn btn-primary iv-go vid-go', type: 'button', 'aria-label': 'Make video', disabled: !!active, onclick: () => (vidRow.closest('.composer')?.querySelector('.send-btn') as HTMLButtonElement | null)?.click() }, icon('spark', 14), h('span', { class: 'vid-tail' }, 'Make video')),
+          micBtn,
+          h('button', { class: 'btn btn-primary iv-go vid-go', type: 'button', 'aria-label': 'Make video', disabled: !!active, onclick: () => (vidRow.closest('.composer')?.querySelector('.send-btn') as HTMLButtonElement | null)?.click() }, icon('film', 14), h('span', { class: 'vid-tail' }, 'Make video')),
         );
       }
     }
@@ -552,12 +629,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (firstVid && vidRow.parentElement !== box) box.append(vidRow);
       else if (!firstVid && vidRow.parentElement === box) box.before(vidRow);
     }
+    if (!firstVid && micBtn.parentElement !== composerBox) sendBtn.before(micBtn);
     if (vid) fitVideo();
     const pcNow = isPcChat();
     const pcIc = pcMark(16);
     pcIc.classList.toggle('dim', !pcNow);
     const pcPop = iconPop({
-          icon: pcIc, tip: pcNow ? 'PC Maxxer (Text): on' : 'PC Maxxer (Text): off', on: pcNow, disabled: !!active, width: 320,
+          icon: pcIc, tip: !hasQwen4() ? 'PC Maxxer needs Qwen 4. Download it in Settings.' : !qwenPicked() ? 'PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.' : pcNow ? 'PC Maxxer (Text): on' : 'PC Maxxer (Text): off', on: pcNow, disabled: !!active || !qwenPicked(), width: 320,
           sections: () => [{
             title: 'PC Maxxer (Text)',
             items: [
@@ -567,21 +645,24 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }],
         });
     ctlRow.replaceChildren(
-      ...(vid || pcNow ? [] : [toolsPop, ...(folderPop ? [folderPop] : [])]), thinkPop, ...(vid ? [] : [pcPop]), ...(vid || pcNow ? [] : [...(permPop ? [permPop] : []), ...(searchPop ? [searchPop] : [])]),
+      ...(vid || pcNow ? [] : [toolsPop, ...(folderPop ? [folderPop] : [])]), thinkPop, ...(turboPop ? [turboPop] : []), ...(vid ? [] : [pcPop]), ...(vid || pcNow ? [] : [...(permPop ? [permPop] : [])]), ...(canSkill() ? [skillMenu.el] : []),
       h('span', { class: 'ctl-sep' }),
       h('div', { class: 'ctl-anchor' }, modelChip, pickerMenu), ctxSel,
       h('span', { class: 'ctl-spacer' }), ctxWrap,
     );
+    if (canSkill()) skillMenu.sync();
+    else skillMenu.close();
     renderMeter();
     renderAttach();
-    input.placeholder = isPcChat() ? (current?.messages.length ? 'Tell Qwen 4 what to do next' : 'Tell Qwen 4 what to do, like “open Notepad and write a shopping list”') : isVideoChat() ? (current?.messages.length ? 'Ask for changes to the video' : 'Describe your video') : `Message ${short(m)}`;
+    input.placeholder = isPcChat() ? (current?.messages.length ? 'Tell Qwen 4 what to do next' : 'Tell Qwen 4 what to do, like “open Notepad and write a shopping list”') : isVideoChat() ? (current?.messages.length ? 'Ask for changes to the video' : 'Describe your video') : `Message ${short(m).replace(/^(DeepSeek)\b.*/, '$1')}`;
   }
 
+  const canSkill = () => !isVideoChat() && !isPcChat() && !current?.jobId;
   const idleMins = () => store.load<number>('idleMins', 15);
   const sendIdle = () => send({ type: 'config', idle_unload_secs: idleMins() * 60 });
   let clearArmed = false;
   let clearTimer: number | undefined;
-  let section = 'model';
+  let section = 'about';
 
   function clearAllChats() {
     if (active) return;
@@ -662,9 +743,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     h('div', { class: 'side-top' },
       sideNewBtn,
       h('div', { class: 'side-icons' },
-        iconBtn('search', 'Search (Ctrl+K)', () => openSearch()),
+        iconBtn('search', `Search (${KEY}K)`, () => openSearch()),
         lockBtn,
-        iconBtn('sidebar', 'Hide sidebar (Ctrl+B)', () => setCollapsed(true)),
+        iconBtn('sidebar', `Hide sidebar (${KEY}B)`, () => setCollapsed(true)),
       ),
     ),
     sideTabs,
@@ -728,7 +809,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function renderJobList() {
     clear(chatList);
     if (!jobs.length) {
-      chatList.append(h('div', { class: 'side-empty jobs-empty' }, h('div', null, 'No jobs yet'), h('div', { class: 'side-empty-sub' }, 'Give the AI a task to repeat, like a market brief every morning at 7.')));
+      chatList.append(emptyCard('job', 'No jobs yet', 'Give the AI a task to repeat, like a market brief every morning at 7.'));
       return;
     }
     for (const j of jobs) {
@@ -758,7 +839,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     clear(chatList);
     const list = chats.filter((c) => c.video);
     if (!list.length) {
-      chatList.append(h('div', { class: 'side-empty jobs-empty' }, h('div', null, 'No videos yet'), h('div', { class: 'side-empty-sub' }, 'Describe a video and the AI writes the animation, then renders an MP4 right on your PC.')));
+      chatList.append(emptyCard('video', 'No videos yet', `Describe one and it is saved as an MP4 on your ${PC}.`));
     }
     let lastGroup = '';
     for (const c of list) {
@@ -850,7 +931,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       );
     }
     if (!images.length && !imageRun) {
-      chatList.append(h('div', { class: 'side-empty jobs-empty' }, h('div', null, 'No images yet'), h('div', { class: 'side-empty-sub' }, 'Describe a picture and it is made right on your PC.')));
+      chatList.append(emptyCard('image', 'No images yet', `Describe one and it is made on your ${PC}.`));
     }
     let lastGroup = '';
     for (const [tid, list] of threads) {
@@ -947,11 +1028,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const plain = chats.filter((c) => !c.jobId && !c.video);
     const list = q ? plain.filter((c) => c.title.toLowerCase().includes(q) || c.messages.some((m) => m.text.toLowerCase().includes(q))) : plain;
     if (!plain.length) {
-      chatList.append(h('div', { class: 'side-empty' }, 'No chats yet'));
+      chatList.append(emptyCard('chat', 'No chats yet'));
       return;
     }
     if (!list.length) {
-      chatList.append(h('div', { class: 'side-empty' }, `No chats match “${query.trim()}”`));
+      chatList.append(emptyCard('search', `No chats match “${query.trim()}”`));
       return;
     }
     let lastGroup = '';
@@ -1020,9 +1101,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     host.classList.toggle('peek', need);
   }
 
-  const expandBtn = iconBtn('sidebar', 'Show sidebar (Ctrl+B)', () => setCollapsed(false), 'hidden');
-  const expandHero = iconBtn('sidebar', 'Show sidebar (Ctrl+B)', () => setCollapsed(false), 'hidden float');
-  const sidebarPeek = iconBtn('sidebar', 'Show sidebar (Ctrl+B)', () => setCollapsed(false), 'hidden float sidebar-peek');
+  const expandBtn = iconBtn('sidebar', `Show sidebar (${KEY}B)`, () => setCollapsed(false), 'hidden');
+  const expandHero = iconBtn('sidebar', `Show sidebar (${KEY}B)`, () => setCollapsed(false), 'hidden float');
+  const sidebarPeek = iconBtn('sidebar', `Show sidebar (${KEY}B)`, () => setCollapsed(false), 'hidden float sidebar-peek');
   const chatTitle = h('div', { class: 'chat-title' });
   const hudTtft = h('span', { class: 'hud-val' }, '—');
   const hudRate = h('span', { class: 'hud-val' }, '—');
@@ -1074,18 +1155,42 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const transcript = h('div', { class: 'transcript' }, msgs);
   const input = h('textarea', { class: 'composer-input', rows: 1, spellcheck: 'false' }) as HTMLTextAreaElement;
   const sendBtn = h('button', { class: 'send-btn', 'data-tip': 'Send (Enter)', 'aria-label': 'Send' }, icon('send', 18)) as HTMLButtonElement;
-  const micBtn = h('button', { class: 'mic-btn', type: 'button', 'data-tip': 'Talk instead of typing', 'aria-label': 'Voice typing' }, icon('mic', 18)) as HTMLButtonElement;
+  const mics: (() => void)[] = [];
+  const micBtn = dictation(() => (text) => insertText(input, text));
   let pending: FileRef[] = [];
   let attaching = 0;
-  const attachRow = h('div', { class: 'attach-row hidden' });
+  const attachStrip = h('div', { class: 'attach-strip' });
+  const attachPrev = h('button', { class: 'attach-go prev', type: 'button', 'aria-label': 'Earlier files', onclick: () => slideAttach(-1) }, icon('chevron', 16));
+  const attachNext = h('button', { class: 'attach-go next', type: 'button', 'aria-label': 'More files', onclick: () => slideAttach(1) }, icon('chevron', 16));
+  const attachRow = h('div', { class: 'attach-row hidden' }, attachStrip, attachPrev, attachNext);
+  const edgeAttach = () => {
+    const rest = attachStrip.scrollWidth - attachStrip.clientWidth - attachStrip.scrollLeft;
+    attachRow.classList.toggle('more-prev', attachStrip.scrollLeft > 2);
+    attachRow.classList.toggle('more-next', rest > 2);
+  };
+  const slideAttach = (dir: 1 | -1) => {
+    const view = attachStrip.getBoundingClientRect();
+    const cards = [...attachStrip.children].map((c) => c.getBoundingClientRect());
+    const room = 48;
+    const next = dir > 0 ? cards.find((c) => c.right > view.right - room + 8) : cards.reverse().find((c) => c.left < view.left + room - 8);
+    if (next) attachStrip.scrollBy({ left: dir > 0 ? next.left - view.left - room : next.right - view.right + room, behavior: 'smooth' });
+  };
+  attachStrip.addEventListener('scroll', edgeAttach, { passive: true });
+  attachStrip.addEventListener('wheel', (e) => {
+    if (attachStrip.scrollWidth <= attachStrip.clientWidth || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    e.preventDefault();
+    attachStrip.scrollLeft += e.deltaY;
+  }, { passive: false });
+  new ResizeObserver(edgeAttach).observe(attachStrip);
   const sees = () => !!model()?.vision;
   const attachBtn = h('button', { class: 'attach-btn', type: 'button', onclick: () => void addFiles(window.lmx.pickFiles()) }, icon('plus', 18));
   const renderAttach = () => {
     attachBtn.dataset.tip = sees() ? 'Add files or images' : 'Add files';
     attachRow.classList.toggle('hidden', !pending.length && !attaching);
-    attachRow.replaceChildren(
+    attachStrip.replaceChildren(
       ...pending.map((r) => fileChip(r, {
         note: r.kind === 'image' && !sees() ? `${short(model())} cannot see images` : undefined,
+        sub: 'Model cannot see images',
         onRemove: () => {
           pending = pending.filter((x) => x !== r);
           dropFiles([r]);
@@ -1094,6 +1199,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       })),
       ...(attaching ? [h('div', { class: 'fchip busy' }, h('span', { class: 'spinner-sm' }), h('span', { class: 'fchip-text' }, h('span', { class: 'fchip-name' }, 'Reading…')))] : []),
     );
+    edgeAttach();
   };
   async function addRefs(p: Promise<FileRef[]>) {
     attaching++;
@@ -1106,6 +1212,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     } finally {
       attaching--;
       renderAttach();
+      attachStrip.scrollTo({ left: attachStrip.scrollWidth, behavior: 'smooth' });
       input.focus();
     }
   }
@@ -1113,99 +1220,116 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const list = await p;
     if (list.length) await addRefs(ingest(list));
   }
-  let rec: Recorder | null = null;
-  let recTimer: number | undefined;
-  let transcribing = false;
   const voiceVariant = () => store.load<string>('voice', 'off');
-  function renderMic() {
-    const v = voiceVariant();
-    micBtn.classList.toggle('rec', !!rec);
-    micBtn.classList.toggle('busy', transcribing);
-    if (rec) {
-      const s = Math.floor((Date.now() - rec.started) / 1000);
-      const lvl = Math.min(1, rec.level() * 9);
-      micBtn.replaceChildren(h('span', { class: 'mic-dot', style: { transform: `scale(${(1 + lvl * 0.9).toFixed(2)})` } }), h('span', { class: 'mic-time' }, `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`));
-      micBtn.dataset.tip = 'Stop and turn speech into text (Esc cancels)';
-    } else if (transcribing) {
-      micBtn.replaceChildren(h('span', { class: 'spinner-sm' }));
-      micBtn.dataset.tip = 'Turning speech into text…';
-    } else {
-      micBtn.replaceChildren(icon('mic', 18));
-      micBtn.dataset.tip = v === 'off' ? 'Voice typing: pick a voice model in Settings' : 'Talk instead of typing';
-    }
+  const renderMic = () => mics.forEach((draw) => draw());
+  function insertText(box: HTMLTextAreaElement, text: string) {
+    const s = box.selectionStart ?? box.value.length;
+    const e = box.selectionEnd ?? s;
+    const before = box.value.slice(0, s);
+    const sep = before && !/\s$/.test(before) ? ' ' : '';
+    box.value = `${before}${sep}${text}${box.value.slice(e)}`;
+    const pos = before.length + sep.length + text.length;
+    box.setSelectionRange(pos, pos);
+    box.focus();
   }
-  async function toggleMic() {
-    if (transcribing) return;
-    if (rec) {
-      const r = rec;
-      rec = null;
-      window.clearInterval(recTimer);
-      transcribing = true;
-      renderMic();
-      try {
-        const pcm = await r.stop();
-        if (pcm.length < 16000 * 0.4) {
-          toast('That was too short to hear anything.');
-          return;
-        }
-        const out = await transcribe(pcm, voiceVariant(), store.load<string>('voiceLang', 'auto'));
-        const text = out.text.trim();
-        if (!text) {
-          toast('No speech was heard. Try again a little closer to the mic.');
-          return;
-        }
-        const s = input.selectionStart ?? input.value.length;
-        const e = input.selectionEnd ?? s;
-        const before = input.value.slice(0, s);
-        const sep = before && !/\s$/.test(before) ? ' ' : '';
-        input.value = `${before}${sep}${text}${input.value.slice(e)}`;
-        const pos = before.length + sep.length + text.length;
-        input.setSelectionRange(pos, pos);
-        input.focus();
-      } catch (err) {
-        toast(`Voice typing failed: ${err instanceof Error ? err.message : String(err)}`);
-      } finally {
-        transcribing = false;
-        renderMic();
+  function fetchVoice(st: ReturnType<typeof variantsOf>[number] | undefined, v: string) {
+    const at = st && st.total > 0 ? ` ${fmt((100 * st.done) / st.total)}%` : '';
+    if (!st || ['missing', 'paused', 'error'].includes(st.status)) void window.lmx.download('start', 'whisper', v);
+    toast(st?.status === 'error' ? `The voice model download stopped: ${st.error ?? 'unknown reason'}. Trying again.` : !st || st.status === 'missing' ? 'Downloading the voice model. Voice typing works when it is done.' : st.status === 'paused' ? 'Resuming the voice model download.' : `The voice model is still downloading.${at}`);
+  }
+  function dictation(begin: () => (text: string) => void): HTMLButtonElement {
+    const btn = h('button', { class: 'mic-btn', type: 'button', 'data-tip': 'Talk instead of typing', 'aria-label': 'Voice typing' }, icon('mic', 18)) as HTMLButtonElement;
+    let rec: Recorder | null = null;
+    let timer: number | undefined;
+    let transcribing = false;
+    let put: (text: string) => void = () => {};
+    const draw = () => {
+      const turned = btn.classList.contains('rec') !== !!rec;
+      btn.classList.toggle('rec', !!rec);
+      btn.classList.toggle('busy', transcribing);
+      if (rec) {
+        const s = Math.floor((Date.now() - rec.started) / 1000);
+        const lvl = Math.min(1, rec.level() * 9);
+        btn.replaceChildren(h('span', { class: 'mic-dot', style: { transform: `scale(${(1 + lvl * 0.9).toFixed(2)})` } }), h('span', { class: 'mic-time' }, `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`));
+        btn.dataset.tip = 'Stop and turn speech into text (Esc cancels)';
+      } else if (transcribing) {
+        btn.replaceChildren(h('span', { class: 'spinner-sm' }));
+        btn.dataset.tip = 'Turning speech into text…';
+      } else {
+        btn.replaceChildren(icon('mic', 18));
+        btn.dataset.tip = voiceVariant() === 'off' ? 'Voice typing: pick a voice model in Settings' : 'Talk instead of typing';
       }
-      return;
-    }
-    const v = voiceVariant();
-    if (v === 'off') {
-      toast('Pick a voice model in Settings → Voice to talk instead of typing.');
-      openSettingsAt('voice');
-      return;
-    }
-    const st = variantsOf('whisper').find((x) => x.variant === v);
-    if (st?.status !== 'done') {
-      if (!st || st.status === 'missing' || st.status === 'paused' || st.status === 'error') void window.lmx.download('start', 'whisper', v);
-      toast('The voice model is still downloading. It only takes a moment.');
-      openSettingsAt('voice');
-      return;
-    }
-    try {
-      const r = new Recorder();
-      await r.start(store.load<string>('micId', 'default'));
-      rec = r;
-      recTimer = window.setInterval(() => {
-        if (rec && Date.now() - rec.started > 120_000) void toggleMic();
-        else renderMic();
-      }, 150);
-      renderMic();
-    } catch (err) {
-      const name = err instanceof DOMException ? err.name : '';
-      toast(name === 'NotFoundError' ? 'No microphone was found on this PC. Plug one in to use voice typing.' : name === 'NotAllowedError' ? 'The microphone is blocked. Allow desktop apps to use it in Windows Settings → Privacy → Microphone.' : 'LocalMaxxer could not start the microphone.');
-    }
+      if (turned) fitVideo();
+    };
+    const toggle = async () => {
+      if (transcribing) return;
+      if (rec) {
+        const r = rec;
+        rec = null;
+        window.clearInterval(timer);
+        transcribing = true;
+        draw();
+        try {
+          const pcm = await r.stop();
+          if (pcm.length < 16000 * 0.4) {
+            toast('That was too short to hear anything.');
+            return;
+          }
+          const out = await transcribe(pcm, voiceVariant(), store.load<string>('voiceLang', 'auto'));
+          const text = out.text.trim();
+          if (!text) {
+            toast('No speech was heard. Try again a little closer to the mic.');
+            return;
+          }
+          put(text);
+        } catch (err) {
+          toast(`Voice typing failed: ${err instanceof Error ? err.message : String(err)}`);
+        } finally {
+          transcribing = false;
+          draw();
+        }
+        return;
+      }
+      const v = voiceVariant();
+      if (v === 'off') {
+        toast('Pick a voice model in Settings → Voice to talk instead of typing.');
+        openSettingsAt('voice');
+        return;
+      }
+      const st = variantsOf('whisper').find((x) => x.variant === v);
+      if (st?.status !== 'done') {
+        fetchVoice(st, v);
+        openSettingsAt('voice');
+        return;
+      }
+      try {
+        const r = new Recorder();
+        await r.start(store.load<string>('micId', 'default'));
+        put = begin();
+        rec = r;
+        timer = window.setInterval(() => {
+          if (rec && (Date.now() - rec.started > 120_000 || !btn.offsetParent)) void toggle();
+          else draw();
+        }, 150);
+        draw();
+      } catch (err) {
+        const name = err instanceof DOMException ? err.name : '';
+        toast(name === 'NotFoundError' ? `No microphone was found on this ${PC}. Plug one in to use voice typing.` : name === 'NotAllowedError' ? window.lmx.platform === 'win32' ? 'The microphone is blocked. Allow desktop apps to use it in Windows Settings → Privacy → Microphone.' : window.lmx.platform === 'darwin' ? 'The microphone is blocked. Allow LocalMaxxer in System Settings → Privacy & Security → Microphone.' : 'The microphone is blocked. Allow it in your sound settings.' : 'LocalMaxxer could not start the microphone.');
+      }
+    };
+    btn.addEventListener('mousedown', (e) => e.preventDefault());
+    btn.addEventListener('click', () => void toggle());
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && rec) {
+        rec.cancel();
+        rec = null;
+        window.clearInterval(timer);
+        draw();
+      }
+    });
+    mics.push(draw);
+    return btn;
   }
-  micBtn.addEventListener('click', () => void toggleMic());
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && rec) {
-      rec.cancel();
-      rec = null;
-      window.clearInterval(recTimer);
-      renderMic();
-    }
-  });
   const composerBox = h('div', { class: 'composer-box' }, attachBtn, input, micBtn, sendBtn);
   const composer = h('div', { class: 'composer' }, compactBar, attachRow, vidRow, composerBox, ctlRow);
   composer.addEventListener('dragover', (e) => {
@@ -1270,9 +1394,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     showItem: (p) => void window.lmx.showItem(p),
     open: (p) => void showImage(p),
     chatBusy: () => !!active,
+    mic: (box) => dictation(() => (text) => insertText(box, text)),
   });
   for (const v of [imageView.el]) {
-    const reopen = iconBtn('sidebar', 'Show sidebar (Ctrl+B)', () => setCollapsed(false), 'float hidden');
+    const reopen = iconBtn('sidebar', `Show sidebar (${KEY}B)`, () => setCollapsed(false), 'float hidden');
     reopenBtns.push(reopen);
     v.prepend(reopen, h('button', { class: 'icon-btn float-r', type: 'button', title: 'Show or hide the side panel', 'aria-label': 'Show or hide the side panel', onclick: () => panel.toggle(panel.open ? undefined : 'media') }, h('span', { class: 'mirror-x' }, icon('sidebar', 16))));
   }
@@ -1308,12 +1433,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       chatView.classList.toggle('video-mode', vid);
       heroSub.replaceChildren(
         vid && ready
-          ? h('p', { class: 'sub' }, `${m ? short(m) : 'The AI'} animates it and saves an MP4 on your PC.`)
+          ? h('p', { class: 'sub' }, `${m ? short(m) : 'The AI'} animates it and saves an MP4 on your ${PC}.`)
           : ready
-          ? h('p', { class: 'sub' }, m ? `${short(m)} · running privately on your PC` : 'Pick a model to start')
+          ? h('p', { class: 'sub' }, m ? `${short(m)} · running privately on your ${PC}` : 'Pick a model to start')
           : h('div', { class: 'card dl-card' },
               h('div', { class: 'dl-title' }, `Download ${m.name} to ${isVideoChat() ? 'make videos' : 'start chatting'}`),
-              h('div', { class: 'dl-sub' }, 'It is saved on this PC and checked for integrity before it is used.'),
+              h('div', { class: 'dl-sub' }, `It is saved on this ${PC} and checked for integrity before it is used.`),
               downloadPanel(m.id, { prefer: m.plan?.pack }),
             ),
       );
@@ -1325,7 +1450,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     clear(msgs);
     current!.messages.forEach((m, i) => {
       if (current!.summary && i === current!.summaryUpTo) msgs.append(summaryDivider(current!.summary));
-      msgs.append(messageEl(m, i));
+      if (!m.auto) msgs.append(messageEl(m, i));
     });
     if (current!.summary && current!.summaryUpTo === current!.messages.length) msgs.append(summaryDivider(current!.summary));
     if (active && active.kind === 'chat' && active.chat === current) {
@@ -1463,13 +1588,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           sig: `${streaming ? 1 : 0}${text}`,
           make: () => {
             const md = h('div', { class: `md ${streaming ? 'streaming' : ''}` });
-            md.append(renderMarkdown(text));
+            if (streaming) streamMarkdown(md, text);
+            else md.append(renderMarkdown(text));
             return md;
           },
           patch: (el) => {
             if (!el.classList.contains('md')) return false;
             el.classList.toggle('streaming', streaming);
-            el.replaceChildren(renderMarkdown(text));
+            if (streaming) streamMarkdown(el, text);
+            else {
+              endStream(el);
+              el.replaceChildren(renderMarkdown(text));
+            }
             return true;
           },
         });
@@ -1523,7 +1653,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         h('button', { class: 'copy-btn', type: 'button', title: 'Edit and send again (replaces the replies after it)', onclick: () => editFrom(index) }, icon('edit', 14), h('span', null, 'Edit')),
       );
       const files = m.files?.length ? h('div', { class: 'msg-files' }, ...m.files.map((r) => fileChip(r, { onOpen: r.path ? () => void window.lmx.showItem(r.path) : undefined }))) : null;
-      return h('div', { class: 'msg user' }, h('div', { class: 'user-col' }, files, m.text ? h('div', { class: 'bubble' }, m.text) : null, actions));
+      return h('div', { class: 'msg user' }, h('div', { class: 'user-col' }, files, m.text ? h('div', { class: 'bubble' }, ...linkify(m.text)) : null, actions));
     }
     const body = m.agent ? h('div', { class: 'agent-steps' }) : h('div', { class: 'md' });
     if (m.agent) renderSteps(body, m, false);
@@ -1536,6 +1666,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           s.actions && (s.lines_added || s.lines_removed) ? h('span', { class: 'tool-delta' }, h('span', { class: 'plus' }, `+${s.lines_added ?? 0}`), h('span', { class: 'minus' }, `−${s.lines_removed ?? 0}`)) : null,
           h('span', null, `${fmt(s.tok_s, 1)} tok/s`),
           h('span', null, `first token ${fmt(s.ttft_ms)} ms`),
+          m.skills?.length ? h('span', { class: 'meta-skill', title: m.skills.join('\n') }, m.skills.length === 1 ? `skill: ${m.skills[0]}` : `${m.skills.length} skills`) : null,
           reuse ? h('span', { title: 'How much of the conversation was already in memory, so it did not have to be read again' }, reuse) : null,
           m.cancelled ? h('span', null, 'stopped') : null,
         )
@@ -1551,6 +1682,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   const SECTIONS: [string, string, string][] = [
+    ['about', 'info', 'Version & Updates'],
     ['model', 'memory', 'Model & memory'],
     ['models', 'layers', 'Models'],
     ['voice', 'mic', 'Voice'],
@@ -1559,8 +1691,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['look', 'palette', 'Appearance'],
     ['chats', 'chat', 'Chats'],
     ['storage', 'folder', 'Storage'],
-    ['pc', 'cpu', 'This PC'],
-    ['about', 'info', 'About & updates'],
+    ['pc', 'cpu', `This ${PC}`],
   ];
 
   function memBar(label: string, usedMb: number | null, totalGb: number | null, note: string): HTMLElement {
@@ -1577,11 +1708,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return h('div', { class: 'set-row' }, h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, title), sub ? h('div', { class: 'set-sub' }, sub) : null), control);
   }
 
+  const openTiers = new Set<number>();
   function renderModels() {
     const micSlot = h('div', { class: 'mic-slot' }, h('span', { class: 'set-muted' }, 'Looking for microphones…'));
     void microphones().then((mics) => {
       if (!mics.length) {
-        micSlot.replaceChildren(h('span', { class: 'set-muted' }, 'No microphone found on this PC'));
+        micSlot.replaceChildren(h('span', { class: 'set-muted' }, `No microphone found on this ${PC}`));
         return;
       }
       const cur = store.load<string>('micId', 'default');
@@ -1592,20 +1724,31 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const avail = ctx.plan.models.filter((m) => variantsOf(m.id).length > 0 || downloaded.has(m.id));
     const pcRam = ctx.hw.ram.installed_gb ?? ctx.hw.ram.total_gb;
     const tiers = (): HTMLElement[] => {
-      const TIERS = sharedTiers();
       const mine = myTier(pcRam);
-      return TIERS.map((t) => h('div', { class: `tier ${t.ram === mine ? 'mine' : ''}` },
-        h('div', { class: 'm-group tier-head' }, t.title, t.ram === mine ? h('span', { class: 'badge accent' }, 'This PC') : null),
+      const TIERS = [...sharedTiers()].sort((a, b) => Number(b.ram === mine) - Number(a.ram === mine));
+      const head = (ram: number, title: string): HTMLElement => {
+        if (ram === mine) return h('div', { class: 'm-group tier-head' }, title, h('span', { class: 'badge accent' }, `This ${PC}`));
+        const b = h('button', { class: 'm-group tier-head tier-fold', type: 'button', 'aria-expanded': String(openTiers.has(ram)), onclick: () => {
+          const on = !openTiers.has(ram);
+          if (on) openTiers.add(ram);
+          else openTiers.delete(ram);
+          b.setAttribute('aria-expanded', String(on));
+          b.parentElement?.classList.toggle('shut', !on);
+        } }, h('span', null, title), h('span', { class: 'tier-chev' }, icon('chevron', 14)));
+        return b;
+      };
+      return TIERS.map((t) => h('div', { class: `tier ${t.ram === mine ? 'mine' : openTiers.has(t.ram) ? '' : 'shut'}` },
+        head(t.ram, t.title),
         ...t.picks.map(([id, vid]) => {
           const m = ctx.plan.models.find((x) => x.id === id);
           if (!m || !vid) return null;
           const v = variantsOf(id).find((x) => x.variant === vid);
-          const need = needRam(id, vid);
-          const fits = pcRam + 1 >= need || v?.status === 'done';
-          return h('div', { class: `card tier-row ${model()?.id === id && variantOf(id) === vid ? 'on' : ''}` },
+          const no = v?.status === 'done' ? null : wontFit(id, vid, { ram: pcRam, vram: g?.vram_gb ?? 0 });
+          const fits = !no;
+          return h('div', { class: 'card tier-row' },
             h('div', { class: 'tier-main' },
               h('div', { class: 'tier-name' }, h('span', null, m.name), h('span', { class: 'tier-ver' }, v?.label ?? vid)),
-              h('div', { class: 'tier-sub' }, !fits ? `Won't fit this PC: needs ${need} GB of RAM, this PC has ${Math.round(pcRam)} GB` : v ? `${fmt(v.total / 1e9, 1)} GB${v.status === 'done' ? ' · downloaded' : ' download'}` : ''),
+              h('div', { class: 'tier-sub' }, no ?? (v ? `${fmt(v.total / 1e9, 1)} GB${v.status === 'done' ? ' · downloaded' : ' download'}` : '')),
             ),
             rowActions(m, vid, fits),
           );
@@ -1622,14 +1765,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         const total = imageSize(v);
         const done = imageDone(v);
         const sel = done && chosenImage() === v;
-        const busy = parts.some((p) => p.status === 'downloading' || p.status === 'checking' || p.status === 'verifying');
+        const busy = parts.some(running);
         const got = parts.reduce((n, p) => n + p.done, 0);
         const pct = total ? Math.min(100, (100 * got) / total) : 0;
         const ib = (ic: string, title: string, fn: () => void) => h('button', { class: 'icon-btn sm2', type: 'button', title, 'aria-label': title, onclick: fn }, icon(ic, 15));
         const bar = h('div', { class: 'mini-bar' }, h('div', { class: 'mini-fill', style: { width: `${pct.toFixed(1)}%` } }));
         const acts = h('div', { class: 'row-acts' },
           ...(!fits
-            ? [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true }, 'Not supported on this PC')]
+            ? [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true }, `Not supported on this ${PC}`)]
             : done
               ? [sel ? h('span', { class: 'badge accent' }, 'In Image tab') : h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { setImageVariant(v); renderModels(); imageView.render(); } }, 'Use for images'),
                  ...(sel ? [] : [ib('trash', 'Delete this image model', () => void window.lmx.download('remove', 'qwen-image-2.1-turbo', v))])]
@@ -1639,11 +1782,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
                   ? [bar, h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => startImageDownload(v) }, 'Resume')]
                   : [h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => startImageDownload(v) }, icon('download', 14), 'Download')]),
         );
-        row.classList.toggle('on', sel);
         row.replaceChildren(
           h('div', { class: 'tier-main' },
             h('div', { class: 'tier-name' }, h('span', null, 'Qwen-Image-2.1 Turbo'), h('span', { class: 'tier-ver' }, `Image generation · ${info.bits}`)),
-            h('div', { class: 'tier-sub' }, !fits ? `Won't fit this PC: needs ${info.vram} GB of graphics memory` : `${fmt(total / 1e9, 1)} GB${done ? ' · downloaded' : ' download'} · makes pictures in the Image tab`),
+            h('div', { class: 'tier-sub' }, !fits ? `Won't fit this ${PC}: needs ${info.vram} GB of graphics memory` : `${fmt(total / 1e9, 1)} GB${done ? ' · downloaded' : ' download'} · makes pictures in the Image tab`),
           ),
           acts,
         );
@@ -1692,14 +1834,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     );
     const content = h('div', { class: 'set-content' },
       h('h2', { class: 'set-page-title' }, 'Settings'),
+      sec('about', 'info', 'Version & Updates', updateRow()),
       sec('model', 'memory', 'Model & memory',
         h('div', { class: 'card set-card' },
           setRow(lm ? `${lm.name} is loaded` : loading ? 'Loading…' : 'No model loaded', lm ? `${vlabel(lm.id)} · ${ctxLabel(loadedCtx)} context${lm.turbo ? ' · Turbo on' : ''}` : 'Loads automatically when you send a message.', loadSw),
           h('div', { class: 'mem-grid' },
             memBar('RAM', mem.ram_mb, ctx.hw.ram.total_gb, 'Model files and working memory used by the engine'),
-            memBar('Graphics memory', mem.vram_mb, g ? g.vram_gb : null, 'Model layers and the expert cache on the GPU'),
+            memBar('Graphics memory', mem.vram_mb, g ? g.vram_gb : null, gpuOff ? `Not used: ${gpuOff}` : 'Model layers and the expert cache on the GPU'),
           ),
-          setRow('Maximum speed', maxSpeed ? 'On: uses every CPU core and runs the CPU and graphics card flat out together while reading long prompts. Only for PCs with strong cooling and power supply.' : 'Off (recommended): leaves CPU cores free and eases peak power. Long prompts read a bit slower, replies stay almost as fast.', h('button', {
+          setRow('Maximum speed', maxSpeed ? `On, for every model. Turn it off if your ${PC} gets too loud or hot.` : 'Off: quieter and cooler, but slower, most of all with long prompts.', h('button', {
             class: `switch ${maxSpeed ? 'on' : ''}`, role: 'switch', 'aria-checked': String(maxSpeed), type: 'button', disabled: !!active,
             onclick: async () => { const p = await window.lmx.perf({ maxSpeed: !maxSpeed }); maxSpeed = !!p?.maxSpeed; toast(maxSpeed ? 'Maximum speed on. The engine restarted.' : 'Maximum speed off. The engine restarted.'); renderModels(); },
           }, h('span', { class: 'knob' }))),
@@ -1715,7 +1858,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
-          setRow('Voice typing', 'Talk instead of typing: the mic button in the chat box turns your speech into text, fully on this PC.', select([
+          setRow('Voice typing', `Talk instead of typing: the mic button in the chat box turns your speech into text, fully on this ${PC}.`, select([
             { value: 'off', label: 'Off' },
             { value: 'base', label: 'Whisper Base', sub: '148 MB · fastest, good for clear speech' },
             { value: 'small', label: 'Whisper Small', sub: '488 MB · more accurate, still quick' },
@@ -1732,7 +1875,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             [['auto', 'Auto-detect'], ['en', 'English'], ['es', 'Spanish'], ['de', 'German'], ['fr', 'French'], ['it', 'Italian'], ['pt', 'Portuguese'], ['nl', 'Dutch'], ['pl', 'Polish'], ['ru', 'Russian'], ['uk', 'Ukrainian'], ['sr', 'Serbian'], ['hr', 'Croatian'], ['tr', 'Turkish'], ['ar', 'Arabic'], ['hi', 'Hindi'], ['zh', 'Chinese'], ['ja', 'Japanese'], ['ko', 'Korean']].map(([value, label]) => ({ value, label })),
             store.load<string>('voiceLang', 'auto'), (v) => store.save('voiceLang', v), { cls: 'sel-plain', width: 220 })),
           voiceSettings(),
-          h('div', { class: 'set-note' }, icon('info', 14), 'Press the mic in the chat box to talk, and press it again to stop. Speech is turned into text on this PC and never leaves it.'),
+          h('div', { class: 'set-note' }, icon('info', 14), `Press the mic in the chat box to talk, and press it again to stop. Speech is turned into text on this ${PC} and never leaves it.`),
         ),
       ),
       sec('agent', 'agent', 'Tools',
@@ -1741,7 +1884,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             class: `switch ${toolsOn ? 'on' : ''}`, role: 'switch', 'aria-checked': String(toolsOn), type: 'button',
             onclick: () => { toolsOn = !toolsOn; renderControls(); renderModels(); },
           }, h('span', { class: 'knob' }))),
-          setRow('Search engine', 'Used when the AI searches the web. Searches go from this PC straight to that site.', select([
+          setRow('Search engine', `Used when the AI searches the web. Searches go from this ${PC} straight to that site.`, select([
             { value: 'duckduckgo', label: 'DuckDuckGo' },
             { value: 'bing', label: 'Bing' },
             { value: 'brave', label: 'Brave Search' },
@@ -1781,6 +1924,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
                     store.leaveVault(mem);
                     return null;
                   }
+                  if (r.unsaved) return 'Your chats could not be saved without the lock. Free some space, then try again.';
                   return r.wipe ? 'Too many wrong PINs. Erasing everything…' : `Wrong PIN. ${r.left} ${r.left === 1 ? 'try' : 'tries'} left before everything is erased.`;
                 });
                 if (ok) toast('App lock is off.');
@@ -1791,7 +1935,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           store.vaultOn() ? setRow('Lock now', 'Closes your chats until the PIN is entered again.', h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { store.flushNow(); window.setTimeout(() => void window.lmx.lockNow(), 450); } }, icon('lock', 14), 'Lock')) : null,
         ),
         h('div', { class: 'card set-card danger-card' },
-          setRow('Panic: erase everything', 'Deletes every downloaded model, all chats and jobs, the agent browser profile, settings and caches from this PC, then restarts LocalMaxxer like new. Files made by AI models in your folders stay.', h('button', { class: 'btn btn-sm btn-danger', type: 'button', disabled: !!active, onclick: () => void confirmPanic() }, icon('alert', 14), 'Erase everything')),
+          setRow('Panic: erase everything', `Deletes every downloaded model, all chats and jobs, the agent browser profile, settings and caches from this ${PC}, then restarts LocalMaxxer like new. Files made by AI models in your folders stay.`, h('button', { class: 'btn btn-sm btn-danger', type: 'button', disabled: !!active, onclick: () => void confirmPanic() }, icon('alert', 14), 'Erase everything')),
         ),
       ),
       sec('look', 'palette', 'Appearance',
@@ -1801,7 +1945,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ),
       sec('chats', 'chats', 'Chats',
         h('div', { class: 'card set-card' },
-          setRow(chats.length ? `${chats.length} chat${chats.length === 1 ? '' : 's'} saved on this PC` : 'No saved chats', 'Chats never leave this computer.', clearBtn),
+          setRow(chats.length ? `${chats.length} chat${chats.length === 1 ? '' : 's'} saved on this ${PC}` : 'No saved chats', 'Chats never leave this computer.', clearBtn),
         ),
       ),
       sec('storage', 'folder', 'Storage',
@@ -1809,17 +1953,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           setRow('Model files folder', modelsFolder(), h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => { const err = await chooseFolder(); if (err) toast(err); renderModels(); } }, 'Change')),
         ),
       ),
-      sec('pc', 'cpu', 'This PC',
+      sec('pc', 'cpu', `This ${PC}`,
         h('div', { class: 'card set-card' },
           h('div', { class: 'pc-strip flat' },
-            pcItem('gpu', g ? g.name : 'No GPU', g ? `${fmt(g.vram_gb, 1)} GB` : 'CPU only'),
+            pcItem('gpu', g ? g.name : 'No GPU', g ? PC === 'Mac' ? 'Shared memory' : `${fmt(g.vram_gb, 1)} GB` : 'CPU only'),
             pcItem('ram', `${fmt(ctx.hw.ram.installed_gb ?? ctx.hw.ram.total_gb)} GB RAM`, `${fmt(b.ram_bw_gbs)} GB/s`),
             pcItem('cpu', ctx.hw.cpu.brand.replace(/\(R\)|\(TM\)|CPU|@.*$/g, '').replace(/\s+/g, ' ').trim(), `${ctx.hw.cpu.physical_cores} cores`),
           ),
           setRow('Scan again', 'Re-check the hardware after an upgrade or driver update.', h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => onRescan() }, icon('refresh', 14), 'Re-scan')),
         ),
       ),
-      sec('about', 'info', 'About & updates', h('div', { class: 'card set-card' }, updateRow())),
     );
     const scroller = h('div', { class: 'set-scroll' }, content);
     const prevTop = (modelsView.querySelector('.set-scroll') as HTMLElement | null)?.scrollTop ?? 0;
@@ -1846,31 +1989,62 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   let upd: import('./api.js').UpdateInfo | null = null;
-  let updBusy = '';
+  const updNow: { stage: '' | 'check' | 'load' | 'install'; done: number; total: number; error: string } = { stage: '', done: 0, total: 0, error: '' };
+  let paintUpdate: () => void = () => undefined;
+  let ownVersion = '';
+  const install = async () => {
+    Object.assign(updNow, { stage: 'load', done: 0, total: upd?.asset?.size ?? 0, error: '' });
+    paintUpdate();
+    const err = await window.lmx.updateInstall();
+    Object.assign(updNow, { stage: err ? '' : 'install', error: err ?? '' });
+    paintUpdate();
+  };
   function updateRow(): HTMLElement {
-    const slot = h('div', { class: 'upd' });
-    const render = () => {
-      const cur = upd?.current ?? '';
-      const desc = updBusy ? updBusy : !upd ? 'Checks GitHub for a newer version. Nothing updates unless you say so.' : upd.error ? upd.error : upd.newer ? `Version ${upd.latest} is available.${upd.asset ? ` ${fmt(upd.asset.size / 1e6)} MB download.` : ''}` : `You have the latest version${upd.latest ? ` (${upd.latest})` : ''}.`;
-      const btn = upd?.newer && upd.asset && upd.installable
-        ? h('button', { class: 'btn btn-sm btn-primary', type: 'button', disabled: !!updBusy, onclick: async () => {
-            updBusy = 'Downloading the update…';
-            render();
-            const err = await window.lmx.updateInstall();
-            updBusy = err ?? 'Installing. LocalMaxxer restarts in a moment…';
-            render();
-          } }, icon('download', 14), 'Download and install')
-        : h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: !!updBusy, onclick: async () => {
-            updBusy = 'Checking…';
-            render();
-            upd = await window.lmx.updateCheck();
-            updBusy = '';
-            render();
-          } }, icon('refresh', 14), 'Check for updates');
-      slot.replaceChildren(setRow(`LocalMaxxer${cur ? ` ${cur}` : ''}`, desc, btn), ...(upd?.newer && upd.notes ? [h('pre', { class: 'upd-notes' }, upd.notes)] : []));
+    const num = h('div', { class: 'ver-num' });
+    const side = h('div', { class: 'ver-side' });
+    const fill = h('div', { class: 'ver-fill' });
+    const bar = h('div', { class: 'ver-bar', role: 'progressbar', 'aria-label': 'Update download' }, fill);
+    const notes = h('pre', { class: 'upd-notes hidden' });
+    const showNumber = () => { if (ownVersion && !num.childElementCount) num.append(pixelText(ownVersion) as unknown as Node); };
+    if (ownVersion) showNumber();
+    else void window.lmx.version().then((v) => { ownVersion = v ?? ''; showNumber(); });
+    const check = async () => {
+      Object.assign(updNow, { stage: 'check', error: '' });
+      paintUpdate();
+      upd = await window.lmx.updateCheck();
+      Object.assign(updNow, { stage: '', error: upd?.error ?? '' });
+      paintUpdate();
     };
-    render();
-    return slot;
+    const mb = (n: number) => fmt(n / 1e6);
+    const state = (cls: string, ...kids: (Node | string)[]) => h('div', { class: `ver-state ${cls}` }, ...kids);
+    const again = () => h('button', { class: 'btn btn-sm btn-ghost ver-again', type: 'button', title: 'Check again', 'aria-label': 'Check again', onclick: () => void check() }, icon('refresh', 14));
+    paintUpdate = () => {
+      const { stage, done, total, error } = updNow;
+      const pct = total > 0 ? Math.min(100, (100 * done) / total) : 0;
+      bar.classList.toggle('on', stage === 'load' || stage === 'install');
+      bar.classList.toggle('sweep', stage === 'install' || (stage === 'load' && !done));
+      fill.style.width = stage === 'load' && done ? `${pct.toFixed(1)}%` : '';
+      const news = !!upd?.newer && !!upd.notes && !stage;
+      notes.classList.toggle('hidden', !news);
+      notes.textContent = news ? upd!.notes : '';
+      side.replaceChildren(...(
+        stage === 'load' ? [state('', total ? `${fmt(pct)}% · ${mb(done)} of ${mb(total)} MB` : 'Downloading')]
+        : stage === 'install' ? [state('new', 'Installing. LocalMaxxer restarts by itself.')]
+        : stage === 'check' ? [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true }, h('span', { class: 'spinner-xs' }), 'Checking')]
+        : error ? [state('bad', error), h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void (upd?.newer && upd.installable ? install() : check()) }, icon('refresh', 14), 'Try again')]
+        : upd?.newer && upd.asset && upd.installable ? [state('new', `Version ${upd.latest} is here`), h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => void install() }, icon('download', 14), `Update · ${mb(upd.asset.size)} MB`)]
+        : upd?.newer ? [state('new', `Version ${upd.latest} is here. ${window.lmx.platform === 'darwin' ? 'Download it and drag it to Applications to get it.' : 'Run the installer again to get it.'}`), again()]
+        : upd ? [state('ok', icon('check', 14) as unknown as Node, 'Up to date'), again()]
+        : [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void check() }, icon('refresh', 14), 'Check for updates')]
+      ));
+    };
+    paintUpdate();
+    return h('div', { class: 'card ver' },
+      h('div', { class: 'ver-row' },
+        h('div', { class: 'ver-logo' }, logo(46)),
+        h('div', { class: 'ver-main' }, h('div', { class: 'ver-name' }, 'LocalMaxxer'), num),
+        side),
+      notes, bar);
   }
 
   function rowActions(m: ModelRec, vid: string, fits: boolean): HTMLElement {
@@ -1880,8 +2054,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const render = () => {
       if (!fits) {
         el.replaceChildren(
-          h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true }, 'Not supported on this PC'),
-          h('button', { class: 'icon-btn sm2', type: 'button', title: 'Re-scan this PC', onclick: () => onRescan() }, icon('refresh', 15)),
+          h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true }, `Not supported on this ${PC}`),
+          h('button', { class: 'icon-btn sm2', type: 'button', title: `Re-scan this ${PC}`, onclick: () => onRescan() }, icon('refresh', 15)),
         );
         return;
       }
@@ -1898,12 +2072,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         el.replaceChildren(h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => act('start') }, icon('download', 14), 'Download'));
         return;
       }
-      if (s.status === 'downloading' || s.status === 'checking' || s.status === 'verifying') {
-        el.replaceChildren(bar(), h('span', { class: 'v-pct' }, s.status === 'downloading' ? `${fmt(pct)}%` : 'Checking…'), ...(s.status === 'downloading' ? [ib('pause', 'Pause', () => act('pause'))] : []));
+      if (running(s)) {
+        el.replaceChildren(bar(), h('span', { class: 'v-pct' }, s.status === 'downloading' ? `${fmt(pct)}%` : s.status === 'preparing' ? 'Getting ready…' : 'Checking…'), ib('pause', 'Pause', () => act('pause')));
         return;
       }
       if (s.status === 'paused' || s.status === 'error') {
-        el.replaceChildren(bar(), h('button', { class: 'btn btn-sm btn-primary', type: 'button', title: s.error ?? '', onclick: () => act('start') }, s.status === 'error' ? 'Retry' : 'Resume'));
+        const what = s.status === 'error' && s.room ? h('span', { class: 'v-room', title: s.error ?? '' }, `Needs ${fmt(Math.ceil(s.room.need / 1e9))} GB free, you have ${fmt(Math.floor(s.room.free / 1e9))} GB`) : s.status === 'error' && !s.done ? h('span', { class: 'v-room', title: s.error ?? '' }, 'Download stopped') : bar();
+        el.replaceChildren(what, h('button', { class: 'btn btn-sm btn-primary', type: 'button', title: s.error ?? '', onclick: () => act('start') }, s.status === 'error' ? 'Retry' : 'Resume'));
         return;
       }
       const sel = model()?.id === m.id && variantOf(m.id) === vid;
@@ -1983,7 +2158,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function syncHud() {
-    if (active) return;
+    if (active && active.chat === current) {
+      hudTtft.textContent = active.ttftText ?? '…';
+      hudRate.textContent = active.rateText ?? '…';
+      return;
+    }
     const last = current ? [...current.messages].reverse().find((m) => m.role === 'assistant' && m.stats) : undefined;
     hudTtft.textContent = last?.stats ? `${fmt(last.stats.ttft_ms)} ms` : '—';
     hudRate.textContent = last?.stats ? `${fmt(last.stats.tok_s, 1)} tok/s` : '—';
@@ -2008,7 +2187,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           ok ? h('span', { class: 'pcp-ok' }, 'Allowed') : h('button', { class: 'btn btn-sm', type: 'button', onclick: async () => { await window.lmx.pcPermissionAsk(kind); void recheck(); } }, label),
         );
       const body = h('div', { class: 'pcp-rows' });
-      const status = h('p', { class: 'pcp-note' }, 'After you switch LocalMaxxer on in System Settings, come back and press Check again.');
+      const status = h('p', { class: 'pcp-note' }, 'After you switch LocalMaxxer on in System Settings, come back and press Check again. Already on? Switch it off and on again.');
       const render = (st: { accessibility: boolean; microphone: string }) => {
         body.replaceChildren(
           row('Accessibility', 'Required. Lets Qwen 4 read app windows, click and type.', st.accessibility, 'Open Settings', 'accessibility'),
@@ -2038,8 +2217,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   async function startVoicePc() {
     if (!(await pcAllowed(true))) return;
     const q = pcModel();
-    if (!q || !downloaded.has(q.id)) {
+    if (!q || !hasQwen4()) {
       toast('PC Maxxer (Voice) needs Qwen 4. Download it in Settings → Models first.');
+      return;
+    }
+    if (!qwenPicked()) {
+      toast('PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.');
       return;
     }
     const v = voiceVariant();
@@ -2050,13 +2233,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     const st = variantsOf('whisper').find((x) => x.variant === v);
     if (st?.status !== 'done') {
-      if (!st || st.status === 'missing' || st.status === 'paused' || st.status === 'error') void window.lmx.download('start', 'whisper', v);
-      toast('The voice model is still downloading. It only takes a moment.');
+      fetchVoice(st, v);
       openSettingsAt('voice');
       return;
     }
     if (!(await microphones()).length) {
-      toast('No microphone was found on this PC. Plug one in to use PC Maxxer (Voice).');
+      toast(`No microphone was found on this ${PC}. Plug one in to use PC Maxxer (Voice).`);
       return;
     }
     if (active || imageRun) {
@@ -2073,18 +2255,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (!ok) toast('PC Maxxer (Voice) could not start. Is the engine running?');
   }
   window.addEventListener('lmx:pcvoice', () => void startVoicePc());
+  window.addEventListener('lmx:update-now', (e) => {
+    upd = (e as CustomEvent<import('./api.js').UpdateInfo>).detail;
+    openSettingsAt('about');
+    if (upd.asset && upd.installable && !updNow.stage) void install();
+  });
 
   async function setChatPc(v: boolean) {
     if (v) {
       const q = pcModel();
       if (!(await pcAllowed(false))) return;
-      if (!q || !downloaded.has(q.id)) {
+      if (!q || !hasQwen4()) {
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;
       }
-      if (q.id !== ctx.modelId) {
-        ctx.modelId = q.id;
-        store.save('model', q.id);
+      if (!qwenPicked()) {
+        toast('PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.');
+        return;
       }
     }
     if (current) {
@@ -2098,6 +2285,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
   function newChat() {
     current = null;
+    draftSkills = [];
     if (view !== 'chat') showView('chat');
     syncHud();
     renderAll();
@@ -2124,11 +2312,29 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const title = firstText.slice(0, 60) + (firstText.length > 60 ? '…' : '');
     const c: Chat = isVideoChat() && videoDraft
       ? { id: videoDraft.id, title, created: now, updated: now, model: model()?.id, messages: [], folder: videoDraft.folder, tools: true, video: true }
-      : { id: newId('c'), title, created: now, updated: now, model: model()?.id, messages: [], folder: toolsOn ? draftFolder ?? undefined : undefined, tools: toolsOn, ...(pcOn ? { pc: true } : {}) };
+      : { id: newId('c'), title, created: now, updated: now, model: model()?.id, messages: [], folder: toolsOn ? draftFolder ?? undefined : undefined, tools: toolsOn, ...(pcOn ? { pc: true } : {}), ...(draftSkills.length ? { skills: draftSkills } : {}) };
     videoDraft = null;
+    draftSkills = [];
     chats.unshift(c);
     current = c;
     return c;
+  }
+
+  const naming = new Map<string, Chat>();
+  function nameIt(m: any) {
+    const c = naming.get(m.id);
+    naming.delete(m.id);
+    const text = String(m.text ?? '').trim();
+    if (!c || c.named || !text) return;
+    c.title = text;
+    c.named = true;
+    persist();
+    renderChatList();
+    if (c !== current) return;
+    chatTitle.textContent = text;
+    chatTitle.classList.remove('fresh');
+    void chatTitle.offsetWidth;
+    chatTitle.classList.add('fresh');
   }
 
   function touch(c: Chat) {
@@ -2149,10 +2355,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   sendBtn.addEventListener('click', () => (active ? stop() : void submit()));
 
   document.addEventListener('keydown', (e) => {
-    if (e.ctrlKey && (e.key === 'k' || e.key === 'K')) {
+    if ((PC === 'Mac' ? e.metaKey : e.ctrlKey) && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
       openSearch();
-    } else if (e.ctrlKey && (e.key === 'b' || e.key === 'B')) {
+    } else if ((PC === 'Mac' ? e.metaKey : e.ctrlKey) && (e.key === 'b' || e.key === 'B')) {
       e.preventDefault();
       setCollapsed(!collapsed);
     } else if (e.key === 'Escape') {
@@ -2194,9 +2400,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;
       }
-      if (q.id !== ctx.modelId) {
-        ctx.modelId = q.id;
-        store.save('model', q.id);
+      if (!qwenPicked()) {
+        toast('PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.');
+        return;
       }
     }
     if (isVideoChat() && m.tools === false) {
@@ -2229,11 +2435,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (active || !current) return;
     const m = current.messages[index];
     if (!m || m.role !== 'user') return;
-    if (current.summary && index < (current.summaryUpTo ?? 0)) {
-      current.summary = undefined;
-      current.summaryUpTo = undefined;
-    }
     current.messages = current.messages.slice(0, index);
+    unfold(current);
     persist();
     pending = m.files ?? [];
     renderAttach();
@@ -2246,34 +2449,77 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (active || !current) return;
     if (current.messages[current.messages.length - 1]?.role === 'assistant') current.messages.pop();
     if (!current.messages.length) return;
+    unfold(current);
     run(current);
   }
 
-  function historyFor(chat: Chat): ReturnType<typeof agentHistory> {
+  function unfold(chat: Chat) {
+    if (!chat.summary || chat.messages.length >= (chat.summaryUpTo ?? 0)) return;
+    chat.summary = chat.summaryUpTo = chat.summaryKeep = chat.summaryAsk = undefined;
+    chat.ctxUsed = TOOL_ROOM + Math.round(charsOf(historyFor(chat)) * 0.3);
+  }
+
+  function historyFor(chat: Chat, upTo = chat.messages.length): EngineMsg[] {
     const from = chat.summary ? chat.summaryUpTo ?? 0 : 0;
-    const out: ReturnType<typeof agentHistory> = [];
-    for (const x of chat.messages.slice(from)) {
-      if (x.role === 'assistant' && x.agent && x.steps?.length) out.push(...agentHistory(x.steps, x.text));
+    const out: EngineMsg[] = [];
+    if (chat.summary) out.push({ role: 'system', content: summaryNote(chat.summary, chat.summaryAsk, chat.tools ?? toolsOn) }, ...(chat.summaryKeep ?? []));
+    for (const x of chat.messages.slice(from, upTo)) {
+      if (x.role === 'assistant' && x.agent && x.steps?.length) out.push(...agentHistory(x.steps, x.text, x.notes));
       else if (x.role === 'user' && x.files?.length) {
         const fm = forModel(x.text, x.files, sees(), chat.tools ?? toolsOn);
         out.push(fm.images.length ? { role: 'user', content: fm.content, images: fm.images } : { role: 'user', content: fm.content });
       } else if (x.text || x.role === 'user') out.push({ role: x.role, content: x.text });
     }
-    if (chat.summary) out.unshift({ role: 'system', content: `Summary of the earlier part of this conversation (older messages were compacted to save context):\n\n${chat.summary}` });
     return out;
   }
 
-  function run(chat: Chat, opts: { thinking?: boolean; perm?: 'bypass' | 'ask'; tools?: boolean; model?: string } = {}) {
-    const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? model();
+  const TOOL_ROOM = 1200;
+  const modelFor = (opts: RunOpts, chat?: Chat) => {
+    const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? (chat && !chat.video ? pickedModel() : model());
+    return chat?.video && !canVideo(m) ? videoModel() ?? m : m;
+  };
+  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && hasQwen4() && /^qwen4/i.test(m.id);
+  const roomFor = (chat: Chat, m: ModelRec) => (chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : pcRun(chat, m) ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : contextLen());
+
+  function requestFor(chat: Chat, m: ModelRec, id: string, list: EngineMsg[], opts: RunOpts) {
+    const usePc = pcRun(chat, m);
+    const useTools = usePc || ((opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false);
+    const messages = [...list];
+    if (chat.video) messages.unshift({ role: 'system', content: videoNote(chat) });
+    if (opts.skill?.note) messages.unshift({ role: 'system', content: opts.skill.note });
+    const used = chat.messages.some((x) => x.steps?.some((s) => s.t === 'tool' && s.name));
+    return {
+      type: 'generate', id, chat: chat.id, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effort, model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
+      think_limit: THINK[thinkLimit()], plain: !useTools, ...(opts.wrap ? { summary: true, max_tokens: 500 } : {}),
+      agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: (opts.perm ?? permMode) === 'bypass', research: RESEARCH[research()], video: !!chat.video, skills: opts.skill?.dirs ?? [], used } : undefined,
+    };
+  }
+
+  function crowded(chat: Chat, m: ModelRec): boolean {
+    const last = chat.messages[chat.messages.length - 1];
+    if (last?.role !== 'user' || chat.messages.length < 3 || pcRun(chat, m) || !chat.ctxUsed) return false;
+    const extra = charsOf(historyFor(chat)) - charsOf(historyFor(chat, chat.messages.length - 1));
+    const room = roomFor(chat, m);
+    return chat.ctxUsed + extra * 0.3 > room - Math.min(room / 6, 1800) - Math.max(600, room * 0.08);
+  }
+
+  function run(chat: Chat, opts: RunOpts = {}) {
+    const m = modelFor(opts, chat);
     if (!m || !downloaded.has(m.id)) return;
+    if (chat.skills?.length && !opts.skill && !chat.video && !chat.jobId && !(chat.pc ?? pcOn)) {
+      void skillMenu.use(chat.skills, (opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false).then((skill) => {
+        if (skill.left.length) toast(`${skill.left.join(', ')} ${skill.left.length === 1 ? 'is' : 'are'} too long for this chat's context, so the AI did not get ${skill.left.length === 1 ? 'it' : 'them'}. Turn tools on or pick a bigger context.`);
+        if (!active) run(chat, { ...opts, skill });
+      });
+      return;
+    }
     const refs = chat.messages.flatMap((x) => x.files ?? []);
     if (filesMissing(refs)) {
       void prefetch(refs).then(() => run(chat, opts));
       return;
     }
-    const think = opts.thinking ?? thinking;
-    const mode = opts.perm ?? permMode;
-    const usePc = !chat.video && !!(chat.pc ?? pcOn) && /^qwen4/i.test(m.id);
+    if (!opts.hops && crowded(chat, m) && compact(chat, 'answer', opts)) return;
+    const usePc = pcRun(chat, m);
     const useTools = usePc || ((opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false);
     chat.model = chat.model ?? m.id;
     if (chat.video) {
@@ -2283,28 +2529,46 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       chat.vsound = chat.vsound ?? store.load<string>('videoSound', 'on');
       void window.lmx.videoPrefs({ fmt: chat.vfmt, len: chat.vlen, sound: chat.vsound, voice: voiceReady() ? chat.voice : 'off' });
     }
-    const history = historyFor(chat);
-    if (chat.video) history.unshift({ role: 'system', content: videoNote(chat) });
-    if (!useTools) history.unshift({ role: 'system', content: 'Tools are turned off in this chat, so you cannot create or save files, run commands or browse the web. If the user asks for that, give them the full result here and mention they can turn tools on with the wrench button under the message box so you can do it for them.' });
     const reply: Msg = useTools ? { role: 'assistant', text: '', agent: true, steps: [], at: Date.now() } : { role: 'assistant', text: '', at: Date.now() };
+    if (opts.skill?.names.length) {
+      const seen = new Set(chat.messages.flatMap((x) => x.skills ?? []));
+      reply.skills = opts.skill.names.map((s) => s.name);
+      reply.steps?.push(...opts.skill.names.filter((s) => !seen.has(s.name)).map((s): Step => ({ t: 'tool', turn: 0, call: `skill:${s.id}`, kind: 'skill', label: s.name, status: 'done', args: { skill: s.id } })));
+    }
+    reply.live = true;
     chat.messages.push(reply);
     touch(chat);
+    persist();
     if (loadedId !== m.id) loading = true;
     renderAll();
     const el = chat === current ? msgs.querySelector<HTMLElement>(`[data-i="${chat.messages.length - 1}"]`) : null;
     const body = (el?.querySelector('.agent-steps, .md') as HTMLElement | null) ?? h('div', { class: reply.agent ? 'agent-steps' : 'md' });
     body.classList.add('streaming');
     const id = newId('g');
-    active = { id, msg: reply, body, sentAt: performance.now(), firstAt: null, tokens: 0, thinkAt: null, kind: 'chat', turn: 0, chat };
+    active = { id, msg: reply, body, sentAt: performance.now(), firstAt: null, tokens: 0, thinkAt: null, kind: 'chat', turn: 0, chat, opts };
     if (chat.video && sideMode === 'video') renderChatList();
-    hudTtft.textContent = '…';
-    hudRate.textContent = '…';
+    syncHud();
+    pausing(true);
     setBusy(true);
-    send({
-      type: 'generate', id, chat: chat.id, messages: history, effort: opts.thinking !== undefined ? (think ? 'high' : 'off') : effort, model: m.id, context: chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : usePc ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : contextLen(), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
-      think_limit: THINK[thinkLimit()],
-      agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: mode === 'bypass', research: RESEARCH[research()], video: !!chat.video } : undefined,
-    });
+    const name = !chat.named && !chat.jobId && !opts.hops && chat.messages.filter((x) => x.role === 'user').length === 1;
+    if (name) naming.set(id, chat);
+    whenFree(() => send({ ...requestFor(chat, m, id, historyFor(chat, chat.messages.indexOf(reply)), opts), fold: !usePc, ...(name ? { name } : {}) }), id);
+  }
+
+  function goOn(chat: Chat, msg: Msg, opts: RunOpts): boolean {
+    const m = modelFor(opts, chat);
+    if (!m || pcRun(chat, m)) return false;
+    const hops = opts.hops ?? 0;
+    if (opts.wrap) return false;
+    const did = msg.text.trim().length > 200 || (msg.steps ?? []).some((s) => s.t === 'tool' && s.name);
+    const moved = msg.text.trim().length > 200 || (msg.steps ?? []).some((s) => s.t === 'tool' && s.status === 'done' && s.kind !== 'read' && s.kind !== 'skill');
+    if (did && hops < 12) return compact(chat, hops && !moved ? 'wrap up' : 'go on', { ...opts, hops });
+    if (hops || chat.messages.length < 3) {
+      if (!msg.text.trim() && !msg.steps?.length) msg.text = `⚠ This does not fit in a context of ${ctxLabel(roomFor(chat, m))} tokens. Pick a longer context under the message box, or send less at once.`;
+      return false;
+    }
+    chat.messages.pop();
+    return compact(chat, 'answer', opts);
   }
 
   function settleSkills(msg: Msg) {
@@ -2322,13 +2586,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     settleSkills(a.msg);
     if (m.type === 'tool_prep') {
+      countTokens(Number(m.count) || 0);
       if (m.state === 'start') st.push({ t: 'tool', turn: a.turn, status: 'prep' });
       else if (m.state === 'progress') {
         const p = [...st].reverse().find((s) => s.status === 'prep');
         if (p) {
           p.chars = m.chars;
           if (m.name) p.name = m.name;
-          if (typeof m.delta === 'string') p.live = (p.live ?? '') + m.delta;
+          if (typeof m.delta === 'string') p.live = m.redo ? m.delta : (p.live ?? '') + m.delta;
         }
       }
     } else if (m.type === 'tool_call') {
@@ -2359,6 +2624,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (s) Object.assign(s, { status: m.denied ? 'denied' : m.ok ? 'done' : 'error', title: m.title, detail: m.detail, model: m.model, path: m.path ?? s.path ?? undefined, added: m.added, removed: m.removed, ms: m.ms, pct: undefined });
       renderTasks();
       if (s?.kind === 'video') renderSideTabs();
+    } else if (m.type === 'tool_model') {
+      const s = find();
+      if (s) s.model = m.model;
     } else if (m.type === 'video_progress') {
       const s = find();
       if (s) {
@@ -2386,7 +2654,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       }
     } else if (m.type === 'turn_end') {
       if (!m.calls) a.msg.steps = st.filter((s) => s.status !== 'prep');
+      if (m.retry) {
+        const said = st.filter((s) => s.t === 'text' && s.turn === a.turn).map((s) => s.text ?? '').join('');
+        a.msg.steps = (a.msg.steps ?? []).filter((s) => s.t !== 'text' || s.turn !== a.turn);
+        if (said && a.msg.text.endsWith(said)) a.msg.text = a.msg.text.slice(0, -said.length);
+        if (typeof m.note === 'string') (a.msg.notes ??= []).push({ turn: a.turn, said: said.trim(), note: m.note });
+      }
       a.turn += 1;
+      a.lastAt = undefined;
     }
     scheduleRender();
     if (a.chat === current) panel.renderIf(['terminal', 'tasks']);
@@ -2405,16 +2680,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         const live = active?.msg === m;
         const at = m.at ?? c.updated;
         if (!live && at < cleared) return;
-        const prompt = [...c.messages.slice(0, i)].reverse().find((x) => x.role === 'user')?.text ?? c.title;
+        const prompt = [...c.messages.slice(0, i)].reverse().find((x) => x.role === 'user' && !x.auto)?.text ?? c.title;
         const steps: TaskStep[] = tools.map((s) => ({
           title: stepSummary(s),
+          name: s.name,
           kind: s.kind ?? 'other',
           status: s.status ?? 'done',
           added: s.added,
           removed: s.removed,
-          path: s.path,
+          path: s.path ?? s.args?.path,
+          command: s.args?.command,
           detail: s.detail?.trim() ? s.detail : s.kind === 'edit' ? s.args?.content ?? s.args?.new ?? '' : s.model ?? '',
-          diff: s.kind === 'edit',
+          diff: s.kind === 'edit' && !!s.detail?.trim() && s.status !== 'error',
         }));
         out.push({
           id: live ? active!.id : `${c.id}:${i}`,
@@ -2485,13 +2762,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           const isEdit = s.kind === 'edit';
           const body = s.status === 'ask' ? '' : s.detail ?? '';
           const delta = isEdit && (s.added || s.removed) ? ` · +${s.added ?? 0} −${s.removed ?? 0}` : '';
-          out.push({ key: s.call, command: cliOf(s), output: clipLines(body.trim(), isEdit ? 40 : s.kind === 'web' ? 14 : 12), status: s.status ?? 'done', footer: `${s.title ?? state}${delta}${secs}`, kind: s.kind, diff: isEdit });
+          out.push({ key: s.call, command: cliOf(s), output: clipLines(body.trim(), isEdit ? 40 : s.kind === 'web' ? 14 : 12), status: s.status ?? 'done', footer: `${s.title ?? state}${delta}${secs}`, kind: s.kind, name: s.name, path: s.path ?? s.args?.path, diff: isEdit && s.status !== 'error' });
           continue;
         }
         const cmd = s.args?.command ?? '';
         const bg = /running in the background as (\S+?)\)/.exec(s.detail ?? '')?.[1];
         let body = s.detail ?? '';
-        if (body.startsWith('$ ')) body = body.slice(body.indexOf('\n') + 1 || body.length);
+        if (cmd && body.startsWith(`\$ ${cmd}`)) body = body.slice(cmd.length + 2).replace(/^\n/, '');
+        else if (body.startsWith('$ ')) body = body.slice(body.indexOf('\n') + 1 || body.length);
         let footer: string | undefined;
         const tail = /\n?\[(exit code [^\]]+|running|finished[^\]]*|stopped[^\]]*|exited[^\]]*)\]([^\n]*)$/.exec(body);
         if (tail) {
@@ -2530,6 +2808,38 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       compacted: !!current?.summary,
       canCompact: !!current && current.messages.length > 1 && !active && haveModel(),
     };
+  }
+
+  function countTokens(n: number) {
+    const a = active;
+    if (!a || n <= 0) return;
+    const now = performance.now();
+    if (a.firstAt === null) {
+      a.firstAt = now;
+      a.ttftText = `${fmt(now - a.sentAt)} ms`;
+      syncHud();
+    }
+    if (a.lastAt !== undefined) {
+      a.genMs = (a.genMs ?? 0) + (now - a.lastAt);
+      a.genTokens = (a.genTokens ?? 0) + n;
+    }
+    a.lastAt = now;
+    a.tokens += n;
+    a.turnTokens = (a.turnTokens ?? 0) + n;
+    if (a.chat && a.promptTokens !== undefined) {
+      a.chat.ctxUsed = a.promptTokens + a.turnTokens;
+      if (now - (a.meterAt ?? 0) > 250) {
+        a.meterAt = now;
+        if (a.chat === current) {
+          renderMeter();
+          panel.renderIf('context');
+        }
+      }
+    }
+    if ((a.genMs ?? 0) > 150) {
+      a.rateText = `${fmt(((a.genTokens ?? 0) * 1000) / a.genMs!, (a.genTokens ?? 0) * 1000 < a.genMs! * 20 ? 1 : 0)} tok/s`;
+      syncHud();
+    }
   }
 
   const panel = createPanel({
@@ -2667,11 +2977,28 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     sizes: SIZES,
     imageReady: () => imageReady(),
     openMedia: (k: 'videos' | 'images') => void window.lmx.openMediaDir(k),
+    mic: dictation(() => {
+      const j = currentJob;
+      const box = () => (j && j === currentJob ? jobView.querySelector<HTMLTextAreaElement>('.jb-prompt') : null);
+      return (text) => {
+        if (!j || !jobs.includes(j)) return;
+        const at = box();
+        if (at) insertText(at, text);
+        j.prompt = at ? at.value : `${j.prompt.trimEnd()} ${text}`.trim();
+        const pos = at?.selectionStart ?? 0;
+        jobDeps.save();
+        renderJobView();
+        renderJobList();
+        const now = box();
+        now?.focus();
+        now?.setSelectionRange(pos, pos);
+      };
+    }),
   };
 
   function renderJobView() {
     if (!currentJob || !jobs.includes(currentJob)) {
-      jobView.replaceChildren(h('div', { class: 'jb-empty' }, icon('clock', 24), h('div', null, 'Pick a job, or make a new one.')));
+      jobView.replaceChildren(h('div', { class: 'jb-empty' }, h('div', { class: 'iv-empty' }, logo(48), h('h1', { class: 'greet' }, 'Agent Jobs'), h('p', { class: 'sub' }, 'Tasks the AI does on its own, on your schedule.'), h('button', { class: 'btn btn-primary', type: 'button', onclick: () => createJob() }, icon('plus', 14), 'New job'))));
       return;
     }
     const scroll = jobView.scrollTop;
@@ -2682,9 +3009,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     jobView.scrollTop = scroll;
   }
 
-  function jobModel(): ModelRec | null {
-    const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && downloaded.has(x.id);
-    const cur = model();
+  function jobModel(kind: string): ModelRec | null {
+    const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && downloaded.has(x.id) && (kind !== 'video' || canVideo(x));
+    const cur = pickedModel();
     if (usable(cur)) return cur;
     const all = ctx.plan.models.filter(usable);
     return all.find((x) => /qwen/i.test(x.id)) ?? all[0] ?? null;
@@ -2708,7 +3035,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       });
       return true;
     }
-    const m = jobModel();
+    const m = jobModel(kind);
     if (!m) return false;
     const stamp = new Date(now).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
     const chat: Chat = { id: newId('c'), title: `${j.name} · ${stamp}`, created: now, updated: now, model: m.id, messages: [{ role: 'user', text: j.prompt }], folder: kind === 'video' ? undefined : j.folder ?? draftFolder ?? undefined, jobId: j.id, tools: true, video: kind === 'video' || undefined, ...(kind === 'video' ? { vfmt: j.vfmt ?? 'tiktok', vlen: j.vlen ?? '5', vsound: j.vsound ?? 'on', voice: j.voice ?? 'off' } : {}) };
@@ -2767,19 +3094,19 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let lastBusy = Date.now();
   let primedFor = '';
   window.setInterval(() => {
-    if (active || loading) {
+    if (active || loading || closing) {
       lastBusy = Date.now();
       return;
     }
     const video = sideMode === 'video';
     const key = `${loadedId}|${effort}|${video}`;
-    if ((!toolsOn && !video) || !loadedId || primedFor === key || Date.now() - lastBusy < 8000 || document.activeElement === input && input.value.trim()) return;
+    if ((!toolsOn && !video) || !loadedId || (video && !/^qwen/i.test(loadedId)) || primedFor === key || Date.now() - lastBusy < 8000 || document.activeElement === input && input.value.trim()) return;
     primedFor = key;
     send({ type: 'prime', effort, video });
   }, 2000);
 
   function tickJobs() {
-    if (!active && !loading) {
+    if (!active && !loading && !closing) {
       const now = Date.now();
       for (const j of jobs) {
         const n = nextRun(j, false, now);
@@ -2790,21 +3117,87 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
   window.setInterval(tickJobs, 15_000);
 
-  const COMPACT_ASK =
-    'Write a compact summary of our whole conversation so far, so we can keep going with less context. Keep: what I am trying to do, my requests and preferences, decisions we made, important facts, names, numbers, file names and paths, and the current state of any code we are working on (copy short code exactly; for long code keep its structure and the parts still being changed). Leave out greetings and anything already resolved. Write it as plain notes in English, not as a reply to me.';
+  function paceOf(id: string): Pace {
+    const p = store.load<Record<string, Pace>>('pace', {})[id];
+    return { read: p?.read || 60, write: p?.write || 10 };
+  }
+  function learnPace(id: string | null, now: Partial<Pace>) {
+    if (!id) return;
+    const all = store.load<Record<string, Pace>>('pace', {});
+    const blend = (was: number | undefined, x: number | undefined) => (x ? (was ? 0.5 * was + 0.5 * x : x) : was ?? 0);
+    all[id] = { read: blend(all[id]?.read, now.read), write: blend(all[id]?.write, now.write) };
+    store.save('pace', all);
+  }
+  let reading: { at: number; n: number } | null = null;
+  function timeReading(m: any) {
+    if (m.type === 'gen_start') reading = { at: performance.now(), n: (Number(m.prompt_tokens) || 0) - (Number(m.prefilled_tokens) || 0) };
+    else if (reading && (m.type === 'tokens' || m.type === 'tool_prep')) {
+      const secs = (performance.now() - reading.at) / 1000;
+      if (reading.n >= 300 && secs > 0.05) learnPace(loadedId, { read: reading.n / secs });
+      reading = null;
+    } else if (m.type === 'done' || m.type === 'error') {
+      reading = null;
+      if (!m.cancelled && m.stats?.tokens >= 20 && m.stats.tok_s > 0) learnPace(loadedId, { write: m.stats.tok_s });
+    }
+  }
+  function hurry(next: 'digest' | 'notes') {
+    if (active?.kind !== 'compact' || !active.fold || active.fold.next) return;
+    active.fold.next = next;
+    send({ type: 'cancel', id: active.id });
+  }
+  window.setInterval(() => {
+    if (active?.kind === 'compact' && !loading && performance.now() - active.sentAt > (active.fold?.ms ?? 90_000)) hurry('notes');
+  }, 1000);
 
-  function compact(chat: Chat) {
-    const m = model();
-    if (active || !m || !haveModel() || chat.messages.length < 2) return;
-    const history = historyFor(chat);
-    history.push({ role: 'user', content: COMPACT_ASK });
+  function compact(chat: Chat, then?: Fold['then'], opts: RunOpts = {}, tries = 0): boolean {
+    const m = modelFor(opts, chat);
+    const upTo = chat.messages.length - ((!then || then === 'answer') && chat.messages[chat.messages.length - 1]?.role === 'user' ? 1 : 0);
+    if (active || !m || !haveModel() || upTo < 1) return false;
+    const room = roomFor(chat, m);
+    const list = historyFor(chat, upTo);
+    const size = Math.max(1, charsOf(list));
+    const rate = chat.ctxUsed ? Math.max(0.2, Math.min(1.5, (chat.ctxUsed - TOOL_ROOM) / size)) : 0.3;
+    const left = room - (chat.ctxUsed ?? room) - Math.round(COMPACT_ASK.length / 4) - 60;
+    const whole = !tries && left >= 600;
+    const plan = budget(paceOf(m.id), room);
+    const out = whole ? Math.min(left, plan.write) : plan.write;
+    const { keep, ask } = lastPart(list, Math.max(600, Math.min(plan.keep, size * rate * 0.35, room * 0.6 - TOOL_ROOM - out) / rate), plan.ask);
     const id = newId('k');
     const msg: Msg = { role: 'assistant', text: '' };
-    active = { id, msg, body: h('div', null), sentAt: performance.now(), firstAt: null, tokens: 0, thinkAt: null, kind: 'compact', upTo: chat.messages.length, turn: 0 };
+    active = { id, msg, body: h('div', null), sentAt: performance.now(), firstAt: null, tokens: 0, thinkAt: null, kind: 'compact', fold: { upTo, keep, ask, rate, tries, opts, then, most: plan.most, ms: plan.ms }, turn: 0, chat };
     if (loadedId !== m.id) loading = true;
     setBusy(true);
-    renderCompactBar();
-    send({ type: 'generate', id, chat: chat.id, messages: history, effort: 'off', max_tokens: 1500, model: m.id, context: contextLen(), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id) });
+    renderAll();
+    const q = requestFor(chat, m, id, [...(whole ? list : digest(list, plan.notes)), { role: 'user', content: COMPACT_ASK }], opts);
+    whenFree(() => send(pcRun(chat, m) ? { ...q, agent: undefined, effort: 'off', max_tokens: out, summary: true } : { ...q, max_tokens: out, summary: true }), id);
+    return true;
+  }
+
+  function compacted(chat: Chat, f: Fold, text: string) {
+    const cutOff = !!chat.messages[f.upTo - 1]?.cutoff;
+    chat.summary = text;
+    chat.summaryUpTo = f.upTo;
+    chat.summaryKeep = f.keep;
+    chat.summaryAsk = f.ask || undefined;
+    if (chat.messages[f.upTo - 1]) chat.messages[f.upTo - 1].cutoff = false;
+    chat.ctxUsed = TOOL_ROOM + Math.round(charsOf(historyFor(chat)) * f.rate);
+    persist();
+    const next = { ...f.opts, hops: (f.opts.hops ?? 0) + 1 };
+    if (f.then === 'answer') run(chat, next);
+    else if (f.then || cutOff) {
+      const wrap = f.then === 'wrap up';
+      const worked = !!chat.messages[f.upTo - 1]?.steps?.some((s) => s.t === 'tool' && s.name);
+      chat.messages.push({ role: 'user', text: wrap ? WRAP_UP : worked ? GO_ON_TOOLS : GO_ON, auto: true });
+      run(chat, { ...next, wrap });
+    } else {
+      renderAll();
+      toast('Chat compacted. You can keep going.');
+    }
+  }
+
+  function compactFailed(chat: Chat, f: Fold) {
+    if (!f.tries && f.next !== 'notes' && compact(chat, f.then, f.opts, 1)) return;
+    compacted(chat, f, plainNotes(historyFor(chat, f.upTo)));
   }
 
   function renderMeter() {
@@ -2841,6 +3234,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const ctxOutside = (e: Event) => {
     if (!ctxWrap.contains(e.target as Node)) closeCtx();
   };
+  function guessParts(c: Chat, used: number): [string, string, number][] {
+    const list = historyFor(c).filter((x) => x.role !== 'system');
+    const said = charsOf(list.filter((x) => x.role !== 'tool').map((x) => ({ role: x.role, content: x.content })));
+    const calls = charsOf(list) - said;
+    const scale = Math.min(0.3, used / Math.max(1, said + calls));
+    const [talk, work] = [said * scale, calls * scale];
+    return [['sys', 'System prompt and tools', Math.max(0, used - talk - work)], ['calls', 'Tool calls and results', work], ['chat', 'Messages', talk]];
+  }
   function renderCtxPop() {
     const total = contextLen();
     const used = current?.ctxUsed ?? 0;
@@ -2856,6 +3257,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     big.innerHTML = `<circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-bg" stroke-width="8"/><circle cx="${size / 2}" cy="${size / 2}" r="${r}" class="ring-fg" stroke-width="8" stroke-dasharray="${(Math.max(0.003, frac) * circ).toFixed(2)} ${circ.toFixed(2)}" transform="rotate(-90 ${size / 2} ${size / 2})"/>`;
     const last = [...(current?.messages ?? [])].reverse().find((x) => x.role === 'assistant' && x.stats)?.stats;
     const can = !!current && current.messages.length > 1 && !active && haveModel();
+    const p = used ? last?.parts : undefined;
+    const known = p ? p.system + p.tools + p.calls + p.chat : 0;
+    const every: [string, string, number][] = p
+      ? [['sys', 'System prompt', p.system], ['tools', 'Tool definitions', p.tools], ['calls', 'Tool calls and results', p.calls], ['chat', 'Messages', p.chat + Math.max(0, used - known)]]
+      : used && current ? guessParts(current, used) : [];
+    const rows = every.filter((x) => x[2] >= 1);
+    const short1 = (n: number) => (n >= 1000 ? `${fmt(n / 1000, n >= 100000 ? 0 : 1)}K` : fmt(Math.round(n)));
+    const split = rows.length
+      ? h('div', { class: 'ctx-split' },
+          h('div', { class: 'ctx-bar' }, ...rows.map(([k, , n]) => { const seg = h('span', { class: `ctx-seg ${k}` }); seg.style.width = `${Math.max(0.6, (100 * n) / Math.max(total, used))}%`; return seg; })),
+          ...rows.map(([k, label, n]) => h('div', { class: 'ctx-row' }, h('span', { class: `ctx-key ${k}` }), h('span', { class: 'ctx-name' }, label), h('span', { class: 'ctx-num' }, `${p ? '' : '~'}${short1(n)}`))))
+      : null;
     ctxMenu.replaceChildren(
       h('div', { class: 'ctx-pop-top' },
         h('div', { class: 'cx-ring-wrap sm' }, big, h('div', { class: 'cx-ring-mid' }, h('div', { class: 'cx-pct' }, `${fmt(frac * 100)}%`), h('div', { class: 'cx-pct-sub' }, 'used'))),
@@ -2865,6 +3278,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           last ? h('div', { class: 'ctx-pop-sub' }, `Last reply reused ${fmt((100 * (last.prefilled_tokens ?? 0)) / Math.max(1, last.prompt_tokens))}% from cache`) : null,
         ),
       ),
+      ...(split ? [split] : []),
       h('div', { class: 'ctx-pop-note' }, current?.summary ? 'This chat was compacted before. The summary carries over.' : 'When a chat gets long, compacting turns older messages into a short summary so you can keep going.'),
       h('button', { class: 'btn btn-sm btn-ghost ctx-pop-btn', type: 'button', disabled: !can, onclick: () => { closeCtx(); if (current) compact(current); } }, icon('compress', 14), 'Compact chat'),
     );
@@ -2883,7 +3297,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function renderCompactBar() {
     const c = current;
-    const compacting = active?.kind === 'compact';
+    const compacting = active?.kind === 'compact' && active.chat === c;
     const used = c?.ctxUsed ?? 0;
     const lastMsg = c?.messages[c.messages.length - 1];
     const cut = !!lastMsg?.cutoff;
@@ -2894,27 +3308,119 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     compactBar.classList.remove('hidden');
     if (compacting) {
-      compactBar.replaceChildren(h('span', { class: 'spinner-sm' }), h('span', null, `Compacting this chat… ${active!.tokens ? `${fmt(active!.tokens)} tokens` : ''}`));
+      compactBar.replaceChildren(h('span', { class: 'spinner-sm' }), h('span', null, `Compacting this chat… ${active!.tokens ? `${fmt(active!.tokens)} tokens` : active!.fold?.read ? `reading ${active!.fold.read}%` : ''}`));
       return;
     }
     compactBar.replaceChildren(
       icon(cut ? 'alert' : 'info', 15),
       h('span', { class: 'compact-text' }, cut ? 'The context is full, so the last reply was cut off. Compact the chat to keep going.' : `This chat uses ${fmt((100 * used) / contextLen())}% of its context. Compact it to keep going smoothly.`),
-      h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => c && compact(c) }, icon('compress', 14), 'Compact and continue'),
+      h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => c && compact(c) }, icon('compress', 14), cut ? 'Compact and continue' : 'Compact chat'),
     );
   }
 
+  let closing: { id: string; chat?: Chat; msg: Msg; turn: number } | null = null;
+  let waiting: { id?: string; go: () => void }[] = [];
+
+  function whenFree(go: () => void, id?: string) {
+    if (closing) waiting.push({ id, go });
+    else go();
+  }
+
+  function released() {
+    closing = null;
+    const list = waiting;
+    waiting = [];
+    for (const w of list) whenFree(w.go, w.id);
+  }
+
   function stop() {
-    if (active) send({ type: 'cancel', id: active.id });
+    if (!active) return;
+    const { id, chat, msg, turn } = active;
+    const held = waiting.some((w) => w.id === id);
+    if (held) waiting = waiting.filter((w) => w.id !== id);
+    else send({ type: 'cancel', id });
+    loading = false;
+    handleMsg({ type: 'done', id, cancelled: true });
+    if (!held) closing = { id, chat, msg, turn };
+  }
+
+  function addText(msg: Msg, turn: number, text: string) {
+    msg.text += text;
+    if (!msg.agent) return;
+    const st = msg.steps ?? (msg.steps = []);
+    const last = st[st.length - 1];
+    if (last && last.t === 'text' && last.turn === turn) last.text = (last.text ?? '') + text;
+    else st.push({ t: 'text', turn, text });
+  }
+
+  function dropText(msg: Msg, turn: number) {
+    const at = msg.agent ? (msg.steps ?? []).findIndex((s) => s.t === 'text' && s.turn === turn) : -1;
+    const gone = at >= 0 ? msg.steps![at].text ?? '' : msg.agent ? '' : msg.text;
+    if (at >= 0) msg.steps!.splice(at, 1);
+    msg.text = msg.text.slice(0, msg.text.length - gone.length);
+  }
+
+  function lateMsg(m: any) {
+    const c = closing!;
+    if (m.type === 'tokens' && m.redo) dropText(c.msg, c.turn);
+    if (m.type === 'tokens' && !m.think) addText(c.msg, c.turn, m.text);
+    if (m.type !== 'done' && m.type !== 'error') return;
+    const s = m.stats as Stats | undefined;
+    if (s) {
+      c.msg.stats = s;
+      if (c.chat) c.chat.ctxUsed = s.context_used ?? s.prompt_tokens + s.tokens;
+    }
+    released();
+    persist();
+    if (!active && c.chat === current) {
+      syncHud();
+      renderAll();
+    }
   }
 
   const thinkShown = new WeakMap<HTMLElement, string>();
+  const WAIT_MS = 2000;
+  store.onSaveFailed(() => toast('Your chats could not be saved. Check the free space on this drive.'));
+  const pause = { since: 0, from: 0, read: 0, total: 0, again: false };
+  const FIX_MS = 1600;
+  let fixUntil = 0;
+  const waitFill = h('span', { class: 'wait-fill' });
+  const waitText = h('span', { class: 'wait-text' });
+  const waitBox = h('div', { class: 'wait-box' }, h('span', { class: 'wait-bar' }, waitFill), waitText);
+  function pausing(on: boolean) {
+    pause.since = on ? performance.now() : 0;
+    pause.from = pause.read = pause.total = 0;
+    pause.again = false;
+    if (!on) waitBox.remove();
+  }
+  function drawWait() {
+    const a = active;
+    const took = pause.since ? performance.now() - pause.since : 0;
+    const host = a?.body.parentElement;
+    const fixing = performance.now() < fixUntil;
+    if (!a || !host || a.kind !== 'chat' || a.chat !== current || (took < WAIT_MS && !fixing)) {
+      waitBox.remove();
+      return;
+    }
+    if (waitBox.parentElement !== host) a.body.after(waitBox);
+    const size = pause.total - pause.from;
+    const done = Math.min(size, pause.read - pause.from);
+    const reading = size > 0 && done < size;
+    const m = modelFor(a.opts ?? {}, a.chat);
+    const n = (x: number) => (x >= 1000 ? `${fmt(x / 1000, 1)}K` : fmt(x));
+    const what = loading ? `Loading ${m ? short(m) : 'the model'}` : fixing || (pause.again && isDeep(m?.id)) ? 'Fixing itself' : pause.again ? 'Rewriting the last part' : reading ? `Reading ${n(done)} of ${n(size)} tokens` : pause.total ? 'Starting the answer' : 'Preparing';
+    waitBox.classList.toggle('sweep', !reading);
+    waitFill.style.width = reading ? `${Math.max(2, (100 * done) / size).toFixed(1)}%` : '';
+    waitText.textContent = took < WAIT_MS ? what : `${what} · ${Math.round(took / 1000)} s`;
+  }
+  window.setInterval(drawWait, 250);
+  const FRAME_MS = 50;
   let renderCost = 0;
   let renderAt = 0;
   function scheduleRender() {
     if (renderQueued) return;
     renderQueued = true;
-    const wait = renderAt + renderCost * 4 - performance.now();
+    const wait = renderAt + Math.max(FRAME_MS, renderCost * 6) - performance.now();
     const go = () => requestAnimationFrame(() => {
       renderQueued = false;
       if (!active) return;
@@ -2928,7 +3434,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (prev && body && active.msg.reasoning && prev.classList.contains('running') === running) {
           if (thinkShown.get(body) !== active.msg.reasoning) {
             const stick = body.scrollHeight - body.scrollTop - body.clientHeight < 40;
-            body.replaceChildren(renderMarkdown(active.msg.reasoning));
+            streamMarkdown(body, active.msg.reasoning);
             thinkShown.set(body, active.msg.reasoning);
             if (stick) body.scrollTop = body.scrollHeight;
           }
@@ -2941,7 +3447,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         }
       }
       if (active.msg.agent) renderSteps(active.body, active.msg, true);
-      else active.body.replaceChildren(renderMarkdown(active.msg.text));
+      else streamMarkdown(active.body, active.msg.text);
       if (nearBottom && active.chat === current) transcript.scrollTop = transcript.scrollHeight;
       renderAt = performance.now();
       renderCost = Math.min(renderAt - t0, 250);
@@ -2950,7 +3456,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     else go();
   }
 
-  on(function handleMsg(m) {
+  function handleMsg(m: any) {
     if (imageRun && m.id === imageRun.id) {
       if (m.type === 'image_progress') {
         imageRun.stage = String(m.stage ?? '');
@@ -2999,23 +3505,35 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       renderAll();
       return;
     }
+    if (m.type === 'prime_stopped') {
+      primedFor = '';
+      return;
+    }
     if (m.type === 'model_state') {
       const was = loadedId;
       imageMode = !!m.image;
       loadedId = m.loaded ? (m.model as string) : null;
+      loadedVariant = loadedId ? variantsOf(loadedId).find((v) => v.variant.toLowerCase() === String(m.variant ?? '').toLowerCase())?.variant ?? variantOf(loadedId) : null;
       loadedCtx = m.context ?? 0;
+      gpuOff = loadedId && typeof m.gpu_off === 'string' ? m.gpu_off : null;
       loading = false;
       if (loadedId) downloaded.add(loadedId);
       if (was !== loadedId) {
         send({ type: 'memory' });
         primedFor = '';
         lastBusy = Date.now();
+        if (gpuOff) toast(`The graphics card is not used, so answers are slow: ${gpuOff}`);
         if (!loadedId && was) toast(m.reason === 'idle' ? 'Model turned off after being idle — memory released.' : 'Model off — memory released.');
       }
       renderNav();
       renderControls();
       if (!tbMenu.classList.contains('hidden')) renderTbMenu();
       if (view === 'models') renderModels();
+      return;
+    }
+    if (m.type === 'update_progress') {
+      Object.assign(updNow, { done: Number(m.done) || 0, total: Number(m.total) || updNow.total });
+      paintUpdate();
       return;
     }
     if (m.type === 'memory') {
@@ -3039,8 +3557,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       banner.textContent = m.running ? '' : m.error ?? 'The engine is not running.';
       if (!m.running && m.error) {
         loadedId = null;
+        closing = null;
+        waiting = [];
         if (active) handleMsg({ type: 'error', id: active.id, message: 'The engine stopped unexpectedly. It restarts by itself; send your message again.' });
       }
+      return;
+    }
+    if (closing && m.id === closing.id) {
+      lateMsg(m);
       return;
     }
     if (m.type === 'error' && (!active || m.id !== active.id)) {
@@ -3072,69 +3596,81 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       panel.browser({ tabs: m.tabs ?? [], active: m.active ?? -1, busy: m.busy ?? null });
       return;
     }
+    if (m.type === 'title') {
+      nameIt(m);
+      return;
+    }
     if (!active || m.id !== active.id) return;
-    if (m.type === 'tool_prep' || m.type === 'tool_call' || m.type === 'tool_ask' || m.type === 'tool_start' || m.type === 'tool_question' || m.type === 'tool_result' || m.type === 'turn_end' || m.type === 'tool_exec' || m.type === 'video_progress' || m.type === 'video_done' || m.type === 'video_open' || m.type === 'skill') {
+    timeReading(m);
+    if (active.kind === 'compact' && !['error', 'gen_start', 'gen_progress', 'tokens', 'done'].includes(m.type)) return;
+    if (m.type === 'tool_prep' || m.type === 'tool_call' || m.type === 'tool_ask' || m.type === 'tool_start' || m.type === 'tool_question' || m.type === 'tool_result' || m.type === 'tool_model' || m.type === 'turn_end' || m.type === 'tool_exec' || m.type === 'video_progress' || m.type === 'video_done' || m.type === 'video_open' || m.type === 'skill') {
+      if (m.type === 'tool_result') pausing(true);
+      else if (m.type !== 'turn_end' && m.type !== 'tool_model' && m.type !== 'tool_exec' && m.type !== 'skill') pausing(false);
       if (m.type !== 'tool_exec') onToolEvent(m);
       return;
     }
     if (m.type === 'error') {
       if (active.kind === 'compact') {
-        toast(`Could not compact the chat: ${m.message}`);
+        const { chat, fold } = active;
         active = null;
         loading = false;
         setBusy(false);
-        renderAll();
+        compactFailed(chat!, fold!);
         return;
       }
       active.msg.text = active.msg.text || `⚠ ${m.message}`;
       active.msg.cancelled = true;
+      delete active.msg.live;
       const failed = active.chat;
       const failedMsg = active.msg;
       active = null;
       if (failed?.jobId) jobFinished(failed, failedMsg, 'error');
       loading = false;
       setBusy(false);
+      syncHud();
       persist();
       renderAll();
       return;
     }
     if (active.kind === 'compact') {
       if (m.type === 'gen_start') {
+        if (loading) active.sentAt = performance.now();
         loading = false;
         renderControls();
         renderNav();
+        if (!active.fold?.tries && Number(m.prompt_tokens) - Number(m.prefilled_tokens) > (active.fold?.most ?? 3000)) hurry('digest');
+      } else if (m.type === 'gen_progress') {
+        if (active.fold) active.fold.read = Math.min(99, Math.round((100 * (Number(m.read) || 0)) / Math.max(1, Number(m.total) || 1)));
+        renderCompactBar();
       } else if (m.type === 'tokens') {
-        if (!m.think) active.msg.text += m.text;
+        if (m.redo) active.msg.text = m.text ?? '';
+        else if (!m.think) active.msg.text += m.text;
         active.tokens += m.count ?? 1;
         renderCompactBar();
       } else if (m.type === 'done') {
-        const job = active;
+        const { chat, fold, msg } = active;
         active = null;
         setBusy(false);
-        const chat = current;
-        const text = job.msg.text.trim();
-        if (chat && !m.cancelled && text) {
-          chat.summary = text;
-          chat.summaryUpTo = job.upTo ?? chat.messages.length;
-          chat.ctxUsed = 0;
-          const lastMsg = chat.messages[chat.messages.length - 1];
-          const resume = !!lastMsg?.cutoff;
-          if (lastMsg) lastMsg.cutoff = false;
-          persist();
+        const text = msg.text.trim();
+        if (m.cancelled && fold!.next) compactFailed(chat!, fold!);
+        else if (m.cancelled) {
+          if (chat!.jobId) jobFinished(chat!, chat!.messages[chat!.messages.length - 1], 'stopped');
           renderAll();
-          toast('Chat compacted. You can keep going.');
-          if (resume) {
-            chat.messages.push({ role: 'user', text: 'Continue exactly where you left off.' });
-            run(chat);
-          }
-        } else renderAll();
+        } else if (sound(text)) compacted(chat!, fold!, text);
+        else compactFailed(chat!, fold!);
       }
       return;
     }
     const now = performance.now();
+    if (m.type === 'gen_progress') {
+      pause.read = Number(m.read) || 0;
+      return;
+    }
     if (m.type === 'gen_start') {
       loading = false;
       if (typeof m.prompt_tokens === 'number') {
+        pause.from = pause.read = Number(m.prefilled_tokens) || 0;
+        pause.total = m.prompt_tokens;
         active.promptTokens = m.prompt_tokens;
         active.turnTokens = 0;
         if (active.chat) active.chat.ctxUsed = m.prompt_tokens;
@@ -3144,50 +3680,44 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     if (m.type === 'tokens') {
-      settleSkills(active.msg);
-      if (active.firstAt === null) {
-        active.firstAt = now;
-        hudTtft.textContent = `${fmt(now - active.sentAt)} ms`;
+      if (m.redo) {
+        pausing(true);
+        pause.again = true;
+        if (isDeep(modelFor(active.opts ?? {}, active.chat)?.id)) {
+          fixUntil = now + FIX_MS;
+          drawWait();
+        }
+      } else if (pause.since && (m.text || m.count)) {
+        pausing(false);
+        drawWait();
       }
-      if (m.think) {
+      settleSkills(active.msg);
+      if (m.redo) {
+        dropText(active.msg, active.turn);
+        if (m.text) addText(active.msg, active.turn, m.text);
+      } else if (m.think) {
         if (active.thinkAt === null) active.thinkAt = now;
         active.msg.reasoning = (active.msg.reasoning ?? '') + m.text;
         if (m.think_done) active.msg.thinkMs = now - active.thinkAt;
       } else {
-        active.msg.text += m.text;
-        if (active.msg.agent) {
-          const st = active.msg.steps ?? (active.msg.steps = []);
-          const lastStep = st[st.length - 1];
-          if (lastStep && lastStep.t === 'text' && lastStep.turn === active.turn) lastStep.text = (lastStep.text ?? '') + m.text;
-          else st.push({ t: 'text', turn: active.turn, text: m.text });
-        }
+        addText(active.msg, active.turn, m.text);
       }
-      active.tokens += m.count ?? 1;
-      active.turnTokens = (active.turnTokens ?? 0) + (m.count ?? 1);
-      if (active.chat && active.promptTokens !== undefined) {
-        active.chat.ctxUsed = active.promptTokens + (active.turnTokens ?? 0);
-        if (now - (active.meterAt ?? 0) > 250) {
-          active.meterAt = now;
-          if (active.chat === current) {
-            renderMeter();
-            panel.renderIf('context');
-          }
-        }
-      }
-      const secs = (now - active.firstAt) / 1000;
-      if (secs > 0.15) hudRate.textContent = `${fmt((active.tokens - 1) / secs, 0)} tok/s`;
+      countTokens(m.count ?? 1);
       scheduleRender();
     } else if (m.type === 'done') {
+      fixUntil = 0;
+      pausing(false);
       if (active.msg.reasoning && active.msg.thinkMs === undefined && active.thinkAt !== null) active.msg.thinkMs = now - active.thinkAt;
       active.msg.stats = m.stats;
       active.msg.cancelled = !!m.cancelled;
+      delete active.msg.live;
       active.msg.cutoff = !!m.stats?.context_full;
-      hudRate.textContent = `${fmt(m.stats?.tok_s, 1)} tok/s`;
       settleSkills(active.msg);
-      if (active.msg.steps) active.msg.steps = active.msg.steps.filter((s) => s.status !== 'prep').map((s) => (s.t === 'tool' && (s.status === 'ask' || s.status === 'question' || s.status === 'running' || s.status === 'pending') ? { ...s, status: 'error', title: s.title ?? `${s.label ?? s.name} was stopped` } : s));
+      if (active.msg.steps) active.msg.steps = endSteps(active.msg.steps);
       if (active.msg.at) active.msg.ms = Date.now() - active.msg.at;
       const fin = active.chat ?? current;
       const finMsg = active.msg;
+      const ran = active.opts ?? {};
       active = null;
       renderTasks();
       setBusy(false);
@@ -3196,11 +3726,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (s) fin.ctxUsed = s.context_used ?? s.prompt_tokens + s.tokens;
         touch(fin);
       }
+      syncHud();
       persist();
+      if (fin && finMsg.cutoff && !m.cancelled && goOn(fin, finMsg, ran)) return;
       if (fin?.jobId) jobFinished(fin, finMsg, m.cancelled ? 'stopped' : 'done');
       renderAll();
     }
-  });
+  }
+  on(handleMsg);
+  window.setInterval(() => {
+    if (active?.kind === 'chat' && active.tokens) persist();
+  }, 10_000);
 
   appEl.classList.toggle('collapsed', collapsed);
   expandBtn.classList.toggle('hidden', !collapsed);

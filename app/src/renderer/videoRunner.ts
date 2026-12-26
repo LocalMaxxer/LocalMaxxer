@@ -1,3 +1,4 @@
+import { PC } from './dom.js';
 import { AudioTrack, VideoTrack, avcLevel, mux, vp9Config } from './mp4.js';
 import { KIT, KIT_ANIMALS, PROBE, takeNotes, wrapText } from './videoKit.js';
 import { mixAudio } from './videoAudio.js';
@@ -136,7 +137,7 @@ async function pickVideo(w: number, h: number, fps: number, bitrate: number): Pr
     } catch {
     }
   }
-  throw new Error('This PC has no H.264 or VP9 video encoder available.');
+  throw new Error(`This ${PC} has no H.264 or VP9 video encoder available.`);
 }
 
 async function narrate(spec: Spec, job: Job, duration: number, warnings: string[]): Promise<number> {
@@ -218,7 +219,7 @@ async function encodePcm(L: Float32Array, R: Float32Array): Promise<{ track: Aud
     } catch {
     }
   }
-  if (!pick) return { track: null, warning: 'This PC has no audio encoder, so the video has no sound.' };
+  if (!pick) return { track: null, warning: `This ${PC} has no audio encoder, so the video has no sound.` };
   const samples: { data: Uint8Array; frames: number }[] = [];
   let desc: Uint8Array | null = null;
   let err: unknown = null;

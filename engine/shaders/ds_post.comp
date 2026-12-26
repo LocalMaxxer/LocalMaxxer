@@ -1,0 +1,34 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 h;
+    V4 m;
+    V4 y;
+    uint n;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n * 1280u) return;
+    uint t = i / 1280u;
+    uint j = i - t * 1280u;
+    uint hb = t * 5120u + j;
+    uint mb = t * 6u;
+    vec4 r0 = p.h.v[hb];
+    vec4 r1 = p.h.v[hb + 1280u];
+    vec4 r2 = p.h.v[hb + 2560u];
+    vec4 r3 = p.h.v[hb + 3840u];
+    vec4 y = p.y.v[i];
+    vec4 w = p.m.v[mb + 1u];
+    vec4 c0 = p.m.v[mb + 2u];
+    vec4 c1 = p.m.v[mb + 3u];
+    vec4 c2 = p.m.v[mb + 4u];
+    vec4 c3 = p.m.v[mb + 5u];
+    [[unroll]] for (uint k = 0u; k < 4u; k++) p.h.v[hb + k * 1280u] = w[k] * y + c0[k] * r0 + c1[k] * r1 + c2[k] * r2 + c3[k] * r3;
+}

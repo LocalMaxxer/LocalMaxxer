@@ -1,7 +1,7 @@
 {
   "name": "localmaxxer",
   "productName": "LocalMaxxer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "updateRepo": "LocalMaxxer/LocalMaxxer",
   "private": true,
   "description": "Fast local Mixture-of-Experts AI for everyday GPUs",

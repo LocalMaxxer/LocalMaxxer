@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly coherent buffer Mail { uvec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 x;
+    Mail mail;
+    uint row;
+} p;
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint i = gl_GlobalInvocationID.x;
+    p.mail.v[t * p.row + 32u + i] = floatBitsToUint(p.x.v[t * 1280u + i]);
+}

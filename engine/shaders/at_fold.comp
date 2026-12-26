@@ -1,0 +1,52 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "fast.glsl"
+#include "round.glsl"
+
+layout(push_constant) uniform P {
+    F32 x;
+    F32 rope;
+    U32 o;
+    uint n;
+} p;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= p.n * 1024u) return;
+    uint head = id >> 4;
+    uint b = id & 15u;
+    uint rb = (head >> 6) * 64u;
+    float v[32];
+    [[unroll]] for (uint i = 0u; i < 32u; i++) v[i] = p.x.v[id * 32u + i];
+    if (b >= 14u) {
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            float c = p.rope.v[rb + (b - 14u) * 16u + i];
+            float s = -p.rope.v[rb + 32u + (b - 14u) * 16u + i];
+            float x1 = v[2u * i];
+            float x2 = v[2u * i + 1u];
+            v[2u * i] = x1 * c - x2 * s;
+            v[2u * i + 1u] = x1 * s + x2 * c;
+        }
+    }
+    float m = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; i++) m = max(m, abs(v[i]));
+    float s = pow2up(max(m, 1e-4) / 448.0);
+    m = 0.0;
+    [[unroll]] for (uint i = 0u; i < 32u; i++) {
+        v[i] = e4m3(v[i] / s) * s;
+        m = max(m, abs(v[i]));
+    }
+    float inv = m > 0.0 ? 127.0 / m : 0.0;
+    uint t = id >> 7;
+    uint c = id & 127u;
+    uint d = t * 1280u;
+    int sum = 0;
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        ivec4 q = ivec4(roundEven(vec4(v[4u * k], v[4u * k + 1u], v[4u * k + 2u], v[4u * k + 3u]) * inv));
+        sum += q.x + q.y + q.z + q.w;
+        p.o.v[d + c * 8u + k] = bytes4(q);
+    }
+    p.o.v[d + 1024u + 2u * c] = floatBitsToUint(m / 127.0);
+    p.o.v[d + 1024u + 2u * c + 1u] = floatBitsToUint(m / 127.0 * float(sum));
+}

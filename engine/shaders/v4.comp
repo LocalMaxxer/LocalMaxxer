@@ -1,0 +1,67 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 1u;
+layout(constant_id = 1) const uint PACK = 0u;
+#include "fast.glsl"
+#include "tail.glsl"
+
+layout(push_constant) uniform P {
+    U128 qs;
+    U32 sc;
+    U128 x;
+    U32 y;
+    uint cols;
+    uint first_row;
+    uint split;
+    uint hop;
+    uint x_stride;
+    uint y_stride;
+    uint add;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint g = wg + (p.first_row >> 6);
+    uint nb = p.cols >> 5;
+    uint gs = g * (64u + nb * 32u);
+    uint xo = p.split == 0u ? 0u : (wg * 64u / p.split) * p.hop;
+    float acc[N];
+    [[unroll]] for (uint t = 0u; t < N; t++) acc[t] = 0.0;
+    Span xs[N];
+    for (uint b = 0u; b < nb; b += 4u) {
+        if ((b & (HALF - 1u)) == 0u) {
+            [[unroll]] for (uint t = 0u; t < N; t++) xs[t] = span(p.x, t * p.x_stride + xo, nb, b);
+        }
+        uvec4 q[4];
+        uint w[4];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) q[k] = p.qs.v[(g * nb + b + k) * 64u + lane];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) w[k] = p.sc.v[gs + 64u + (b + k) * 32u + (lane >> 1)] >> ((lane & 1u) << 4);
+        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+            float s = exp2(float(w[k] & 255u) * -0.0625);
+            float z = float((w[k] >> 8) & 255u) * 0.0625;
+            uvec4 lo = q[k] & 0x0F0F0F0Fu;
+            uvec4 hi = (q[k] >> 4) & 0x0F0F0F0Fu;
+            [[unroll]] for (uint t = 0u; t < N; t++) {
+                uvec4 a;
+                uvec4 c;
+                vec2 e;
+                ask(xs[t], p.x, t * p.x_stride + xo, nb, b + k, a, c, e);
+                int d = dot4(lo.x, a.x) + dot4(hi.x, a.y) + dot4(lo.y, a.z) + dot4(hi.y, a.w) + dot4(lo.z, c.x) + dot4(hi.z, c.y) + dot4(lo.w, c.z) + dot4(hi.w, c.w);
+                acc[t] += s * (e.x * float(d) - z * e.y);
+            }
+        }
+    }
+    float top = uintBitsToFloat(p.sc.v[gs + lane]);
+    if (PACK != 0u) {
+        [[unroll]] for (uint t = 0u; t < N; t++) hs[t * 64u + lane] = acc[t] * top;
+        barrier();
+        tail(p.y, 0u, p.y_stride >> 5, wg, N);
+        return;
+    }
+    [[unroll]] for (uint t = 0u; t < N; t++) {
+        uint o = t * p.y_stride + wg * 64u + lane;
+        p.y.v[o] = floatBitsToUint((p.add != 0u ? uintBitsToFloat(p.y.v[o]) : 0.0) + acc[t] * top);
+    }
+}

@@ -1,4 +1,4 @@
-import { h, icon, logo } from './dom.js';
+import { h, icon, logo, PC } from './dom.js';
 import * as store from './store.js';
 
 export interface PinPadOpts {
@@ -82,7 +82,7 @@ export function lockScreen(root: HTMLElement, max: number, fails: number): Promi
     const left = max - fails;
     const pad = pinPad({
       title: 'LocalMaxxer is locked',
-      sub: left < max ? `${left} ${left === 1 ? 'try' : 'tries'} left before everything on this PC is erased.` : 'Enter your PIN to open your chats and jobs.',
+      sub: left < max ? `${left} ${left === 1 ? 'try' : 'tries'} left before everything on this ${PC} is erased.` : 'Enter your PIN to open your chats and jobs.',
       onSubmit: async (pin) => {
         const r = await window.lmx.unlock(pin);
         if (r.ok) {
@@ -202,7 +202,7 @@ export function confirmPanic(): Promise<boolean> {
       h('div', { class: 'modal-body panic-body' },
         h('div', { class: 'panic-ic' }, icon('alert', 22)),
         h('div', { class: 'pin-title' }, 'Erase everything?'),
-        h('div', { class: 'panic-text' }, 'This deletes all downloaded models, every chat and job, the agent browser profile with its logins, your settings and all caches from this PC. LocalMaxxer then restarts like new. Files made by AI models in your folders stay. This cannot be undone.'),
+        h('div', { class: 'panic-text' }, `This deletes all downloaded models, every chat and job, the agent browser profile with its logins, your settings and all caches from this ${PC}. LocalMaxxer then restarts like new. Files made by AI models in your folders stay. This cannot be undone.`),
         btn,
       ),
       () => {

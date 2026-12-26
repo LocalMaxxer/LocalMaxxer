@@ -1,5 +1,5 @@
 import { HubRepo } from './api.js';
-import { fmt, h, icon } from './dom.js';
+import { fmt, h, icon, PC } from './dom.js';
 import { downloadPanel, refresh, variantsOf } from './downloads.js';
 
 interface Row {
@@ -28,7 +28,7 @@ export function openVersions(model: { id: string; name: string }, pc: { ram: num
   const list = h('div', { class: 'vr-list' }, h('div', { class: 'vr-loading' }, h('span', { class: 'spinner-sm' }), 'Looking up every version on Hugging Face…'));
   const back = h('div', { class: 'pal-back' }, h('div', { class: 'pal vr', role: 'dialog', 'aria-label': `Versions of ${model.name}` },
     h('div', { class: 'vr-head' },
-      h('div', null, h('div', { class: 'vr-title' }, model.name), h('div', { class: 'vr-sub' }, `All versions, grouped by the PCs they run on. This PC: ${fmt(pc.vram, 0)} GB graphics + ${fmt(pc.ram, 0)} GB RAM.`)),
+      h('div', null, h('div', { class: 'vr-title' }, model.name), h('div', { class: 'vr-sub' }, `All versions, grouped by the PCs they run on. This ${PC}: ${fmt(pc.vram, 0)} GB graphics + ${fmt(pc.ram, 0)} GB RAM.`)),
       h('button', { class: 'modal-x', type: 'button', 'aria-label': 'Close', onclick: () => close() }, icon('close', 15)),
     ),
     list,
@@ -90,7 +90,7 @@ export function openVersions(model: { id: string; name: string }, pc: { ram: num
       slot.replaceChildren(known ? downloadPanel(model.id, { variant: x.id, removable: true }) : h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void start() }, icon('download', 14), 'Download'));
       return h('div', { class: 'vr-row' },
         h('div', { class: 'vr-main' },
-          h('div', { class: 'vr-label' }, x.label, fits ? h('span', { class: 'vr-fit' }, 'Fits this PC') : null),
+          h('div', { class: 'vr-label' }, x.label, fits ? h('span', { class: 'vr-fit' }, `Fits this ${PC}`) : null),
           h('div', { class: 'vr-note' }, `${fmt(x.bytes / 1e9, 1)} GB · from ${x.author}`),
         ),
         slot,

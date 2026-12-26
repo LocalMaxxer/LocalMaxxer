@@ -1408,19 +1408,53 @@ pub fn sample(logits: &[f32], temp: f32, top_k: usize, top_p: f32, rng: &mut u64
     draw(&sample_dist(logits, temp, top_k, top_p), rng)
 }
 
-pub fn sample_dist(logits: &[f32], temp: f32, top_k: usize, top_p: f32) -> Vec<(u32, f32)> {
-    if temp <= 0.0 {
-        return vec![(argmax(logits), 1.0)];
+pub fn top_of(v: &[f32], k: usize) -> Vec<(u32, f32)> {
+    let k = k.clamp(1, v.len());
+    let room = (4 * k).max(64);
+    let order = |a: &(u32, f32), b: &(u32, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    let mut top: Vec<(u32, f32)> = Vec::with_capacity(room);
+    let mut cut = f32::NEG_INFINITY;
+    for (b, ch) in v.chunks(32).enumerate() {
+        let mut mx = f32::NEG_INFINITY;
+        for &x in ch {
+            mx = if x > mx { x } else { mx };
+        }
+        if mx <= cut {
+            continue;
+        }
+        for (i, &x) in ch.iter().enumerate() {
+            if x > cut {
+                top.push(((b * 32 + i) as u32, x));
+                if top.len() == room {
+                    top.select_nth_unstable_by(k - 1, order);
+                    top.truncate(k);
+                    cut = top[k - 1].1;
+                }
+            }
+        }
     }
-    let k = top_k.clamp(1, logits.len());
-    let mut idx: Vec<usize> = (0..logits.len()).collect();
-    if k < idx.len() {
-        idx.select_nth_unstable_by(k - 1, |a, b| logits[*b].total_cmp(&logits[*a]));
-        idx.truncate(k);
+    top.sort_unstable_by(order);
+    top.truncate(k);
+    if top.is_empty() {
+        top.push((0, v[0]));
     }
-    idx.sort_unstable_by(|a, b| logits[*b].total_cmp(&logits[*a]));
-    let mx = logits[idx[0]];
-    let mut probs: Vec<f32> = idx.iter().map(|&i| ((logits[i] - mx) / temp).exp()).collect();
+    top
+}
+
+pub fn sample_but(logits: &[f32], bans: &[u32], temp: f32, top_k: usize, top_p: f32, rng: &mut u64) -> u32 {
+    let want = if temp <= 0.0 { 1 } else { top_k.max(1) };
+    let mut top = top_of(logits, want + bans.len());
+    top.retain(|t| !bans.contains(&t.0));
+    top.truncate(want);
+    if temp <= 0.0 || top.len() < 2 {
+        return top.first().map(|t| t.0).unwrap_or_else(|| argmax(logits));
+    }
+    draw(&spread(&top, temp, top_p), rng)
+}
+
+fn spread(top: &[(u32, f32)], temp: f32, top_p: f32) -> Vec<(u32, f32)> {
+    let mx = top[0].1;
+    let mut probs: Vec<f32> = top.iter().map(|t| ((t.1 - mx) / temp).exp()).collect();
     let total: f32 = probs.iter().sum();
     probs.iter_mut().for_each(|p| *p /= total);
     let mut cum = 0f32;
@@ -1433,7 +1467,14 @@ pub fn sample_dist(logits: &[f32], temp: f32, top_k: usize, top_p: f32) -> Vec<(
         }
     }
     let total: f32 = probs[..keep].iter().sum();
-    (0..keep).map(|k| (idx[k] as u32, probs[k] / total)).collect()
+    (0..keep).map(|k| (top[k].0, probs[k] / total)).collect()
+}
+
+pub fn sample_dist(logits: &[f32], temp: f32, top_k: usize, top_p: f32) -> Vec<(u32, f32)> {
+    if temp <= 0.0 {
+        return vec![(argmax(logits), 1.0)];
+    }
+    spread(&top_of(logits, top_k), temp, top_p)
 }
 
 pub fn uniform(rng: &mut u64) -> f32 {

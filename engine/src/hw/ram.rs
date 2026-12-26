@@ -66,9 +66,9 @@ pub fn probe() -> RamInfo {
     }
 }
 
-#[target_feature(enable = "avx2")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2"))]
 unsafe fn sum_avx2(p: *const u8, len: usize) -> u64 {
-    use std::arch::x86_64::*;
+    use crate::simd::*;
     let mut a0 = _mm256_setzero_si256();
     let mut a1 = _mm256_setzero_si256();
     let mut a2 = _mm256_setzero_si256();
@@ -99,7 +99,7 @@ fn sum_scalar(buf: &[u64]) -> u64 {
 }
 
 fn read_pass(chunk: &[u64]) -> u64 {
-    if is_x86_feature_detected!("avx2") {
+    if crate::simd::ready() {
         unsafe { sum_avx2(chunk.as_ptr() as *const u8, chunk.len() * 8) }
     } else {
         sum_scalar(chunk)

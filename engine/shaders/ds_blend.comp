@@ -1,0 +1,28 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 h;
+    F32 m;
+    F32 o;
+    uint stride;
+    uint off;
+    uint even;
+} p;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationID.x;
+    if (i >= 5120u) return;
+    uint t = gl_WorkGroupID.y;
+    uint hb = t * 20480u + i;
+    vec4 a = vec4(0.25);
+    if (p.even == 0u) {
+        uint mb = t * 24u;
+        a = vec4(p.m.v[mb], p.m.v[mb + 1u], p.m.v[mb + 2u], p.m.v[mb + 3u]);
+    }
+    p.o.v[t * p.stride + p.off + i] = dot(a, vec4(p.h.v[hb], p.h.v[hb + 5120u], p.h.v[hb + 10240u], p.h.v[hb + 15360u]));
+}

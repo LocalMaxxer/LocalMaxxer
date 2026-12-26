@@ -34,16 +34,24 @@ export async function refresh(): Promise<void> {
 
 export function forModel(model: string | null, prefer?: string | null): DlState | null {
   if (!model) return null;
-  const mine = items.filter((x) => x.model === model && x.variant !== 'turbo');
+  const mine = variantsOf(model);
   return mine.find((x) => x.status === 'done') ?? mine.find((x) => x.status !== 'missing') ?? mine.find((x) => x.variant === prefer) ?? mine[0] ?? null;
 }
 
+export const running = (s: DlState | null | undefined): boolean => !!s && ['downloading', 'checking', 'verifying', 'preparing'].includes(s.status);
+
 export function variantsOf(model: string): DlState[] {
-  return items.filter((x) => x.model === model && x.variant !== 'turbo');
+  return items.filter((x) => x.model === model && !x.drafter);
+}
+
+export const hasQwen4 = (): boolean => items.some((x) => /^qwen4/i.test(x.model) && !x.drafter && x.status === 'done');
+
+export function onDownloads(cb: () => void): void {
+  subs.add(cb);
 }
 
 export function turboOf(model: string): DlState | null {
-  return items.find((x) => x.model === model && x.variant === 'turbo') ?? null;
+  return items.find((x) => x.model === model && x.drafter) ?? null;
 }
 
 export function modelsFolder(): string {
@@ -89,11 +97,14 @@ export function downloadLine(s: DlState): string {
     case 'missing':
       return `${size(s.total)} download`;
     case 'downloading':
+      if (s.wait) return `${size(s.done)} of ${size(s.total)} · ${s.wait}…`;
       return [`${size(s.done)} of ${size(s.total)}`, s.speed > 0 ? `${fmt(s.speed / 1e6)} MB/s` : 'starting…', eta(s)].filter(Boolean).join(' · ');
     case 'checking':
-      return `Checking what was already downloaded… ${size(s.done)}`;
+      return s.done > 0 ? `Checking the files on your drive… ${size(s.done)} of ${size(s.total)}` : 'Getting ready…';
     case 'verifying':
-      return 'Verifying the file…';
+      return s.wait ? `${s.wait}…` : 'Verifying the file…';
+    case 'preparing':
+      return 'Getting the model ready. This takes a few minutes, once…';
     case 'paused':
       return `Paused at ${size(s.done)} of ${size(s.total)}`;
     case 'done':
@@ -114,12 +125,12 @@ export function downloadPanel(model: string | null, opts: { removable?: boolean;
       return;
     }
     const pct = s.total > 0 ? Math.min(100, (100 * s.done) / s.total) : 0;
-    const active = s.status === 'downloading' || s.status === 'checking' || s.status === 'verifying';
-    const showBar = active || s.status === 'paused' || (s.status === 'error' && s.done > 0);
+    const active = running(s);
+    const showBar = active || s.status === 'paused' || (s.status === 'error' && s.done > 0 && !s.room);
     const act = (action: 'start' | 'pause' | 'remove') => void window.lmx.download(action, s.model, s.variant);
     let button: HTMLElement | null = null;
     if (s.status === 'missing') button = h('button', { class: 'btn btn-primary btn-sm', onclick: () => act('start') }, icon('download', 15), 'Download');
-    else if (s.status === 'downloading' || s.status === 'checking') button = h('button', { class: 'btn btn-ghost btn-sm', onclick: () => act('pause') }, 'Pause');
+    else if (active) button = h('button', { class: 'btn btn-ghost btn-sm', onclick: () => act('pause') }, 'Pause');
     else if (s.status === 'paused') button = h('button', { class: 'btn btn-primary btn-sm', onclick: () => act('start') }, 'Resume');
     else if (s.status === 'error') button = h('button', { class: 'btn btn-primary btn-sm', onclick: () => act('start') }, 'Try again');
     else if (s.status === 'done' && opts.removable)
@@ -146,6 +157,7 @@ export function downloadPanel(model: string | null, opts: { removable?: boolean;
         button,
       ),
       ...(showBar ? [h('div', { class: 'progress dl-bar' }, h('div', { class: 'progress-fill', style: { width: `${pct.toFixed(1)}%` } }))] : []),
+      ...(active && s.total >= 2e9 ? [h('div', { class: 'dl-keep' }, 'You can close LocalMaxxer. The download keeps going on its own.')] : []),
     );
   };
   watch(el, render);

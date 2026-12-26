@@ -60,6 +60,7 @@ impl GpuInfo {
     pub fn backend_plan(&self) -> &'static str {
         match self.vendor_id {
             0x10DE => "Vulkan now; CUDA fast path planned",
+            _ if cfg!(target_os = "macos") => "Metal",
             _ => "Vulkan",
         }
     }

@@ -1,5 +1,6 @@
-import { h, icon, pcMark } from './dom.js';
+import { h, icon, pcMark, PC } from './dom.js';
 import { copyButton } from './markdown.js';
+import { codePre, liveArgs, liveCode, repaint, stepLines } from './code.js';
 
 export type StepStatus = 'prep' | 'pending' | 'ask' | 'running' | 'done' | 'error' | 'denied' | 'question';
 
@@ -42,8 +43,8 @@ export interface ToolHandlers {
   thumbUrl?(path: string): Promise<string | null>;
 }
 
-const KIND_ICON: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', skill: 'spark', other: 'agent' };
-const kindIcon = (k: string): SVGElement => (k === 'pc' ? pcMark(15) : icon(KIND_ICON[k] ?? 'agent', 15));
+const KIND_ICON: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', other: 'agent' };
+const kindIcon = (k: string): Element | null => (k === 'pc' ? pcMark(15) : k === 'skill' ? null : icon(KIND_ICON[k] ?? 'agent', 15));
 
 function videoCard(s: Step, on: ToolHandlers): HTMLElement | null {
   if (s.kind !== 'video' || s.status !== 'done' || !s.path || !/\.(mp4|m4v|webm|mov)$/i.test(s.path) || !on.playVideo) return null;
@@ -75,55 +76,25 @@ export function summary(s: Step): string {
   return `${s.label ?? s.name ?? 'Tool'}${short ? ` · ${short.length > 90 ? short.slice(0, 90) + '…' : short}` : ''}`;
 }
 
-function detailEl(text: string, diff: boolean): HTMLElement {
-  const pre = h('pre', { class: 'tool-pre' });
-  for (const line of text.split('\n')) {
-    const cls = diff && line.startsWith('+') ? 'ln add' : diff && line.startsWith('-') ? 'ln del' : line.startsWith('$ ') ? 'ln cmd' : 'ln';
-    pre.append(h('span', { class: cls }, line || ' '), '\n');
-  }
-  return pre;
-}
+const detailEl = (s: Step, text: string): HTMLElement => codePre(stepLines({ kind: s.kind, name: s.name, status: s.status, path: s.path ?? s.args?.path, command: s.args?.command }, text, s.kind === 'edit' && s.status !== 'error'), 'tool-pre');
 
 const openRows = new WeakSet<Step>();
 const rowStep = new WeakMap<HTMLElement, Step>();
 const rowShape = new WeakMap<HTMLElement, string>();
 const rowText = new WeakMap<HTMLElement, string>();
 
-function liveText(raw: string): string {
-  const k = raw.lastIndexOf('<parameter=content>');
-  let t = k >= 0 ? raw.slice(k + 19).replace(/^\n/, '') : raw.replace(/<function=[^>]*>\n?/, '').replace(/<parameter=([^>]*)>\n?/g, '$1: ').replace(/<\/parameter>\n?/g, '\n');
-  const end = t.indexOf('</parameter>');
-  if (end >= 0) t = t.slice(0, end);
-  return t.replace(/<\/?[a-z_]*$/, '');
-}
-
 const PREP_VERB: Record<string, string> = { write: 'Writing', edit: 'Editing', read: 'Reading', find: 'Searching', shell: 'Preparing a command', browser: 'Preparing a web step', video: 'Preparing the render', ask: 'Writing a question' };
 
 function prepTitle(s: Step): string {
-  const file = fileOf(/<parameter=path>\n?([^<\n]+)/.exec(s.live ?? '')?.[1]?.trim());
+  const file = fileOf(liveArgs((s.live ?? '').slice(0, 2000)).path?.trim());
   const verb = PREP_VERB[s.name ?? ''] ?? (s.name ? `Preparing ${s.label ?? s.name}` : 'Preparing an action');
   const what = file && (s.name === 'write' || s.name === 'edit' || s.name === 'read') ? ` ${file}` : s.name === 'write' || s.name === 'edit' ? ' a file' : '';
   return `${verb}${what}…${s.chars ? ` ${Math.round(s.chars / 4)} tokens` : ''}`;
 }
 
 const titleOf = (s: Step): string => (s.status === 'prep' ? prepTitle(s) : summary(s));
-const contentOf = (s: Step): string => (s.status === 'prep' ? liveText(s.live ?? '') : s.status === 'ask' ? s.preview ?? '' : s.detail ?? '');
+const contentOf = (s: Step): string => (s.status === 'prep' ? liveCode(s.live ?? '').text : s.status === 'ask' ? s.preview ?? '' : s.detail ?? '');
 const shapeOf = (s: Step): string => [s.status, s.kind, s.name, s.path ?? '', s.thumb ?? '', s.added ?? 0, s.removed ?? 0, s.ms ?? '', s.question ?? '', s.status === 'prep' ? '' : contentOf(s).length].join('|');
-
-function livePre(text: string): HTMLElement {
-  const pre = h('pre', { class: 'tool-pre live' });
-  pre.textContent = text;
-  return pre;
-}
-
-function followPre(pre: HTMLElement, text: string) {
-  const old = pre.textContent ?? '';
-  if (old === text) return;
-  const stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
-  if (text.startsWith(old)) pre.append(text.slice(old.length));
-  else pre.textContent = text;
-  if (stick) pre.scrollTop = pre.scrollHeight;
-}
 
 export function patchToolRow(row: HTMLElement, s: Step): boolean {
   if (rowStep.get(row) !== s || rowShape.get(row) !== shapeOf(s)) return false;
@@ -131,13 +102,13 @@ export function patchToolRow(row: HTMLElement, s: Step): boolean {
   const t = titleOf(s);
   if (title && title.textContent !== t) title.textContent = t;
   if (s.status === 'prep') {
-    const text = contentOf(s);
+    const { text, lines } = liveCode(s.live ?? '');
     rowText.set(row, text);
     const pre = row.querySelector<HTMLElement>(':scope > .tool-body > .tool-pre');
-    if (pre) followPre(pre, text);
+    if (pre) repaint(pre, lines);
     else if (text) {
       const note = row.querySelector(':scope > .tool-body > .tool-note');
-      const p = livePre(text);
+      const p = codePre(lines, 'tool-pre live');
       if (note) note.replaceWith(p);
       if (row.classList.contains('open')) p.scrollTop = p.scrollHeight;
     }
@@ -161,7 +132,7 @@ export function toolRow(s: Step, on: ToolHandlers): HTMLElement {
   const content = contentOf(s);
   let row: HTMLElement | null = null;
   const body = h('div', { class: 'tool-body' },
-    content ? (s.status === 'prep' ? livePre(content) : detailEl(content, isEdit || (s.status === 'ask' && isEdit))) : s.status === 'denied' ? h('div', { class: 'tool-note' }, 'You declined this action.') : h('div', { class: 'tool-note' }, s.status === 'done' ? 'No output.' : 'Working…'),
+    content ? (s.status === 'prep' ? codePre(liveCode(s.live ?? '').lines, 'tool-pre live') : detailEl(s, content)) : s.status === 'denied' ? h('div', { class: 'tool-note' }, 'You declined this action.') : h('div', { class: 'tool-note' }, s.status === 'done' ? 'No output.' : 'Working…'),
     h('div', { class: 'tool-foot' },
       content || s.status === 'prep' ? copyButton(() => (row ? rowText.get(row) ?? content : content)) : null,
       s.path && /\.html?$/i.test(s.path) && on.preview ? h('button', { class: 'copy-btn', type: 'button', onclick: () => on.preview!(s.path!) }, icon('globe', 14), h('span', null, 'Preview')) : null,
@@ -259,8 +230,10 @@ export function groupTitle(ss: Step[]): string {
   if (pc.length) {
     const opened = [...new Set(pc.filter((s) => s.args?.action === 'open').map((s) => s.args?.app ?? s.args?.text ?? '').filter(Boolean))];
     if (opened.length) parts.push(`opened ${opened.slice(0, 2).join(' and ')}`);
-    parts.push(`took ${pc.length} action${pc.length === 1 ? '' : 's'} on your PC`);
+    parts.push(`took ${pc.length} action${pc.length === 1 ? '' : 's'} on your ${PC}`);
   }
+  const skills = ss.filter((s) => s.kind === 'skill');
+  if (skills.length) parts.push(skills.length === 1 ? `loaded the skill ${skills[0].label ?? ''}` : `loaded ${skills.length} skills`);
   const ask = ss.filter((s) => s.kind === 'ask');
   if (ask.length) parts.push('asked you a question');
   const t = parts.slice(0, 3).join(', ');
@@ -282,7 +255,7 @@ function groupLook(ss: Step[]): GroupLook {
   const bad = ss.some((s) => s.status === 'error' || s.status === 'denied');
   const last = ss[ss.length - 1];
   const kinds = ss.map((s) => s.kind ?? 'other');
-  const main = ['video', 'pc', 'edit', 'exec', 'web', 'read', 'ask'].find((k) => kinds.includes(k)) ?? 'other';
+  const main = ['video', 'pc', 'edit', 'exec', 'web', 'read', 'ask', 'skill'].find((k) => kinds.includes(k)) ?? 'other';
   const added = ss.reduce((n, s) => n + (s.kind === 'edit' ? s.added ?? 0 : 0), 0);
   const removed = ss.reduce((n, s) => n + (s.kind === 'edit' ? s.removed ?? 0 : 0), 0);
   const lastVid = [...ss].reverse().find((s) => s.kind === 'video' && s.status === 'done');
@@ -371,10 +344,21 @@ export interface EngineMsg {
   images?: string[];
 }
 
-export function agentHistory(steps: Step[], finalText: string): EngineMsg[] {
+export interface TurnNote {
+  turn: number;
+  said: string;
+  note: string;
+}
+
+export function agentHistory(steps: Step[], finalText: string, notes: TurnNote[] = []): EngineMsg[] {
   const out: EngineMsg[] = [];
-  const turns = Array.from(new Set(steps.map((s) => s.turn))).sort((a, b) => a - b);
+  const turns = Array.from(new Set([...steps, ...notes].map((s) => s.turn))).sort((a, b) => a - b);
   for (const t of turns) {
+    const told = notes.find((n) => n.turn === t);
+    if (told) {
+      out.push({ role: 'assistant', content: told.said }, { role: 'user', content: told.note });
+      continue;
+    }
     const ss = steps.filter((s) => s.turn === t);
     const text = ss.filter((s) => s.t === 'text').map((s) => s.text ?? '').join('').trim();
     const calls = ss.filter((s) => s.t === 'tool' && s.status !== 'prep' && s.name);

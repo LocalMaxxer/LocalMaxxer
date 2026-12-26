@@ -1,5 +1,4 @@
-import { utilityProcess, UtilityProcess } from 'electron';
-import { createHash } from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
@@ -21,6 +20,9 @@ export interface VariantSpec {
   revision: string;
   dir: string;
   files: FileSpec[];
+  after?: string;
+  spare?: number;
+  drafter?: boolean;
 }
 
 export const VARIANTS: VariantSpec[] = [
@@ -92,7 +94,7 @@ VARIANTS.push(
 );
 
 VARIANTS.push(
-  { model: 'qwen4-35b-a3b', id: 'turbo', label: 'Turbo drafter', note: '790 MB · speculative drafter (DFlash2)', repo: 'RadixArk/Qwen4-35B-A3B-Dflash2', revision: '162f0a55c9d0649a91eaf7d4514df15f6c5c95c8', dir: 'turbo', files: [{ path: 'config.json', bytes: 2072, sha256: '62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f' }, { path: 'model.safetensors', bytes: 790326352, sha256: '50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d' }] },
+  { model: 'qwen4-35b-a3b', id: 'turbo', drafter: true, label: 'Turbo drafter', note: '790 MB · speculative drafter (DFlash2)', repo: 'RadixArk/Qwen4-35B-A3B-Dflash2', revision: '162f0a55c9d0649a91eaf7d4514df15f6c5c95c8', dir: 'turbo', files: [{ path: 'config.json', bytes: 2072, sha256: '62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f' }, { path: 'model.safetensors', bytes: 790326352, sha256: '50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d' }] },
 );
 
 VARIANTS.push(
@@ -123,7 +125,30 @@ VARIANTS.push({
     { path: 'gb_silver.json', bytes: 3663898, sha256: '48131e2d92ccc41655f4543e87e0f938e71463eb5a54be7f0693bb712ebb6bce', url: LEX + 'gb_silver.json' },
   ],
 });
-export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'paused' | 'done' | 'error';
+const DEEPSEEK = 'https://github.com/LocalMaxxer/LocalMaxxer/releases/download/v0.3.0/';
+VARIANTS.push({
+  model: 'deepseek-v4.1-flash',
+  id: 'ud_iq1_s',
+  label: 'UD-IQ1_S',
+  note: 'UD-IQ1_S from Unsloth',
+  repo: 'unsloth/DeepSeek-V4.1-Flash-1214-GGUF',
+  revision: 'd84dcdef7b153330554f89c54070152486b12b8f',
+  dir: 'unsloth-UD-IQ1_S',
+  after: 'deepseek',
+  spare: 6e9,
+  files: [
+    { path: 'starts.bin', bytes: 74201784, sha256: '25a4240aed4f814383e6d98f2b7b6832f22f7f4d0618924c78e797c77a85ceb3', url: DEEPSEEK + 'deepseek-v4.1-flash-starts.bin' },
+    { path: 'standins.bin', bytes: 708771840, sha256: 'e6bbd2464a29f26971c7a973a436104425282833c0231edeb4e0a3dbde5f05ce', url: DEEPSEEK + 'deepseek-v4.1-flash-standins.bin' },
+    { path: 'drafter.bin', bytes: 2139521024, sha256: 'c004f05a7b42c60f64a940122ba08bc460556b40178c2e9c3d5a02f814d5e167', url: DEEPSEEK + 'deepseek-v4.1-flash-drafter.bin' },
+    { path: 'UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00001-of-00005.gguf', bytes: 5782365, sha256: 'db57d7c49eae10aeb69c8b15ebfe103716b22e8bebe247de19456f3396f8c6e8' },
+    { path: 'UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00002-of-00005.gguf', bytes: 49120285760, sha256: 'ca57e3c3ff9bb4181b349c55e8da6ccba8ee25fa8ae5366801a3c35d227a95c5' },
+    { path: 'UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00003-of-00005.gguf', bytes: 48899707968, sha256: 'dc2afbeda2a6ffc1fa8a214efd8517c7f0a709885e1ae9cd8357dc29183231ce' },
+    { path: 'UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00004-of-00005.gguf', bytes: 24358546240, sha256: '389ee98fcaa99d103585c9bd869b8fbf9469b968697466a9b74333a79948481c' },
+    { path: 'UD-IQ1_S/DeepSeek-V4.1-Flash-1214-UD-IQ1_S-00005-of-00005.gguf', bytes: 110595290592, sha256: '64315411878314acf0910127e2c8693ad854d37517953218bf9570ac8bff5371' },
+  ],
+});
+
+export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'preparing' | 'paused' | 'done' | 'error';
 
 export interface DlState {
   model: string;
@@ -135,7 +160,10 @@ export interface DlState {
   total: number;
   speed: number;
   error: string | null;
+  wait: string | null;
+  room: { need: number; free: number } | null;
   dir: string;
+  drafter: boolean;
 }
 
 interface Manifest {
@@ -144,8 +172,48 @@ interface Manifest {
   files: { file: string; bytes: number; sha256: string }[];
 }
 
+interface Report {
+  pid: number;
+  beat: number;
+  status: DlStatus;
+  done: number;
+  total: number;
+  speed: number;
+  note: string | null;
+  error: string | null;
+}
+
+interface Live {
+  variant: VariantSpec;
+  state: DlState;
+  since: number;
+  beat: number;
+  heard: number;
+  tries: number;
+  stopping: number;
+}
+
+const POLL_MS = 500;
+const SILENT_MS = 15_000;
+const STOP_MS = 12_000;
+const BLOCK = 4 << 20;
+const STOPPED = 'The download stopped by itself. Press Try again to go on where it left off.';
+
 const key = (v: VariantSpec) => `${v.model}/${v.id}`;
 const total = (v: VariantSpec) => v.files.reduce((s, f) => s + f.bytes, 0);
+const nameOf = (f: FileSpec) => path.basename(f.path);
+const ENDS = ['', '.sums', '.sha', '.part', '.part.sums', '.part.sha'];
+const MADE = /^(?:start-[0-9a-f]+\.(?:bin|new|tmp)|expert-usage\.(?:bin|tmp|new)|opening\.(?:bin|new|tmp))$/;
+
+function ownManifest(raw: string): Manifest | null {
+  try {
+    const m = JSON.parse(raw.replace(/^\uFEFF/, '')) as Manifest;
+    return m && typeof m.repo === 'string' && typeof m.revision === 'string' && Array.isArray(m.files) && m.files.every((f) => f && typeof f.sha256 === 'string') ? m : null;
+  } catch {
+    return null;
+  }
+}
+const RUNNING: DlStatus[] = ['downloading', 'checking', 'verifying', 'preparing'];
 
 function fileUrl(v: VariantSpec, f: FileSpec): string {
   return f.url ?? `https://huggingface.co/${v.repo}/resolve/${v.revision}/${f.path.split('/').map(encodeURIComponent).join('/')}`;
@@ -159,17 +227,45 @@ async function size(p: string): Promise<number> {
   }
 }
 
+async function partDone(final: string, bytes: number): Promise<number> {
+  const have = await size(final + '.part');
+  if (have <= 0) return 0;
+  let sums: Buffer;
+  try {
+    sums = await fsp.readFile(final + '.part.sums');
+  } catch {
+    return Math.min(have, bytes);
+  }
+  let done = 0;
+  for (let i = 0; i * 16 + 16 <= sums.length; i++) {
+    if (sums.readBigUInt64LE(i * 16) || sums.readBigUInt64LE(i * 16 + 8)) done += Math.min(BLOCK, bytes - i * BLOCK);
+  }
+  return Math.max(0, Math.min(done, bytes));
+}
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+export interface DownloaderPaths {
+  home: () => string;
+  engine: () => string;
+  app: () => string;
+}
+
 export class Downloads extends EventEmitter {
   private states = new Map<string, DlState>();
-  private aborts = new Map<string, () => void>();
-  private lastEmit = new Map<string, number>();
-  private worker: UtilityProcess | null = null;
-  private jobs = new Map<number, (m: { type?: string; status?: string; got?: number; speed?: number; ok?: boolean; aborted?: boolean; error?: string | null }) => void>();
-  private jobSeq = 0;
-
+  private live = new Map<string, Live>();
+  private timer: NodeJS.Timeout | null = null;
+  private polling = false;
   private extra: VariantSpec[] | null = null;
 
-  constructor(private root: () => string, private catalogFile: () => string = () => '') {
+  constructor(private root: () => string, private catalogFile: () => string, private paths: DownloaderPaths) {
     super();
   }
 
@@ -215,8 +311,39 @@ export class Downloads extends EventEmitter {
     }
   }
 
-  modelDirs(): string[] {
-    return [...new Set(this.all().map((v) => path.join(this.root(), v.model)))];
+  private async traces(dir: string, names: string[]): Promise<{ files: string[]; empty: string[] }> {
+    const files = new Set<string>();
+    for (const n of names) for (const end of ENDS) files.add(path.join(dir, n + end));
+    if (ownManifest(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8').catch(() => ''))) for (const n of ['manifest.json', 'manifest.json.tmp', 'manifest.json.new']) files.add(path.join(dir, n));
+    for (const n of await fsp.readdir(dir).catch(() => [] as string[])) if (MADE.test(n)) files.add(path.join(dir, n));
+    const pack = path.join(dir, 'dense');
+    const packed = names.includes('drafter.bin') ? await fsp.readdir(pack).catch(() => [] as string[]) : [];
+    for (const n of packed) files.add(path.join(pack, n));
+    return { files: [...files], empty: [...(packed.length ? [pack] : []), dir, path.dirname(dir)] };
+  }
+
+  async ownFiles(root: string = this.root()): Promise<{ files: string[]; empty: string[] }> {
+    const dirs = new Map<string, Set<string>>();
+    const add = (dir: string, names: string[]) => {
+      const had = dirs.get(dir) ?? new Set<string>();
+      for (const n of names) had.add(n);
+      dirs.set(dir, had);
+    };
+    for (const v of this.all()) add(path.join(root, v.model, v.dir), v.files.map(nameOf));
+    const folders = async (p: string) => (await fsp.readdir(p, { withFileTypes: true }).catch(() => [] as fs.Dirent[])).filter((d) => d.isDirectory()).map((d) => path.join(p, d.name));
+    for (const model of await folders(root)) {
+      for (const dir of await folders(model)) {
+        const m = ownManifest(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8').catch(() => ''));
+        if (m) add(dir, m.files.map((f) => f.file).filter((n) => typeof n === 'string' && n !== '..' && n !== '.' && n === path.basename(n)));
+      }
+    }
+    const out = { files: [] as string[], empty: [] as string[] };
+    for (const [dir, names] of dirs) {
+      const t = await this.traces(dir, [...names]);
+      out.files.push(...t.files);
+      out.empty.push(...t.empty);
+    }
+    return out;
   }
 
   folder(model: string, variant: string): string | null {
@@ -232,9 +359,13 @@ export class Downloads extends EventEmitter {
     return path.join(this.root(), v.model, v.dir);
   }
 
+  private jobOf(v: VariantSpec): string {
+    return path.join(this.paths.home(), `${v.model}__${v.id}.json`);
+  }
+
   private async readManifest(v: VariantSpec): Promise<Manifest | null> {
     try {
-      const raw = (await fsp.readFile(path.join(this.dirOf(v), 'manifest.json'), 'utf8')).replace(/^﻿/, '');
+      const raw = (await fsp.readFile(path.join(this.dirOf(v), 'manifest.json'), 'utf8')).replace(/^\uFEFF/, '');
       const m = JSON.parse(raw) as Manifest;
       return m && Array.isArray(m.files) ? m : null;
     } catch {
@@ -242,25 +373,19 @@ export class Downloads extends EventEmitter {
     }
   }
 
-  private async writeManifest(v: VariantSpec, verified: FileSpec[]): Promise<void> {
-    const m: Manifest = { repo: v.repo, revision: v.revision, files: verified.map((f) => ({ file: path.basename(f.path), bytes: f.bytes, sha256: f.sha256 })) };
-    const tmp = path.join(this.dirOf(v), 'manifest.json.tmp');
-    await fsp.writeFile(tmp, JSON.stringify(m, null, 2));
-    await fsp.rename(tmp, path.join(this.dirOf(v), 'manifest.json'));
-  }
-
   private async isVerified(v: VariantSpec, f: FileSpec, m: Manifest | null): Promise<boolean> {
-    if (!m || !m.files.some((x) => x.file === path.basename(f.path) && x.sha256 === f.sha256 && x.bytes === f.bytes)) return false;
-    return (await size(path.join(this.dirOf(v), path.basename(f.path)))) === f.bytes;
+    if (!m || !m.files.some((x) => x.file === nameOf(f) && x.sha256 === f.sha256 && x.bytes === f.bytes)) return false;
+    return (await size(path.join(this.dirOf(v), nameOf(f)))) === f.bytes;
   }
 
   private base(v: VariantSpec): DlState {
-    return { model: v.model, variant: v.id, label: v.label, note: v.note, status: 'missing', done: 0, total: total(v), speed: 0, error: null, dir: this.dirOf(v) };
+    return { model: v.model, variant: v.id, label: v.label, note: v.note, status: 'missing', done: 0, total: total(v), speed: 0, error: null, wait: null, room: null, dir: this.dirOf(v), drafter: !!v.drafter };
   }
 
   async scan(v: VariantSpec): Promise<DlState> {
-    const live = this.states.get(key(v));
-    if (live && (live.status === 'downloading' || live.status === 'checking' || live.status === 'verifying')) return live;
+    const now = this.live.get(key(v));
+    if (now) return now.state;
+    const before = this.states.get(key(v));
     const m = await this.readManifest(v);
     let done = 0;
     let complete = true;
@@ -270,82 +395,215 @@ export class Downloads extends EventEmitter {
         continue;
       }
       complete = false;
-      const part = await size(path.join(this.dirOf(v), path.basename(f.path) + '.part'));
-      if (part > 0) done += Math.min(part, f.bytes);
+      done += await partDone(path.join(this.dirOf(v), nameOf(f)), f.bytes);
     }
-    const s = { ...this.base(v), done, status: (complete ? 'done' : done > 0 ? 'paused' : 'missing') as DlStatus, error: live?.status === 'error' ? live.error : null };
-    if (live?.status === 'error' && !complete) s.status = 'error';
+    const s = { ...this.base(v), done, status: (complete ? 'done' : done > 0 ? 'paused' : 'missing') as DlStatus };
+    if (before?.status === 'error' && !complete) {
+      s.status = 'error';
+      s.error = before.error;
+      s.room = before.room;
+    }
     this.states.set(key(v), s);
     return s;
   }
 
-  async repair(model: string): Promise<string[]> {
-    const bad: string[] = [];
-    for (const v of this.all().filter((x) => x.model === model)) {
-      for (const f of v.files) {
-        const p = path.join(this.dirOf(v), path.basename(f.path));
-        if ((await size(p)) <= 0) continue;
-        const sum = await new Promise<string>((resolve) => {
-          const hash = createHash('sha256');
-          fs.createReadStream(p, { highWaterMark: 4 << 20 }).on('data', (c) => hash.update(c)).on('error', () => resolve('')).on('end', () => resolve(hash.digest('hex')));
-        });
-        if (sum === f.sha256) continue;
-        bad.push(v.label);
-        await fsp.rm(p, { force: true }).catch(() => {});
-      }
-      this.emitState(await this.scan(v), true);
-    }
-    return bad;
-  }
-
   async list(): Promise<DlState[]> {
-    const out: DlState[] = [];
-    for (const v of this.all()) out.push(await this.scan(v));
-    return out;
-  }
-
-  private emitState(s: DlState, force = false): void {
-    const k = `${s.model}/${s.variant}`;
-    const now = Date.now();
-    if (!force && now - (this.lastEmit.get(k) ?? 0) < 250) return;
-    this.lastEmit.set(k, now);
-    this.emit('state', { ...s });
+    return Promise.all(this.all().map((v) => this.scan(v)));
   }
 
   busy(): boolean {
-    return [...this.states.values()].some((s) => s.status === 'downloading' || s.status === 'checking' || s.status === 'verifying');
+    return this.live.size > 0;
+  }
+
+  private tell(s: DlState): void {
+    this.emit('state', { ...s });
+  }
+
+  private report(v: VariantSpec): Report | null {
+    try {
+      const r = JSON.parse(fs.readFileSync(this.jobOf(v) + '.status', 'utf8')) as Report;
+      return r && typeof r.beat === 'number' && typeof r.status === 'string' ? r : null;
+    } catch {
+      return null;
+    }
+  }
+
+  private clear(v: VariantSpec): void {
+    for (const end of ['', '.status', '.stop', '.new', '.status.new', '.lock']) {
+      try {
+        fs.rmSync(this.jobOf(v) + end, { force: true });
+      } catch {
+      }
+    }
+  }
+
+  private helper(): string {
+    const engine = this.paths.engine();
+    const st = fs.statSync(engine);
+    const dir = this.paths.home();
+    const end = process.platform === 'win32' ? '.exe' : '';
+    const name = `lmx-download-${Math.round(st.mtimeMs).toString(36)}${end}`;
+    const exe = path.join(dir, name);
+    fs.mkdirSync(dir, { recursive: true });
+    if (!fs.existsSync(exe) || fs.statSync(exe).size !== st.size) {
+      for (const old of fs.readdirSync(dir)) {
+        if (!old.startsWith('lmx-download-') || old === name) continue;
+        try {
+          fs.rmSync(path.join(dir, old), { force: true });
+        } catch {
+        }
+      }
+      fs.copyFileSync(engine, exe + '.new');
+      if (process.platform !== 'win32') fs.chmodSync(exe + '.new', 0o755);
+      fs.renameSync(exe + '.new', exe);
+    }
+    return exe;
+  }
+
+  private launch(l: Live): void {
+    const env = { ...process.env };
+    if (env.APPIMAGE) delete env.LD_LIBRARY_PATH;
+    const child = spawn(this.helper(), ['download', this.jobOf(l.variant)], { detached: true, stdio: 'ignore', windowsHide: true, cwd: this.paths.home(), env });
+    child.on('error', () => {
+      l.tries = 99;
+      l.heard = 0;
+    });
+    child.unref();
+    l.heard = Date.now();
+  }
+
+  private track(v: VariantSpec, s: DlState): Live {
+    const l: Live = { variant: v, state: s, since: Date.now(), beat: 0, heard: Date.now(), tries: 0, stopping: 0 };
+    this.live.set(key(v), l);
+    this.states.set(key(v), s);
+    this.watch();
+    return l;
+  }
+
+  private watch(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      if (this.polling) return;
+      this.polling = true;
+      void this.poll().finally(() => (this.polling = false));
+    }, POLL_MS);
+  }
+
+  private async poll(): Promise<void> {
+    for (const l of [...this.live.values()]) {
+      const r = this.report(l.variant);
+      const now = Date.now();
+      if (r && r.beat !== l.beat) {
+        l.beat = r.beat;
+        l.heard = now;
+        if (r.status === 'done' || r.status === 'error' || r.status === 'paused') {
+          await this.finish(l, r.status, r.error);
+          continue;
+        }
+        Object.assign(l.state, { status: r.status, done: r.done, total: r.total, speed: r.speed, wait: r.note, error: null });
+        this.tell(l.state);
+      } else if (l.stopping && (now - l.stopping > STOP_MS || (r && !alive(r.pid)))) {
+        await this.finish(l, 'paused', null);
+      } else if (now - l.heard > SILENT_MS) {
+        if (r && alive(r.pid) && now - l.heard < 6 * SILENT_MS) continue;
+        l.tries += 1;
+        if (l.tries > 3) {
+          await this.finish(l, 'error', STOPPED);
+          continue;
+        }
+        try {
+          this.launch(l);
+        } catch {
+          await this.finish(l, 'error', STOPPED);
+        }
+      }
+    }
+    if (!this.live.size && this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  private async finish(l: Live, status: DlStatus, error: string | null, room: DlState['room'] = null): Promise<void> {
+    this.live.delete(key(l.variant));
+    this.states.delete(key(l.variant));
+    this.clear(l.variant);
+    const s = await this.scan(l.variant);
+    if (status === 'error') {
+      s.status = 'error';
+      s.error = error ?? STOPPED;
+      s.room = room;
+    }
+    this.tell(s);
+  }
+
+  async resume(): Promise<void> {
+    for (const v of this.all()) {
+      if (this.live.has(key(v)) || !fs.existsSync(this.jobOf(v))) continue;
+      const r = this.report(v);
+      if (r && (r.status === 'done' || r.status === 'paused' || r.status === 'error')) {
+        this.clear(v);
+        this.tell(await this.scan(v));
+        continue;
+      }
+      const s = { ...(await this.scan(v)), status: 'checking' as DlStatus, error: null };
+      const l = this.track(v, s);
+      this.tell(s);
+      if (r && Date.now() - r.beat < SILENT_MS && alive(r.pid)) continue;
+      try {
+        this.launch(l);
+      } catch {
+        await this.finish(l, 'error', STOPPED);
+      }
+    }
+  }
+
+  drafter(model: string): string | null {
+    return this.all().find((v) => v.model === model && v.drafter)?.id ?? null;
   }
 
   pause(model: string, variant: string): void {
-    this.aborts.get(`${model}/${variant}`)?.();
+    const l = this.live.get(`${model}/${variant}`);
+    if (!l || l.stopping) return;
+    l.stopping = Date.now();
+    try {
+      fs.writeFileSync(this.jobOf(l.variant) + '.stop', '');
+    } catch {
+    }
   }
 
   pauseAll(): void {
-    for (const abort of this.aborts.values()) abort();
+    for (const l of [...this.live.values()]) this.pause(l.variant.model, l.variant.id);
+  }
+
+  private async stopped(k: string): Promise<void> {
+    const until = Date.now() + STOP_MS + 2000;
+    while (this.live.has(k) && Date.now() < until) await new Promise((r) => setTimeout(r, 100));
+  }
+
+  async repair(model: string): Promise<void> {
+    for (const v of this.all().filter((x) => x.model === model)) {
+      if ((await this.scan(v)).status === 'done') await this.start(v.model, v.id, true);
+    }
   }
 
   async remove(model: string, variant: string): Promise<void> {
     const v = this.find(model, variant);
     if (!v) return;
     this.pause(model, variant);
+    await this.stopped(key(v));
+    const dir = this.dirOf(v);
     let failed = false;
-    for (const f of v.files) {
-      const p = path.join(this.dirOf(v), path.basename(f.path));
-      for (const target of [p, p + '.part']) {
-        try {
-          await fsp.rm(target, { force: true });
-        } catch {
-          failed = true;
-        }
+    const drop = async (target: string) => {
+      try {
+        await fsp.rm(target, { force: true });
+      } catch {
+        failed = true;
       }
-    }
-    if (!failed) {
-      for (const extra of ['manifest.json', 'manifest.json.tmp', 'expert-usage.bin']) {
-        await fsp.rm(path.join(this.dirOf(v), extra), { force: true }).catch(() => {});
-      }
-      await fsp.rmdir(this.dirOf(v)).catch(() => {});
-      await fsp.rmdir(path.dirname(this.dirOf(v))).catch(() => {});
-    }
+    };
+    const own = await this.traces(dir, v.files.map(nameOf));
+    for (const f of own.files) await drop(f);
+    if (!failed) for (const p of own.empty) await fsp.rmdir(p).catch(() => {});
     this.states.delete(key(v));
     const s = await this.scan(v);
     if (!failed && !VARIANTS.includes(v)) {
@@ -357,120 +615,48 @@ export class Downloads extends EventEmitter {
       s.status = 'error';
       s.error = 'Some files are still in use. Turn the model off, then try again.';
     }
-    this.emitState(s, true);
+    this.tell(s);
   }
 
-  async start(model: string, variant: string): Promise<void> {
+  async start(model: string, variant: string, recheck = false): Promise<void> {
     const v = this.find(model, variant);
-    if (!v) return;
-    const k = key(v);
-    const cur = this.states.get(k);
-    if (cur && (cur.status === 'downloading' || cur.status === 'checking' || cur.status === 'verifying')) return;
+    if (!v || this.live.has(key(v))) return;
+    this.states.delete(key(v));
     const s = await this.scan(v);
-    if (s.status === 'done') {
-      this.emitState(s, true);
+    if (this.live.has(key(v))) return;
+    if (s.status === 'done' && !recheck) {
+      this.tell(s);
       return;
     }
-    s.status = 'downloading';
-    s.speed = 0;
-    s.error = null;
-    this.emitState(s, true);
-    let aborted = false;
-    let abortCurrent: (() => void) | null = null;
-    this.aborts.set(k, () => {
-      aborted = true;
-      abortCurrent?.();
-    });
-    const fail = (msg: string) => {
-      s.status = aborted ? 'paused' : 'error';
-      s.error = aborted ? null : msg;
-      s.speed = 0;
-      this.emitState(s, true);
-    };
+    Object.assign(s, { status: 'checking', speed: 0, error: null, wait: null, room: null });
+    const l = this.track(v, s);
+    this.tell(s);
+    const fail = async (msg: string, room: DlState['room'] = null) => this.finish(l, 'error', msg, room);
     try {
       await fsp.mkdir(this.dirOf(v), { recursive: true });
-      const need = s.total - s.done;
+      const need = Math.max(0, s.total - s.done) + (v.spare ?? 0);
       const st = await fsp.statfs(this.dirOf(v));
       const free = Number(st.bavail) * Number(st.bsize);
       if (free < need + 1e9) {
-        fail(`Not enough disk space. This needs ${(need / 1e9).toFixed(1)} GB free and the drive has ${(free / 1e9).toFixed(1)} GB.`);
+        await fail(`Not enough disk space. This needs ${((need + 1e9) / 1e9).toFixed(1)} GB free and the drive has ${(free / 1e9).toFixed(1)} GB.`, { need: need + 1e9, free });
+        await fsp.rmdir(this.dirOf(v)).catch(() => {});
+        await fsp.rmdir(path.dirname(this.dirOf(v))).catch(() => {});
         return;
       }
-      const m = await this.readManifest(v);
-      const verified: FileSpec[] = [];
-      let before = 0;
-      for (const f of v.files) {
-        if (aborted) break;
-        if (await this.isVerified(v, f, m)) {
-          verified.push(f);
-          before += f.bytes;
-          continue;
-        }
-        await this.fetchFile(v, f, s, before, (fn) => (abortCurrent = fn));
-        if (aborted) break;
-        verified.push(f);
-        before += f.bytes;
-        await this.writeManifest(v, verified);
-      }
-      if (aborted) {
-        fail('');
+      await fsp.mkdir(this.paths.home(), { recursive: true });
+      this.clear(v);
+      const job = { model: v.model, variant: v.id, dir: this.dirOf(v), repo: v.repo, revision: v.revision, after: v.after ?? '', app: this.paths.app(), recheck, files: v.files.map((f) => ({ name: nameOf(f), url: fileUrl(v, f), bytes: f.bytes, sha256: f.sha256 })) };
+      await fsp.writeFile(this.jobOf(v) + '.new', JSON.stringify(job, null, 1));
+      await fsp.rename(this.jobOf(v) + '.new', this.jobOf(v));
+      if (l.stopping) {
+        await this.finish(l, 'paused', null);
         return;
       }
-      s.status = 'done';
-      s.done = s.total;
-      s.speed = 0;
-      s.error = null;
-      this.emitState(s, true);
+      this.launch(l);
     } catch (e) {
       const err = e as NodeJS.ErrnoException;
       const denied = err.syscall === 'mkdir' || err.syscall === 'statfs' || err.code === 'EACCES' || err.code === 'EPERM' || err.code === 'UNKNOWN';
-      fail(denied ? `LocalMaxxer could not write to ${path.dirname(this.dirOf(v))}. Choose another model folder in Settings, then try again.` : err.message || String(e));
-    } finally {
-      this.aborts.delete(k);
+      await fail(denied ? `LocalMaxxer could not write to ${path.dirname(this.dirOf(v))}. Choose another model folder in Settings, then try again.` : err.message || String(e));
     }
-  }
-
-  private helper(): UtilityProcess {
-    if (this.worker) return this.worker;
-    const w = utilityProcess.fork(path.join(__dirname, 'dlworker.js'), [], { serviceName: 'LocalMaxxer Downloads', stdio: 'ignore' });
-    w.on('message', (m: { id?: number; type?: string }) => {
-      if (typeof m?.id === 'number') this.jobs.get(m.id)?.(m);
-    });
-    w.on('exit', () => {
-      if (this.worker === w) this.worker = null;
-      for (const cb of [...this.jobs.values()]) cb({ type: 'end', ok: false, aborted: false, error: 'The download helper stopped unexpectedly. Press Download to resume.' });
-    });
-    this.worker = w;
-    return w;
-  }
-
-  private fetchFile(v: VariantSpec, f: FileSpec, s: DlState, before: number, setAbort: (fn: () => void) => void): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const id = ++this.jobSeq;
-      const w = this.helper();
-      let settled = false;
-      const finish = (err: Error | null) => {
-        if (settled) return;
-        settled = true;
-        this.jobs.delete(id);
-        if (err) reject(err);
-        else resolve();
-      };
-      this.jobs.set(id, (m) => {
-        if (m.type === 'progress') {
-          const changed = s.status !== m.status;
-          s.status = m.status as DlStatus;
-          s.done = before + (m.got ?? 0);
-          s.speed = m.speed ?? 0;
-          if (changed) s.error = null;
-          this.emitState(s, changed);
-        } else if (m.type === 'end') {
-          finish(m.ok || m.aborted ? null : new Error(m.error || 'The download failed. Press Download to retry.'));
-        }
-      });
-      setAbort(() => w.postMessage({ type: 'abort', id }));
-      const name = path.basename(f.path);
-      w.postMessage({ type: 'fetch', job: { id, url: fileUrl(v, f), final: path.join(this.dirOf(v), name), name, bytes: f.bytes, sha256: f.sha256 } });
-    });
   }
 }

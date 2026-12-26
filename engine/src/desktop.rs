@@ -1325,7 +1325,8 @@ fn target(c: &ToolCall, id_key: &str, x_key: &str, y_key: &str) -> Result<((i32,
 fn risky_name(s: &str) -> Option<&'static str> {
     let words: Vec<String> = s.to_lowercase().split(|ch: char| !ch.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_string).collect();
     let line = format!(" {} ", words.join(" "));
-    RISKY.iter().find(|w| line.contains(&format!(" {w} "))).copied()
+    let mac: &[&str] = if cfg!(target_os = "macos") { &["trash", "bin", "don t save", "discard", "quit", "log out", "shut down", "turn off"] } else { &[] };
+    RISKY.iter().chain(mac).find(|w| line.contains(&format!(" {w} "))).copied()
 }
 
 #[cfg(target_os = "linux")]
@@ -1346,13 +1347,18 @@ fn focused() -> Option<Item> {
 
 fn in_terminal() -> bool {
     let t = LAST_TITLE.lock().unwrap_or_else(|e| e.into_inner()).to_lowercase();
+    if cfg!(target_os = "macos") && [" - warp", " - ghostty", " - hyper"].iter().any(|w| t.ends_with(w)) {
+        return true;
+    }
     ["powershell", "command prompt", "cmd.exe", "terminal", "bash", "wsl", "git bash", "admin:", "konsole", "xterm", "zsh", "iterm", "alacritty", "kitty"].iter().any(|w| t.contains(w))
 }
 
 fn front() -> (isize, String) {
     #[cfg(windows)]
     return imp::front();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    return (0, imp::front_title());
+    #[cfg(not(any(windows, target_os = "macos")))]
     (0, imp::observe().map(|v| v.title).unwrap_or_default())
 }
 
@@ -1534,6 +1540,9 @@ fn risky_open(target: &str) -> bool {
     if ["cmd", "powershell", "pwsh", "wt", "regedit", "bash", "wsl", "diskpart", "format", "msiexec", "control", "gpedit.msc", "services.msc", "diskmgmt.msc", "sh", "zsh", "sudo", "terminal", "gnome-terminal", "konsole", "xterm", "iterm", "kitty", "alacritty", "rm", "dd", "mkfs", "gparted", "disk utility"].contains(&stem) {
         return true;
     }
+    if cfg!(target_os = "macos") && ["script editor", "automator", "warp", "ghostty", "hyper", "migration assistant", "keychain access", "directory utility"].contains(&stem.trim_end_matches(".app")) {
+        return true;
+    }
     if [".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".msi", ".msix", ".appx", ".reg", ".scr", ".hta", ".lnk", ".com", ".sh", ".command", ".run", ".deb", ".rpm", ".pkg", ".dmg", ".appimage", ".bin", ".py"].iter().any(|e| base.ends_with(e)) {
         return true;
     }
@@ -1558,7 +1567,8 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
         "click" | "double_click" | "right_click" => {
             let ((x, y), it) = target(c, "id", "x", "y")?;
             if let Some(it) = &it {
-                if let Some(w) = risky_name(&it.name) {
+                let menu = cfg!(target_os = "macos") && it.role == "menuitem" && it.name.trim() == "Format";
+                if let Some(w) = risky_name(&it.name).filter(|_| !menu) {
                     if !confirmed {
                         return Err(format!("\"{}\" looks like it could {w} something. Ask the user first with ask, then repeat this click with confirmed=true.", it.name));
                     }
@@ -1582,6 +1592,10 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             let enter = yes(c, "enter");
             if in_terminal() && !confirmed {
                 return Err("this is a command window, where typed text can run commands. Tell the user the exact command with ask, then repeat with confirmed=true.".into());
+            }
+            #[cfg(target_os = "macos")]
+            if num(c, "id").is_none() && imp::secure() {
+                return Err("that is a password field; the user types passwords themselves".into());
             }
             let mut placed = false;
             if num(c, "id").is_some() {
@@ -1633,6 +1647,9 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             if !confirmed {
                 let f = focused();
                 let in_text = f.as_ref().map(|i| matches!(i.role, "field" | "document")).unwrap_or(false);
+                if cfg!(target_os = "macos") && !in_text && low.contains("cmd+") && parts.iter().any(|p| p == "backspace") {
+                    return Err("this moves files to the Trash or empties it. Ask the user first, then repeat with confirmed=true.".into());
+                }
                 if parts.iter().any(|p| p == "delete" || p == "del") && !in_text {
                     return Err("Delete outside a text box can delete files or items. Ask the user first, then repeat with confirmed=true.".into());
                 }

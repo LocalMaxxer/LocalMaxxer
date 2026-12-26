@@ -1,5 +1,5 @@
-import { append, h, icon } from './dom.js';
-import { variantsOf, watch } from './downloads.js';
+import { append, h, icon, logo, PC } from './dom.js';
+import { running, variantsOf, watch } from './downloads.js';
 
 export const IMAGE_MODEL = 'qwen-image-2.1-turbo';
 
@@ -48,6 +48,7 @@ export interface ImageDeps {
   showItem(p: string): void;
   open(p: string): void;
   chatBusy(): boolean;
+  mic(box: HTMLTextAreaElement): HTMLElement;
 }
 
 export const threadOf = (it: ImageItem): string => it.thread ?? it.id;
@@ -107,7 +108,7 @@ export function setImageVariant(v: string): void {
 
 export function startImageDownload(v: string): void {
   setImageVariant(v);
-  for (const s of imageParts(v)) if (s.status !== 'done' && s.status !== 'downloading' && s.status !== 'checking' && s.status !== 'verifying') void window.lmx.download('start', s.model, s.variant);
+  for (const s of imageParts(v)) if (s.status !== 'done' && !running(s)) void window.lmx.download('start', s.model, s.variant);
 }
 
 export function imageSize(v: string): number {
@@ -151,7 +152,7 @@ export function createImageView(deps: ImageDeps) {
   const goBtn = h('button', { class: 'btn btn-primary iv-go', type: 'button' }) as HTMLButtonElement;
   const stage = h('div', { class: 'iv-stage' });
   const errEl = h('div', { class: 'iv-error hidden', role: 'alert' });
-  const composer = h('div', { class: 'iv-composer' }, input, h('div', { class: 'iv-row' }, sizeRow, h('span', { class: 'iv-spacer' }), goBtn));
+  const composer = h('div', { class: 'iv-composer' }, input, h('div', { class: 'iv-row' }, sizeRow, h('span', { class: 'iv-spacer' }), deps.mic(input), goBtn));
   const el = h('main', { class: 'image-view hidden' }, stage, errEl, composer);
   let tick: number | undefined;
   type Follow = 'change' | 'tweak' | 'fresh';
@@ -206,9 +207,15 @@ export function createImageView(deps: ImageDeps) {
       );
     }
     input.placeholder = inThread ? 'Describe a change, like “make the background cartoon style too”' : 'Describe the picture: subject, style, light, colors';
-    goBtn.replaceChildren(...(run ? [icon('stop', 14), h('span', null, 'Stop')] : inThread ? [icon('send', 14), h('span', null, followMode === 'fresh' ? 'Draw again' : 'Change it')] : [icon('spark', 14), h('span', null, 'Make image')]));
-    goBtn.classList.toggle('btn-primary', !run);
-    goBtn.classList.toggle('btn-ghost', !!run);
+    goBtn.replaceChildren(...(run ? [icon('stop', 18)] : inThread ? [icon('send', 14), h('span', null, followMode === 'fresh' ? 'Draw again' : 'Change it')] : [icon('image', 14), h('span', null, 'Make image')]));
+    goBtn.className = run ? 'send-btn busy' : 'btn btn-primary iv-go';
+    if (run) {
+      goBtn.dataset.tip = 'Stop';
+      goBtn.setAttribute('aria-label', 'Stop');
+    } else {
+      delete goBtn.dataset.tip;
+      goBtn.removeAttribute('aria-label');
+    }
     goBtn.disabled = !run && !imageReady();
   }
 
@@ -226,8 +233,9 @@ export function createImageView(deps: ImageDeps) {
       const total = parts.reduce((s, p) => s + p.total, 0);
       const done = parts.reduce((s, p) => s + Math.min(p.done, p.total), 0);
       const speed = parts.reduce((s, p) => s + (p.status === 'downloading' ? p.speed : 0), 0);
-      const live = parts.some((p) => p.status === 'downloading' || p.status === 'checking' || p.status === 'verifying');
+      const live = parts.some(running);
       const err = parts.find((p) => p.status === 'error' && p.error)?.error ?? null;
+      const full = !live && parts.some((p) => p.status === 'error' && p.room);
       const started = done > 0;
       const frac = total ? done / total : 0;
       const gbs = (n: number) => `${(n / 1e9).toFixed(1)} GB`;
@@ -243,8 +251,8 @@ export function createImageView(deps: ImageDeps) {
       append(card, [
         h('div', { class: 'iv-dl-ic' }, icon('image', 22)),
         h('div', { class: 'dl-title' }, live ? 'Downloading the image model' : started && !err ? 'Download paused' : 'Download the image model to start'),
-        h('div', { class: 'dl-sub' }, `Qwen-Image-2.1 Turbo, ${IMAGE_VARIANTS[v]?.bits ?? ''} · ${gbs(total)}, saved on this PC. You only do this once.`),
-        started || live ? h('div', { class: 'iv-dl-bar' }, h('div', { class: 'iv-dl-fill', style: { width: `${(frac * 100).toFixed(1)}%` } })) : null,
+        h('div', { class: 'dl-sub' }, `Qwen-Image-2.1 Turbo, ${IMAGE_VARIANTS[v]?.bits ?? ''} · ${gbs(total)}, saved on this ${PC}. You only do this once.`),
+        (started && !full) || live ? h('div', { class: 'iv-dl-bar' }, h('div', { class: 'iv-dl-fill', style: { width: `${(frac * 100).toFixed(1)}%` } })) : null,
         started || live ? h('div', { class: 'iv-dl-meta' }, [`${gbs(done)} of ${gbs(total)}`, live && speed > 0 ? `${(speed / 1e6).toFixed(1)} MB/s` : '', live ? mins : ''].filter(Boolean).join(' · ')) : null,
         err ? h('div', { class: 'iv-dl-err' }, err) : null,
         live
@@ -336,7 +344,7 @@ export function createImageView(deps: ImageDeps) {
       wait = null;
       stage.dataset.key = '';
       stage.classList.remove('thread');
-      stage.replaceChildren(h('div', { class: 'iv-empty' }, h('h1', { class: 'greet' }, 'What should we draw?'), downloadCard()));
+      stage.replaceChildren(h('div', { class: 'iv-empty' }, logo(48), h('h1', { class: 'greet' }, 'What should we draw?'), downloadCard()));
       return;
     }
     const run = deps.running();
@@ -349,8 +357,9 @@ export function createImageView(deps: ImageDeps) {
       stage.classList.remove('thread');
       stage.replaceChildren(
         h('div', { class: 'iv-empty' },
+          logo(48),
           h('h1', { class: 'greet' }, 'What should we draw?'),
-          h('p', { class: 'sub' }, deps.chatBusy() ? 'The chat is busy. Images start when it is free.' : run ? 'Another picture is being made. You can describe the next one.' : 'Made on your PC with Qwen-Image-2.1. Nothing leaves your computer.'),
+          h('p', { class: 'sub' }, deps.chatBusy() ? 'The chat is busy. Images start when it is free.' : run ? 'Another picture is being made. You can describe the next one.' : `Made on your ${PC} with Qwen-Image-2.1. Nothing leaves your computer.`),
         ),
       );
       return;

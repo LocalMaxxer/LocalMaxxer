@@ -1,0 +1,70 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+#include "fast.glsl"
+
+layout(push_constant) uniform P {
+    F32 s;
+    F32 sink;
+    uint top;
+    uint nw;
+    uint nk;
+    uint stride;
+    uint pos0;
+    uint ratio;
+    uint cap;
+    uint all;
+} p;
+
+shared float red[64];
+
+float wg_max(float v) {
+    v = subgroupMax(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float t = -3e38;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t = max(t, red[i]);
+    barrier();
+    return t;
+}
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t += red[i];
+    barrier();
+    return t;
+}
+
+bool open_to(uint i, uint pos, uint nc) {
+    if (p.all != 0u) return true;
+    if (i >= p.nw) return i - p.nw < nc;
+    uint k = p.top - i;
+    return k <= pos && k + 128u > pos;
+}
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint id = gl_LocalInvocationID.x;
+    uint pos = p.pos0 + t;
+    uint nc = p.ratio == 0u ? 0u : min((pos + 1u) / p.ratio, p.cap);
+    uint pad = (p.nk + 31u) & ~31u;
+    uint b = (t * 64u + h) * p.stride;
+    const float sc = 0.044194173824159216;
+    float m = -3e38;
+    for (uint i = id; i < p.nk; i += 64u) if (open_to(i, pos, nc)) m = max(m, p.s.v[b + i] * sc);
+    float sk = p.sink.v[h];
+    m = max(wg_max(m), sk);
+    float z = 0.0;
+    for (uint i = id; i < pad; i += 64u) {
+        float e = i < p.nk && open_to(i, pos, nc) ? exp(p.s.v[b + i] * sc - m) : 0.0;
+        z += e;
+        p.s.v[b + i] = e;
+    }
+    float r = 1.0 / (wg_sum(z) + exp(sk - m));
+    if (id == 0u) p.s.v[b + 704u] = r;
+}

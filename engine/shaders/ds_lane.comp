@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly coherent buffer Slip { uvec4 v[]; };
+
+layout(push_constant) uniform P {
+    Slip slips;
+    Mail landed;
+    U32 o;
+    uint layer;
+    uint trip;
+    uint kind0;
+    uint kind1;
+    uint ring;
+    uint many;
+} p;
+
+void main() {
+    uint c = p.o.v[0];
+    uint top = p.landed.v[0];
+    memoryBarrierBuffer();
+    bool used[2] = bool[2](false, false);
+    p.o.v[16u + 7u] = 0u;
+    p.o.v[80u + 7u] = 0u;
+    if (top - c > p.ring) c = top - p.ring;
+    for (; c != top; c++) {
+        uint b = (c % p.ring) * 8u;
+        uvec4 s0 = p.slips.v[b];
+        uvec4 s1 = p.slips.v[b + 1u];
+        uvec4 s2 = p.slips.v[b + 2u];
+        uvec4 s3 = p.slips.v[b + 3u];
+        uvec4 s4 = p.slips.v[b + 4u];
+        uvec4 s5 = p.slips.v[b + 5u];
+        uvec4 s6 = p.slips.v[b + 6u];
+        uint from = s0.z;
+        if (s0.y != p.trip || from > p.layer || p.layer - from > 22u) continue;
+        uint kind = s0.w;
+        uint i = !used[0] && kind == p.kind0 ? 0u : (!used[1] && kind == p.kind1 ? 1u : 2u);
+        if (i == 2u) {
+            if (used[0] && used[1]) break;
+            if (kind != p.kind0 && kind != p.kind1 && from != p.layer) continue;
+            break;
+        }
+        used[i] = true;
+        uint d = 16u + i * 64u;
+        [[unroll]] for (uint k = 0u; k < 4u; k++) p.o.v[d + k] = s1[k];
+        p.o.v[d + 4u] = s2.x;
+        p.o.v[d + 5u] = s2.y;
+        uint who[8] = uint[8](s3.x, s3.y, s3.z, s3.w, s4.x, s4.y, s4.z, s4.w);
+        uint part[8] = uint[8](s5.x, s5.y, s5.z, s5.w, s6.x, s6.y, s6.z, s6.w);
+        [[unroll]] for (uint k = 0u; k < 6u; k++) {
+            p.o.v[d + 8u + k] = from * p.many + who[k];
+            p.o.v[d + 16u + k] = who[k];
+            p.o.v[d + 24u + k] = part[k];
+        }
+        p.o.v[d + 6u] = 0u;
+        p.o.v[d + 32u] = from;
+        p.o.v[d + 33u] = s2.w;
+        p.o.v[d + 7u] = s2.z;
+    }
+    p.o.v[0] = c;
+    p.landed.v[56u + p.layer] = c;
+}

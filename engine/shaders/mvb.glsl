@@ -110,7 +110,7 @@ void load_row(uint row, uint c0, uint q, uint cw, out uint u[NW], out float dd[4
 #endif
 }
 
-vec4 quad(uint u[NW], uint i) {
+vec4 quarter(uint u[NW], uint i) {
 #if KIND == 1
     uint a = u[2u * i];
     uint b = u[2u * i + 1u];
@@ -173,7 +173,7 @@ void main() {
             [[unroll]] for (uint qq = 0u; qq < 4u; qq++) {
                 uint i = seg * 4u + qq;
                 vec4 f[R];
-                [[unroll]] for (uint r = 0u; r < R; r++) f[r] = quad(u[r], i);
+                [[unroll]] for (uint r = 0u; r < R; r++) f[r] = quarter(u[r], i);
                 [[unroll]] for (uint t = 0u; t < NT; t++) {
                     vec4 xv = xs[t * TS + q * LS + i];
                     [[unroll]] for (uint r = 0u; r < R; r++) s[r][t] += dot(f[r], xv);

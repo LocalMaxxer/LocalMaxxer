@@ -1,4 +1,4 @@
-import { h, icon, fitRow } from './dom.js';
+import { h, icon, fitRow, PC } from './dom.js';
 import { select } from './select.js';
 import { voiceControl } from './voices.js';
 
@@ -244,6 +244,7 @@ export interface JobPageDeps {
   sizes: { id: string; label: string; w: number; h: number }[];
   imageReady(): boolean;
   openMedia(kind: 'videos' | 'images'): void;
+  mic: HTMLElement;
 }
 
 function localInput(t: number): string {
@@ -299,8 +300,8 @@ export function jobPage(job: Job, deps: JobPageDeps, rerender: () => void): HTML
 
   const running = deps.running(job);
   const next = nextRun(job, running);
-  const kinds: [ScheduleKind, string][] = [['daily', 'Daily'], ['interval', 'Every…'], ['monthly', 'Monthly'], ['once', 'Once']];
-  const seg = h('div', { class: 'jb-seg' },
+  const kinds: [ScheduleKind, string][] = [['daily', 'Daily'], ['interval', 'Repeat'], ['monthly', 'Monthly'], ['once', 'Once']];
+  const seg = h('div', { class: 'jb-seg jb-when' },
     ...kinds.map(([k, label]) =>
       h('button', { class: `jb-seg-btn ${s.kind === k ? 'on' : ''}`, type: 'button', onclick: () => {
         if (s.kind === k) return;
@@ -320,26 +321,25 @@ export function jobPage(job: Job, deps: JobPageDeps, rerender: () => void): HTML
   if (s.kind === 'daily') {
     const days = s.days ?? [];
     const order = [1, 2, 3, 4, 5, 6, 0];
+    const set = (list: number[]) => { s.days = list.length === 7 ? [] : list; save(); rerender(); };
+    const same = (list: number[]) => (days.length ? days : order).slice().sort().join() === list.slice().sort().join();
     detail = h('div', { class: 'jb-detail' },
-      field('At', h('div', { class: 'jb-times' },
+      h('div', { class: 'jb-times' },
         ...(s.times ?? ['07:00']).map((t, i) => h('span', { class: 'jb-time-wrap' }, timeInput(t, (v) => (s.times![i] = v)),
           (s.times?.length ?? 0) > 1 ? h('button', { class: 'jb-x', type: 'button', title: 'Remove this time', onclick: () => { s.times!.splice(i, 1); save(); rerender(); } }, icon('close', 11)) : null)),
-        h('button', { class: 'jb-add', type: 'button', onclick: () => { s.times = [...(s.times ?? ['07:00']), '18:00']; save(); rerender(); } }, icon('plus', 12), 'Add time'),
-      )),
-      field('On', h('div', { class: 'jb-days' },
-        ...order.map((d) => h('button', { class: `jb-day ${!days.length || days.includes(d) ? 'on' : ''}`, type: 'button', onclick: () => {
-          const cur = days.length ? [...days] : [0, 1, 2, 3, 4, 5, 6];
+        h('button', { class: 'jb-add', type: 'button', title: 'Add another time', 'aria-label': 'Add another time', onclick: () => { s.times = [...(s.times ?? ['07:00']), '18:00']; save(); rerender(); } }, icon('plus', 15)),
+      ),
+      h('div', { class: 'jb-days' },
+        ...order.map((d) => h('button', { class: `jb-day ${!days.length || days.includes(d) ? 'on' : ''}`, type: 'button', title: DAY_NAMES[d], onclick: () => {
+          const cur = days.length ? [...days] : [...order];
           const nx = cur.includes(d) ? cur.filter((x) => x !== d) : [...cur, d];
-          s.days = nx.length === 7 || !nx.length ? [] : nx;
-          save();
-          rerender();
+          set(nx.length ? nx : [...order]);
         } }, DAY_NAMES[d].slice(0, 2))),
-        h('span', { class: 'jb-presets' },
-          h('button', { class: 'link-btn', type: 'button', onclick: () => { s.days = []; save(); rerender(); } }, 'Every day'),
-          h('button', { class: 'link-btn', type: 'button', onclick: () => { s.days = [1, 2, 3, 4, 5]; save(); rerender(); } }, 'Weekdays'),
-          h('button', { class: 'link-btn', type: 'button', onclick: () => { s.days = [0, 6]; save(); rerender(); } }, 'Weekends'),
-        ),
-      )),
+      ),
+      h('div', { class: 'jb-presets' },
+        ...([['Every day', [...order]], ['Weekdays', [1, 2, 3, 4, 5]], ['Weekends', [6, 0]]] as [string, number[]][]).map(([label, list]) =>
+          h('button', { class: `jb-preset ${same(list) ? 'on' : ''}`, type: 'button', onclick: () => set(list) }, label)),
+      ),
     );
   } else if (s.kind === 'interval') {
     detail = h('div', { class: 'jb-detail' },
@@ -395,14 +395,14 @@ export function jobPage(job: Job, deps: JobPageDeps, rerender: () => void): HTML
 
   const runs = deps.runs(job);
   const folderName = job.folder ? job.folder.split(/[\\/]/).filter(Boolean).pop() : null;
-  const toggle = (on: boolean, label: string, onclick: () => void) => h('button', { class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), 'aria-label': label, type: 'button', onclick }, h('span', { class: 'knob' }));
+  const toggle = (on: boolean, label: string, onclick: () => void) => h('button', { class: `jb-power ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), 'aria-label': label, type: 'button', onclick }, h('span', { class: 'knob' }), h('span', { class: 'word' }, on ? 'On' : 'Off'));
 
   return h('div', { class: 'jb' },
-    h('div', { class: 'jb-head' },
-      h('div', { class: 'jb-head-ic' }, icon('clock', 20)),
+    h('h1', { class: 'jb-top' }, 'Agent Jobs'),
+    h('div', { class: 'card jb-head' },
+      h('div', { class: `jb-head-ic ${running ? 'run' : job.enabled ? 'on' : ''}` }, icon(kind === 'image' ? 'image' : kind === 'video' ? 'film' : 'agent', 18)),
       name,
       h('div', { class: 'jb-head-acts' },
-        h('span', { class: 'jb-state' }, running ? 'Running' : job.enabled ? 'On' : 'Paused'),
         toggle(job.enabled, 'Job on or off', () => { job.enabled = !job.enabled; save(); rerender(); }),
         running
           ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => deps.stop(job) }, icon('stop', 13), 'Stop')
@@ -421,14 +421,15 @@ export function jobPage(job: Job, deps: JobPageDeps, rerender: () => void): HTML
         } }, icon('trash', 13), h('span', null, '')),
       ),
     ),
-    h('section', { class: 'card jb-card' },
+    h('div', { class: 'jb-grid' },
+    h('section', { class: 'card jb-card jb-task' },
       h('div', { class: 'jb-seg jb-kind' },
         ...([['agent', 'agent', 'Agent'], ['video', 'film', 'Video'], ['image', 'image', 'Image']] as const).map(([k, ic, label]) =>
           h('button', { class: `jb-seg-btn ${kind === k ? 'on' : ''}`, type: 'button', onclick: () => { if (kind === k) return; job.kind = k; save(); rerender(); } }, icon(ic, 14), label),
         ),
       ),
       h('div', { class: 'jb-card-title' }, kind === 'image' ? 'What picture should it make?' : kind === 'video' ? 'What video should it make?' : 'What should the AI do?'),
-      prompt,
+      h('div', { class: 'jb-ask' }, prompt, deps.mic),
       kind === 'image'
         ? h('div', { class: 'jb-opts' },
             ...deps.sizes.map((sz) => h('button', { class: `jb-size ${(job.size ?? deps.sizes[0].id) === sz.id ? 'on' : ''}`, type: 'button', title: `${sz.w}×${sz.h}`, onclick: () => { job.size = sz.id; save(); rerender(); } }, sz.label)),
@@ -453,7 +454,7 @@ export function jobPage(job: Job, deps: JobPageDeps, rerender: () => void): HTML
                   : null,
                 h('button', { class: `jb-size jb-shape ${loud ? 'on' : ''}`, type: 'button', title: loud ? 'Music and sound effects are on' : 'Music and sound effects are off', onclick: () => { job.vsound = loud ? 'off' : 'on'; save(); rerender(); } }, icon(loud ? 'sound' : 'mute', 14), h('span', { class: 'vid-word' }, loud ? 'Sound' : 'Muted')),
                 voice.el,
-                h('button', { class: `ctl-icon jb-opt ${job.thinking ? 'on' : ''}`, type: 'button', 'data-tip': job.thinking ? 'Thinking on' : 'Thinking off', onclick: () => { job.thinking = !job.thinking; save(); rerender(); } }, icon('brain', 15)),
+                h('button', { class: `ctl-icon jb-opt ${job.thinking ? 'on' : 'off'}`, type: 'button', 'data-tip': job.thinking ? 'Thinking on' : 'Thinking off', onclick: () => { job.thinking = !job.thinking; save(); rerender(); } }, icon('brain', 15)),
                 h('button', { class: 'jb-size jb-folder', type: 'button', title: 'Open the folder where job videos are saved', onclick: () => deps.openMedia('videos') }, icon('folder', 14), h('span', { class: 'vid-tail' }, 'Videos folder')),
               );
               fitRow(row, voice.el);
@@ -462,22 +463,24 @@ export function jobPage(job: Job, deps: JobPageDeps, rerender: () => void): HTML
           : h('div', { class: 'jb-opts' },
               h('button', { class: 'ctl-icon jb-opt', type: 'button', 'data-tip': job.folder ? `Folder: ${folderName}` : 'Choose a folder', onclick: async () => { const p = await deps.pickFolder(); if (p) { job.folder = p; save(); rerender(); } } }, icon('folder', 15)),
               h('span', { class: 'jb-opt-text' }, folderName ?? 'No folder yet'),
-              h('button', { class: `ctl-icon jb-opt ${job.thinking ? 'on' : ''}`, type: 'button', 'data-tip': job.thinking ? 'Thinking on' : 'Thinking off', onclick: () => { job.thinking = !job.thinking; save(); rerender(); } }, icon('brain', 15)),
+              h('button', { class: `ctl-icon jb-opt ${job.thinking ? 'on' : 'off'}`, type: 'button', 'data-tip': job.thinking ? 'Thinking on' : 'Thinking off', onclick: () => { job.thinking = !job.thinking; save(); rerender(); } }, icon('brain', 15)),
               h('button', { class: `ctl-icon jb-opt ${job.perm === 'ask' ? 'on' : ''}`, type: 'button', 'data-tip': job.perm === 'bypass' ? 'Bypass permissions · click to ask first' : 'Ask permissions · click to bypass', onclick: () => { job.perm = job.perm === 'bypass' ? 'ask' : 'bypass'; save(); rerender(); } }, icon(job.perm === 'bypass' ? 'unlock' : 'shield', 15)),
             ),
     ),
-    h('section', { class: 'card jb-card' },
-      h('div', { class: 'jb-card-title' }, 'When'),
+    h('section', { class: 'card jb-card jb-plan' },
+      h('div', { class: 'jb-card-title' }, 'Schedule', h('span', { class: 'jb-info', title: `Jobs run while LocalMaxxer is open, one at a time. If your ${PC} was asleep, a missed run starts when it wakes, up to 6 hours late.` }, icon('info', 14))),
       seg,
       detail,
-      h('div', { class: 'jb-next' },
-        icon('clock', 14),
-        h('span', null, running ? 'Running now' : !job.prompt.trim() ? 'Write what the AI should do to schedule this job' : !job.enabled ? 'Paused' : next === null ? 'No upcoming run' : `Next run ${whenText(next)}`),
-        h('span', { class: 'jb-sched' }, describe(s)),
+      h('div', { class: `jb-next ${next !== null ? 'set' : ''}` },
+        icon('clock', 15),
+        h('div', { class: 'jb-next-text' },
+          h('span', null, running ? 'Running now' : !job.prompt.trim() ? 'No task yet' : !job.enabled ? 'Paused' : next === null ? 'No upcoming run' : `Next run ${whenText(next)}`),
+          h('span', { class: 'jb-sched' }, describe(s)),
+        ),
       ),
-      h('div', { class: 'jb-hint' }, 'Jobs run while LocalMaxxer is open, one at a time. If your PC was asleep, a missed run starts when it wakes (up to 6 hours late).'),
     ),
-    h('section', { class: 'card jb-card' },
+    ),
+    h('section', { class: 'card jb-card jb-log' },
       h('div', { class: 'jb-card-title' }, `Runs${runs.length ? ` · ${runs.length}` : ''}`),
       runs.length
         ? h('div', { class: 'jb-runs' }, ...runs.map((r) => h('button', { class: `jb-run ${r.status}`, type: 'button', onclick: () => deps.openRun(r.id) },

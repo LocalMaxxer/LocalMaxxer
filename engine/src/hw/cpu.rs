@@ -1,5 +1,6 @@
 use crate::json::Json;
 use crate::os;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::{__cpuid, __cpuid_count};
 
 #[derive(Clone)]
@@ -24,6 +25,8 @@ impl CpuInfo {
             "avx-vnni"
         } else if self.avx2 && self.fma {
             "avx2"
+        } else if cfg!(target_arch = "aarch64") {
+            "neon"
         } else {
             "scalar"
         }
@@ -60,11 +63,29 @@ impl CpuInfo {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn regs_to_string(regs: &[u32]) -> String {
     let bytes: Vec<u8> = regs.iter().flat_map(|r| r.to_le_bytes()).collect();
     String::from_utf8_lossy(&bytes).trim_matches(char::from(0)).trim().to_string()
 }
 
+#[cfg(target_arch = "aarch64")]
+pub fn probe() -> CpuInfo {
+    CpuInfo {
+        vendor: if cfg!(target_os = "macos") { "Apple".into() } else { "ARM".into() },
+        brand: os::cpu_brand().unwrap_or_else(|| "Unknown CPU".into()),
+        topo: os::cpu_topology().unwrap_or_default(),
+        avx2: false,
+        fma: false,
+        f16c: false,
+        avx512f: false,
+        avx512bw: false,
+        avx512vnni: false,
+        avx_vnni: false,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[allow(unused_unsafe)]
 pub fn probe() -> CpuInfo {
     let (vendor, brand, leaf7_1_eax, leaf7_ecx) = unsafe {

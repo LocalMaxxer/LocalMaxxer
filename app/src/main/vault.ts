@@ -10,10 +10,11 @@ interface LockFile {
   fails: number;
 }
 
-export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean };
+export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean; unsaved?: boolean };
 
 const MAX_FAILS = 3;
-const MARKER = path.join(os.tmpdir(), 'localmaxxer-panic.json');
+const MARKER = process.platform === 'linux' ? path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'localmaxxer-panic.json') : process.platform === 'darwin' ? path.join(os.homedir(), 'Library', 'Application Support', 'localmaxxer-panic.json') : path.join(os.tmpdir(), 'localmaxxer-panic.json');
+const MAX_WIPES = 3;
 
 function derive(pin: string, salt: Buffer): Buffer {
   return crypto.scryptSync(pin, salt, 32, { N: 1 << 15, r: 8, p: 1, maxmem: 96 * 1024 * 1024 });
@@ -149,9 +150,10 @@ export class Vault {
     return true;
   }
 
-  disable(pin: string, files: string[] = []): UnlockResult {
+  disable(pin: string, files: string[] = [], keep: (data: Record<string, unknown>) => boolean = () => true): UnlockResult {
     const r = this.unlock(pin);
     if (!r.ok) return r;
+    if (!keep(r.data)) return { ok: false, left: MAX_FAILS, wipe: false, unsaved: true };
     this.reseal(files, false);
     fs.rmSync(this.lockPath, { force: true });
     fs.rmSync(this.vaultPath, { force: true });
@@ -164,29 +166,90 @@ export class Vault {
   }
 }
 
-export function scheduleWipe(targets: string[]): void {
-  fs.writeFileSync(MARKER, JSON.stringify({ targets, at: Date.now() }));
+export interface WipeJob {
+  keep?: string[];
+  trees: string[];
+  files: string[];
+  empty: string[];
+}
+
+function ownTree(t: string): boolean {
+  if (!path.isAbsolute(t)) return false;
+  const dir = path.resolve(t);
+  const home = path.resolve(os.homedir());
+  const holds = (p: string) => p === dir || p.startsWith(dir.endsWith(path.sep) ? dir : dir + path.sep);
+  if (holds(home) || holds(path.resolve(os.tmpdir())) || holds(process.execPath)) return false;
+  if (process.env.LMX_PROFILE && path.resolve(process.env.LMX_PROFILE) === dir) return true;
+  return dir.split(path.sep).some((x) => x.toLowerCase() === 'localmaxxer');
+}
+
+function readWipe(): (WipeJob & { tries: number }) | null {
+  try {
+    const m = JSON.parse(fs.readFileSync(MARKER, 'utf8')) as Partial<WipeJob> & { v?: number; tries?: number };
+    if (m.v !== 2) return null;
+    const list = (x: unknown) => (Array.isArray(x) ? x.filter((p): p is string => typeof p === 'string' && path.isAbsolute(p)) : []);
+    return { trees: list(m.trees), files: list(m.files), empty: list(m.empty), keep: list(m.keep), tries: Number(m.tries) || 0 };
+  } catch {
+    return null;
+  }
+}
+
+function writeWipe(job: WipeJob, tries: number): void {
+  fs.mkdirSync(path.dirname(MARKER), { recursive: true });
+  fs.writeFileSync(MARKER, JSON.stringify({ v: 2, ...job, tries }), { mode: 0o600 });
+}
+
+function erase(job: WipeJob): WipeJob {
+  const left: WipeJob = { trees: [], files: [], empty: [], keep: job.keep };
+  for (const f of job.files) {
+    try {
+      fs.rmSync(f, { force: true });
+    } catch {
+      left.files.push(f);
+    }
+  }
+  for (const d of job.empty) {
+    try {
+      fs.rmdirSync(d);
+    } catch {
+    }
+  }
+  if (left.files.length) left.empty = job.empty;
+  for (const t of job.trees) {
+    if (!ownTree(t)) continue;
+    try {
+      const kept = (job.keep ?? []).filter((k) => path.dirname(k) === path.resolve(t) && fs.existsSync(k));
+      const gone = kept.length ? fs.readdirSync(t).map((n) => path.join(t, n)).filter((p) => !kept.includes(p)) : [t];
+      for (const g of gone) fs.rmSync(g, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
+    } catch {
+      left.trees.push(t);
+    }
+  }
+  return left;
+}
+
+export function scheduleWipe(job: WipeJob): void {
+  writeWipe(job, 0);
+}
+
+export function wipeNow(): boolean {
+  const job = readWipe();
+  if (!job) return true;
+  const left = erase(job);
+  return !left.trees.length && !left.files.length;
 }
 
 export function runPendingWipe(): void {
-  let m: { targets?: string[] };
+  const job = readWipe();
   try {
-    m = JSON.parse(fs.readFileSync(MARKER, 'utf8'));
-  } catch {
-    return;
-  }
-  const left: string[] = [];
-  for (const t of m.targets ?? []) {
-    if (typeof t !== 'string' || t.length < 8) continue;
-    try {
-      fs.rmSync(t, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 });
-    } catch {
-      left.push(t);
+    if (job) {
+      const left = erase(job);
+      if ((left.trees.length || left.files.length) && job.tries + 1 < MAX_WIPES) {
+        writeWipe(left, job.tries + 1);
+        return;
+      }
     }
-  }
-  try {
-    if (left.length) fs.writeFileSync(MARKER, JSON.stringify({ targets: left, at: Date.now() }));
-    else fs.rmSync(MARKER, { force: true });
+    fs.rmSync(MARKER, { force: true });
   } catch {
   }
 }

@@ -43,6 +43,7 @@ pub struct Drafter {
     pub s: HashMap<&'static str, Buf>,
     pub ring_k: Vec<u64>,
     pub ring_v: Vec<u64>,
+    pub ring_b: Vec<vk::Buffer>,
     pub host: (u64, vk::Buffer, *mut u8),
     pub rb: (u64, vk::Buffer, *mut u8),
     pub dv: usize,
@@ -188,13 +189,17 @@ impl Drafter {
         }
         let mut ring_k = Vec::new();
         let mut ring_v = Vec::new();
+        let mut ring_b = Vec::new();
         for _ in 0..cfg.layers {
-            ring_k.push(g.buffer((RING * nkv * hd * 4) as u64)?.0);
-            ring_v.push(g.buffer((RING * nkv * hd * 4) as u64)?.0);
+            for ring in [&mut ring_k, &mut ring_v] {
+                let (a, b) = g.buffer((RING * nkv * hd * 4) as u64)?;
+                ring.push(a);
+                ring_b.push(b);
+            }
         }
         let host = g.host_buffer(((8 * h + MAX_ROWS * hd) * 4) as u64)?;
         let rb = g.readback_buffer(((8 * dv + 8 * cfg.rank) * 4) as u64)?;
-        Ok(Drafter { map, cfg, w, v, pred, succ, s, ring_k, ring_v, host, rb, dv, mask_emb, sel, conv })
+        Ok(Drafter { map, cfg, w, v, pred, succ, s, ring_k, ring_v, ring_b, host, rb, dv, mask_emb, sel, conv })
     }
 
     pub fn rope_rows(&self, pos0: usize, n: usize) -> Vec<f32> {
@@ -216,6 +221,21 @@ impl Drafter {
         let b = self.map.bytes();
         let i = off + (id as usize * self.cfg.rank + r) * 2;
         f32::from_bits((u16::from_le_bytes([b[i], b[i + 1]]) as u32) << 16)
+    }
+
+    pub fn sure(&self, anchor: u32, cands: &[Vec<(u32, f32)>], hp: &[f32], said: &[u32]) -> Vec<f32> {
+        let rank = if self.sel { self.cfg.rank } else { 0 };
+        let mut prev = anchor;
+        let mut out = Vec::with_capacity(said.len());
+        for (e, cs) in cands.iter().enumerate().take(said.len()) {
+            let pv: Vec<f32> = (0..rank).map(|r| self.code(self.pred, prev, r) * hp[e * rank + r]).collect();
+            let sc: Vec<f32> = cs.iter().map(|&(id, u)| u + (0..rank).map(|r| pv[r] * self.code(self.succ, id, r)).sum::<f32>()).collect();
+            let mx = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let all: f32 = sc.iter().map(|s| (s - mx).exp()).sum();
+            out.push(cs.iter().position(|c| c.0 == said[e]).map(|i| (sc[i] - mx).exp() / all).unwrap_or(0.0));
+            prev = said[e];
+        }
+        out
     }
 
     pub fn walk_sample(&self, anchor: u32, cands: &[Vec<(u32, f32)>], hp: &[f32], temp: f32, top_p: f32, rng: &mut u64) -> (Vec<u32>, Vec<Vec<(u32, f32)>>) {

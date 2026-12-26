@@ -1,0 +1,54 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 h;
+    F32 kv;
+    F32 w;
+} p;
+
+shared float red[64];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t += red[i];
+    barrier();
+    return t;
+}
+
+void main() {
+    uint c = gl_WorkGroupID.x & 3u;
+    uint t = gl_WorkGroupID.x >> 2;
+    uint id = gl_LocalInvocationID.x;
+    uint hb = t * 20480u + c * 5120u;
+    uint kb = t * 25600u + c * 5120u;
+    uint vb = t * 25600u + 20480u;
+    float s = 0.0;
+    float a = 0.0;
+    float b = 0.0;
+    for (uint i = id; i < 5120u; i += 256u) {
+        float h = p.h.v[hb + i];
+        float k = p.kv.v[kb + i];
+        s += h * k * p.w.v[c * 5120u + i];
+        a += h * h;
+        b += k * k;
+    }
+    s = wg_sum(s);
+    a = wg_sum(a);
+    b = wg_sum(b);
+    float d = s * inversesqrt(a / 5120.0 + 1e-20) * inversesqrt(b / 5120.0 + 1e-20) / sqrt(5120.0);
+    float q = sqrt(max(abs(d), 1e-6));
+    float g = 1.0 / (1.0 + exp(d < 0.0 ? q : -q));
+    for (uint i = id; i < 5120u; i += 256u) p.h.v[hb + i] += g * p.kv.v[vb + i];
+}

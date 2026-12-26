@@ -1,0 +1,31 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile coherent buffer Mail { uint v[]; };
+
+layout(push_constant) uniform P {
+    Mail mail;
+    Mail doom;
+    uint seq;
+    uint trip;
+    uint most;
+    uint total;
+} p;
+
+void main() {
+    if (p.doom.v[0] == p.trip) return;
+    uint spent = p.doom.v[2] == p.trip ? p.doom.v[1] : 0u;
+    uint lim = spent < p.total ? min(p.most, p.total - spent) : 0u;
+    uint i = 0u;
+    for (; i < lim; i++) {
+        if (p.mail.v[0] == p.seq) break;
+    }
+    memoryBarrierBuffer();
+    if (i >= lim) {
+        p.doom.v[0] = p.trip;
+        return;
+    }
+    p.doom.v[1] = spent + i;
+    p.doom.v[2] = p.trip;
+}

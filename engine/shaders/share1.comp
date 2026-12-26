@@ -1,0 +1,66 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 tab;
+    U32 o;
+    uint n_tok;
+    uint nu;
+    uint stride;
+} p;
+
+const uint NONE = 0xFFFFFFFFu;
+
+shared uint ex[64];
+shared uint first[64];
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint t = i / p.nu;
+    uint k = i % p.nu;
+    bool live = t < p.n_tok && k < p.tab.v[t * p.stride];
+    uint tb = t * p.stride + 8u + k * 8u;
+    ex[i] = live ? p.tab.v[tb + 6u] : NONE;
+    barrier();
+    uint f = i;
+    if (live) {
+        for (uint j = 0u; j < i; j++) {
+            if (ex[j] == ex[i]) {
+                f = j;
+                break;
+            }
+        }
+    }
+    first[i] = live ? f : NONE;
+    barrier();
+    uint item = 0u;
+    uint at = 0u;
+    uint many = 0u;
+    uint mine = 0u;
+    uint total = 0u;
+    for (uint j = 0u; j < 64u; j++) {
+        uint fj = first[j];
+        if (fj == NONE) continue;
+        if (fj == j) total++;
+        if (!live) continue;
+        if (fj == j && j < f) item++;
+        if (fj < f) at++;
+        if (fj == f) {
+            if (j < i) mine++;
+            many++;
+        }
+    }
+    p.o.v[640u + i] = live ? at + mine : NONE;
+    if (i >= total) p.o.v[i * 8u + 7u] = 0u;
+    if (!live) return;
+    p.o.v[512u + at + mine] = t;
+    p.o.v[576u + at + mine] = p.tab.v[tb + 7u];
+    if (f != i) return;
+    for (uint q = 0u; q < 6u; q++) p.o.v[item * 8u + q] = p.tab.v[tb + q];
+    p.o.v[item * 8u + 6u] = at;
+    p.o.v[item * 8u + 7u] = many | (ex[i] << 16);
+}

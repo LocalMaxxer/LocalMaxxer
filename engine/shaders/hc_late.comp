@@ -1,0 +1,42 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 x;
+    F32 c;
+    F32 y;
+    F32 keep;
+    Mail late;
+    uint h;
+    uint s;
+    uint c_off;
+    float c_div;
+    uint n_tok;
+    uint c_stride;
+    uint put;
+    uint got;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.h * p.n_tok) return;
+    uint t = i / p.h;
+    uint j = i % p.h;
+    float y = p.y.v[i];
+    bool land = p.got != 0xFFFFFFFFu && ((p.late.v[1] >> t) & 1u) != 0u;
+    float e = land ? uintBitsToFloat(p.late.v[64u + i]) : 0.0;
+    uint xb = t * p.h * p.s + j;
+    for (uint st = 0u; st < p.s; st++) {
+        float c = 2.0 / (1.0 + exp(-p.c.v[t * p.c_stride + p.c_off + st] / p.c_div));
+        float add = c * y;
+        if (land) add += p.keep.v[p.got + t * p.s + st] * e;
+        p.x.v[xb + st * p.h] += add;
+        if (j == 0u && p.put != 0xFFFFFFFFu) p.keep.v[p.put + t * p.s + st] = c;
+    }
+}

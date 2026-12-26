@@ -29,7 +29,7 @@ const MAX_DISK_SHARE: f64 = 0.06;
 
 impl Budget {
     pub fn from(hw: &HwReport, bench: Option<&BenchReport>) -> Budget {
-        let gpu = hw.primary_gpu().filter(|g| g.discrete);
+        let gpu = hw.compute_gpu();
         let usable_vram_gib = gpu.map(|g| g.usable_vram_bytes() as f64 / GIB).unwrap_or(0.0);
         let cpu_only = gpu.is_none() || usable_vram_gib < 2.5;
         let ram_total_gib = hw.ram.total_bytes as f64 / GIB;
@@ -103,7 +103,42 @@ pub fn plan_model(m: &ModelSpec, pack: &Pack, b: &Budget) -> Option<Plan> {
     estimate(m, pack.hot_bpw, pack.cold_bpw, pack.body_bpw, download_gb, (pack.id, pack.label, pack.note, pack.rank), b)
 }
 
+fn deep_plan(v: &catalog::Variant, b: &Budget) -> Option<Plan> {
+    let vram = (b.usable_vram_gib * GIB) as u64;
+    if cfg!(target_os = "macos") || b.cpu_only || !crate::deepseek::fits(vram) || b.ram_total_gib < 13.0 {
+        return None;
+    }
+    let ram = (b.ram_total_gib * 0.75 - 4.5).clamp(1.5, 110.0);
+    let cache = (b.usable_vram_gib - 5.9).max(0.0);
+    let share = ((ram + cache) / 107.0).min(1.0);
+    let high = DEEP_TOK_S.iter().rev().find(|t| ram + cache >= t.0).map(|t| t.1).unwrap_or(DEEP_TOK_S[0].1);
+    Some(Plan {
+        pack_id: v.id,
+        pack_label: v.label,
+        pack_note: v.note,
+        pack_rank: 3,
+        mode: "disk-assisted",
+        vram_cache_gib: cache,
+        experts_resident: (cache * GIB / 7.6e6) as u32,
+        residency: (cache / 107.0).min(1.0),
+        hit_rate: share,
+        ram_needed_gib: ram + 1.2,
+        vram_needed_gib: b.usable_vram_gib,
+        download_gb: v.download_gb,
+        tok_s_low: high * 0.6,
+        tok_s_high: high,
+        tok_s_ceiling: high,
+        prefill_8k_s: 8192.0 / DEEP_READ_TOK_S,
+    })
+}
+
+const DEEP_TOK_S: [(f64, f64); 2] = [(0.0, 22.0), (12.0, 24.0)];
+const DEEP_READ_TOK_S: f64 = 15.0;
+
 pub fn plan_variant(m: &ModelSpec, v: &catalog::Variant, b: &Budget) -> Option<Plan> {
+    if m.arch == crate::deepseek::ARCH {
+        return deep_plan(v, b);
+    }
     estimate(m, v.expert_bpw, v.expert_bpw, v.body_bpw, v.download_gb, (v.id, v.label, v.note, 3), b)
 }
 
@@ -206,6 +241,9 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
 }
 
 pub fn context_max(m: &ModelSpec, p: Option<&Plan>, b: &Budget) -> u32 {
+    if m.arch == crate::deepseek::ARCH {
+        return crate::deepseek::most_context((b.usable_vram_gib * GIB) as u64) as u32;
+    }
     let per_token = m.kv_kb_per_token * 1024.0;
     let room = match p {
         Some(p) if !b.cpu_only => (b.usable_vram_gib - (p.vram_needed_gib - p.vram_cache_gib) - 1.0).max(0.0) * GIB,
@@ -246,7 +284,7 @@ pub struct Tier {
 }
 
 pub fn tier(hw: &HwReport, b: &Budget) -> Tier {
-    let vram = hw.primary_gpu().filter(|g| g.discrete).map(|g| g.vram_bytes as f64 / GIB).unwrap_or(0.0);
+    let vram = hw.compute_gpu().map(|g| g.vram_bytes as f64 / GIB).unwrap_or(0.0);
     let gpu_class = if b.cpu_only {
         "cpu"
     } else if vram < 5.0 {
@@ -262,6 +300,7 @@ pub fn tier(hw: &HwReport, b: &Budget) -> Tier {
     };
     let ram = (hw.ram.installed_bytes as f64 / GIB).round();
     let headline = match gpu_class {
+        _ if cfg!(target_os = "macos") => format!("{} · {ram:.0}GB unified memory", hw.cpu.brand),
         "cpu" => format!("CPU-only PC · {ram:.0}GB RAM"),
         c => format!("{} GPU · {ram:.0}GB RAM", c.to_uppercase()),
     };
@@ -354,10 +393,10 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                 .set("aa_index", m.aa_index)
                 .set("available_in", m.phase)
                 .set("mtp", m.has_mtp)
-                .set("turbo", crate::runtime::drafter_dir(m.id).is_some())
+                .set("turbo", m.arch == crate::deepseek::ARCH || crate::runtime::drafter_dir(m.id).is_some())
                 .set("arch", m.arch)
-                .set("runs", crate::model::SUPPORTED.contains(&m.arch))
-            .set("tools", matches!(m.arch, "qwen4exp" | "qwen35moe" | "qwen3moe" | "lfm2moe"))
+                .set("runs", m.arch == crate::deepseek::ARCH || crate::model::SUPPORTED.contains(&m.arch))
+            .set("tools", matches!(m.arch, "qwen4exp" | "qwen35moe" | "qwen3moe" | "lfm2moe" | "deepseek41"))
                 .set("fits", p.is_some())
                 .set("best", Some(m.id) == best)
                 .set("fastest", Some(m.id) == fastest);
@@ -373,7 +412,7 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                         .set("id", v.id)
                         .set("label", v.label)
                         .set("download_gb", v.download_gb)
-                        .set("fits", p.as_ref().map(|p| p.mode != "disk-assisted").unwrap_or(false))
+                        .set("fits", p.as_ref().map(|p| p.mode != "disk-assisted" || m.arch == crate::deepseek::ARCH).unwrap_or(false))
                         .set("tok_s", p.as_ref().map(|p| p.tok_s_high))
                 })
                 .collect();

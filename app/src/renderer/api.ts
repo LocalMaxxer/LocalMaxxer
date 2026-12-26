@@ -20,9 +20,25 @@ export interface LockState {
   max: number;
 }
 
-export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean };
+export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean; unsaved?: boolean };
+
+export interface Skill {
+  id: string;
+  name: string;
+  description: string;
+  tokens: number;
+  file: string;
+  dir: string;
+  extras: number;
+  added: number;
+}
 
 export interface LmxBridge {
+  skills(): Promise<Skill[] | null>;
+  skillPick(): Promise<string[] | null>;
+  skillImport(path: string): Promise<{ skill?: Skill; error?: string } | null>;
+  skillTexts(ids: string[]): Promise<(Skill & { text: string })[] | null>;
+  skillRemove(id: string): Promise<boolean>;
   platform: string;
   demo: boolean;
   onboard: boolean;
@@ -36,6 +52,7 @@ export interface LmxBridge {
   reveal(model: string, variant: string): Promise<boolean>;
   setTheme(colors: { bar: string; symbols: string; back: string }): Promise<boolean>;
   copy(text: string): Promise<boolean>;
+  openLink(url: string): Promise<boolean>;
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
@@ -49,6 +66,10 @@ export interface LmxBridge {
   unlock(pin: string): Promise<UnlockResult>;
   lockEnable(pin: string, data: Record<string, unknown>, plain: Record<string, string>): Promise<boolean>;
   lsRestore(): Promise<Record<string, string> | null>;
+  version(): Promise<string | null>;
+  bookLoad(): Promise<string | null>;
+  bookSave(text: string): Promise<boolean>;
+  bookSaveNow(text: string): boolean;
   lockDisable(pin: string): Promise<UnlockResult>;
   vaultSave(data: Record<string, unknown>): Promise<boolean>;
   lockNow(): Promise<boolean>;
@@ -84,7 +105,7 @@ export interface AgentSettings {
   workspace: string;
 }
 
-export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'paused' | 'done' | 'error';
+export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'preparing' | 'paused' | 'done' | 'error';
 
 export interface DlState {
   model: string;
@@ -92,11 +113,14 @@ export interface DlState {
   label: string;
   note: string;
   status: DlStatus;
+  wait?: string | null;
+  room?: { need: number; free: number } | null;
   done: number;
   total: number;
   speed: number;
   error: string | null;
   dir: string;
+  drafter?: boolean;
 }
 
 declare global {
@@ -128,6 +152,7 @@ export interface HwReport {
     logical_processors: number;
     perf_cores: number;
     efficiency_cores: number;
+    l2_mb: number;
     l3_mb: number;
     kernel_path: string;
     isa: Record<string, boolean>;

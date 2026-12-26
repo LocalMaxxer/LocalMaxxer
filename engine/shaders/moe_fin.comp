@@ -18,6 +18,8 @@ layout(push_constant) uniform P {
     uint n_tok;
     uint tab_stride;
     uint mail_stride;
+    uint nu;
+    U32 tp;
 } p;
 
 void main() {
@@ -26,7 +28,12 @@ void main() {
     uint t = i / p.h;
     uint j = i % p.h;
     float acc = p.sh.v[i] / (1.0 + exp(-p.sg.v[t]));
-    if (p.tab.v[t * p.tab_stride] > 0u) acc += p.yh.v[i];
+    if (p.nu != 0u) {
+        for (uint k = 0u; k < p.nu; k++) {
+            uint at = p.tp.v[t * p.nu + k];
+            if (at != 0xFFFFFFFFu) acc += p.yh.v[at * p.h + j];
+        }
+    } else if (p.tab.v[t * p.tab_stride] > 0u) acc += p.yh.v[i];
     if (p.tab.v[t * p.tab_stride + 1u] > 0u) acc += p.routed.v[t * p.mail_stride + j];
     p.y.v[i] = acc;
 }
