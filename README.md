@@ -419,6 +419,14 @@ Everything runs on your computer. There's no account, no subscription, and no cl
 <tr><td><b>Look</b></td><td>Dark and light, a sidebar that folds away, and a side panel with Tasks, Terminal, Browser and Context</td></tr>
 </table>
 
+## Run Other GGUF Models
+
+Open **Settings → Models** and click **Hugging Face**. Search by name, paste a model link or enter `owner/repo`. Pick a version to see its size and download it. LocalMaxxer checks the files against the hashes on Hugging Face. For a model already on your drive, click **Open GGUF** and choose the first file if it's split into parts. Removing it from the list keeps the files on your drive.
+
+Extra models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases). Install it once and click **Choose llama-server** to select `llama-server.exe` on Windows or `llama-server` on Mac and Linux. You can skip this step if it's already on your PATH. Click **Use in chat** to start. You can try the Muse Glimmer 1.5 and Qwen 4 Uncensored repositories in the search window.
+
+Use a text chat GGUF supported by your version of llama.cpp. The built-in models keep using the LocalMaxxer engine. Tools, PC Maxxer and video generation stay with the built-in models that support them.
+
 ## The Right Model, Picked For You
 
 <p align="center"><img src="assets/screens/onboarding-scan.png" width="100%" alt="LocalMaxxer measuring the processor, memory and graphics card on first launch"></p>
@@ -534,7 +542,7 @@ Yes. LocalMaxxer is **free and open source**. There's no account, no subscriptio
 
 ### Does LocalMaxxer Send My Data Anywhere?
 No. Chats, files and jobs stay on your computer. LocalMaxxer only goes online in four cases:
-- downloading a model;
+- searching Hugging Face or downloading a model;
 - checking for updates when you click the button;
 - using web tools you've turned on;
 - loading anything a page you build pulls from the web.
