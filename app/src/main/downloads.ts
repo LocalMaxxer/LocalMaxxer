@@ -204,6 +204,8 @@ const total = (v: VariantSpec) => v.files.reduce((s, f) => s + f.bytes, 0);
 const nameOf = (f: FileSpec) => path.basename(f.path);
 const ENDS = ['', '.sums', '.sha', '.part', '.part.sums', '.part.sha'];
 const MADE = /^(?:start-[0-9a-f]+\.(?:bin|new|tmp)|expert-usage\.(?:bin|tmp|new)|opening\.(?:bin|new|tmp))$/;
+const folderName = (s: string) => typeof s === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(s);
+const directory = (p: string) => fsp.lstat(p).then((s) => s.isDirectory()).catch(() => false);
 
 function ownManifest(raw: string): Manifest | null {
   try {
@@ -273,7 +275,7 @@ export class Downloads extends EventEmitter {
     if (this.extra) return this.extra;
     try {
       const raw = JSON.parse(fs.readFileSync(this.catalogFile(), 'utf8')) as VariantSpec[];
-      this.extra = Array.isArray(raw) ? raw.filter((v) => v && typeof v.model === 'string' && typeof v.id === 'string' && Array.isArray(v.files)) : [];
+      this.extra = Array.isArray(raw) ? raw.filter((v) => v && folderName(v.model) && folderName(v.id) && folderName(v.dir) && Array.isArray(v.files) && v.files.length && v.files.every((f) => typeof f?.path === 'string' && /\.gguf$/i.test(f.path))) : [];
     } catch {
       this.extra = [];
     }
@@ -293,7 +295,7 @@ export class Downloads extends EventEmitter {
   }
 
   register(v: VariantSpec): void {
-    if (!/^[A-Za-z0-9._-]+$/.test(v.model) || !/^[A-Za-z0-9._-]+$/.test(v.id) || !/^[A-Za-z0-9._-]+$/.test(v.dir)) throw new Error('bad variant name');
+    if (!folderName(v.model) || !folderName(v.id) || !folderName(v.dir)) throw new Error('bad variant name');
     if (VARIANTS.some((x) => x.model === v.model && x.id === v.id)) return;
     const list = this.extras();
     const i = list.findIndex((x) => x.model === v.model && x.id === v.id);
@@ -312,34 +314,22 @@ export class Downloads extends EventEmitter {
   }
 
   private async traces(dir: string, names: string[]): Promise<{ files: string[]; empty: string[] }> {
+    if (!(await directory(path.dirname(dir))) || !(await directory(dir))) return { files: [], empty: [] };
     const files = new Set<string>();
     for (const n of names) for (const end of ENDS) files.add(path.join(dir, n + end));
     if (ownManifest(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8').catch(() => ''))) for (const n of ['manifest.json', 'manifest.json.tmp', 'manifest.json.new']) files.add(path.join(dir, n));
     for (const n of await fsp.readdir(dir).catch(() => [] as string[])) if (MADE.test(n)) files.add(path.join(dir, n));
     const pack = path.join(dir, 'dense');
-    const packed = names.includes('drafter.bin') ? await fsp.readdir(pack).catch(() => [] as string[]) : [];
-    for (const n of packed) files.add(path.join(pack, n));
+    const packed = names.includes('drafter.bin') && await directory(pack) ? await fsp.readdir(pack).catch(() => [] as string[]) : [];
+    for (const n of packed) if (/^(output|blk\.\d+\.\w+)\.weight$/.test(n)) files.add(path.join(pack, n));
     return { files: [...files], empty: [...(packed.length ? [pack] : []), dir, path.dirname(dir)] };
   }
 
   async ownFiles(root: string = this.root()): Promise<{ files: string[]; empty: string[] }> {
-    const dirs = new Map<string, Set<string>>();
-    const add = (dir: string, names: string[]) => {
-      const had = dirs.get(dir) ?? new Set<string>();
-      for (const n of names) had.add(n);
-      dirs.set(dir, had);
-    };
-    for (const v of this.all()) add(path.join(root, v.model, v.dir), v.files.map(nameOf));
-    const folders = async (p: string) => (await fsp.readdir(p, { withFileTypes: true }).catch(() => [] as fs.Dirent[])).filter((d) => d.isDirectory()).map((d) => path.join(p, d.name));
-    for (const model of await folders(root)) {
-      for (const dir of await folders(model)) {
-        const m = ownManifest(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8').catch(() => ''));
-        if (m) add(dir, m.files.map((f) => f.file).filter((n) => typeof n === 'string' && n !== '..' && n !== '.' && n === path.basename(n)));
-      }
-    }
     const out = { files: [] as string[], empty: [] as string[] };
-    for (const [dir, names] of dirs) {
-      const t = await this.traces(dir, [...names]);
+    if (!(await directory(root))) return out;
+    for (const v of this.all()) {
+      const t = await this.traces(path.join(root, v.model, v.dir), v.files.map(nameOf));
       out.files.push(...t.files);
       out.empty.push(...t.empty);
     }
