@@ -78,9 +78,30 @@ const remote = new Remote({
   workspace: () => settings.agentWorkspace ?? defaultWorkspace(),
 });
 const pcOverlay = new PcOverlay(ORIGIN, (m) => {
-  if (remote.config().enabled && (m as { type?: unknown }).type === 'generate') {
-    void remote.generate(m as Record<string, unknown>);
-    return true;
+  if (remote.config().enabled) {
+    // Remote mode owns the generation — ALL overlay messages that the engine
+    // would normally handle (cancel/stop, tool decisions, answers, prime)
+    // must be routed here too, or they fall through to the engine, which
+    // does not know the remote gen id and silently drops them. That was the
+    // "Stop/Esc does nothing" bug on PC Maxxer runs.
+    const t = (m as { type?: unknown }).type;
+    if (t === 'generate') {
+      void remote.generate(m as Record<string, unknown>);
+      return true;
+    }
+    if (t === 'cancel') {
+      remote.cancel(String((m as { id?: unknown }).id ?? ''));
+      return true;
+    }
+    if (t === 'tool_decision') {
+      remote.decision(m as { id?: unknown; call?: unknown; allow?: unknown; always?: unknown });
+      return true;
+    }
+    if (t === 'tool_answer') {
+      remote.answer(m as { id?: unknown; call?: unknown; text?: unknown });
+      return true;
+    }
+    if (t === 'prime') return true;
   }
   return engine?.send(m) ?? false;
 }, engineRequest, (m) => toUI(m));

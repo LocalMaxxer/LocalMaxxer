@@ -74,6 +74,25 @@ function speakable(text: string): string {
   return t;
 }
 
+// Identity of a computer action for the loop guard: action + every target
+// field that matters. Two calls with the same signature are "the same
+// action on the same target" (the Fusion-360 open/close-menu loop case).
+function actionSig(args: Record<string, string>): string {
+  const pick = ['action', 'id', 'x', 'y', 'to_id', 'to_x', 'to_y', 'app', 'window', 'keys', 'amount'];
+  const parts: string[] = [];
+  for (const k of pick) if (args[k] !== undefined && args[k] !== '') parts.push(`${k}=${args[k]}`);
+  const txt = String(args.text ?? '');
+  if (txt) parts.push(`text=${txt.slice(0, 60)}`);
+  return parts.join('|');
+}
+
+// Human-readable form of a computer action for guard messages.
+function describeArgs(args: Record<string, string>): string {
+  const a = String(args.action ?? '?');
+  const target = args.id || args.window || args.app || (args.x !== undefined && args.y !== undefined ? `x=${args.x}, y=${args.y}` : '') || args.keys || args.text?.slice(0, 40) || '';
+  return target ? `${a} ${target}`.trim() : a;
+}
+
 interface Pending {
   resolve: (v: ToolOut) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -100,6 +119,9 @@ export class Remote {
   private gens = new Map<string, Gen>();
   private pcSessions = new Map<string, ChatMsg[]>();
   private pcLastSnapshot: string[] = [];
+  // Did the last computer action change the screen? Used by the runPc
+  // no-progress loop guard.
+  private pcLastChanged = false;
   private uia = new UiaPc();
   private tts = new Tts();
   private bgTasks = new Map<string, { command: string; buf: string; exit: number | null }>();
@@ -170,7 +192,8 @@ export class Remote {
     const g = this.gens.get(id);
     if (!g) return;
     g.cancelled = true;
-    g.abort.abort();
+    g.abort.abort(); // kills any active HTTP stream (complete() re-reads the flag)
+    this.uia.kill(); // kills an in-flight UIA helper so the loop unwinds NOW
     for (const w of [...g.toolWait.values(), ...g.decisionWait.values(), ...g.answerWait.values()]) {
       clearTimeout(w.timer);
       w.resolve(err('Stopped', 'The action was stopped.'));
@@ -276,17 +299,20 @@ export class Remote {
     let totalTokens = 0;
     let promptTokens = Math.ceil(messages.reduce((s, m) => s + m.content.length, 0) / 4);
     let firstTokAt: number | null = null;
-    // Pure LLM round-trip time only — tool/UIA waits are excluded from tok/s
-    // so agent runs report true decode speed, not wall time.
-    let decodeMs = 0;
+    // tok/s uses pure token-STREAM time (first delta -> last delta of each
+    // step). Per-step wall time also contains the server's prefill of the
+    // ever-growing context plus every tool/UIA wait — that is why agent runs
+    // reported ~9 tok/s while plain chat reported ~112.
+    let streamMs = 0;
+    let prefillMs = 0;
     const maxSteps = 40;
 
     for (let step = 0; step < maxSteps; step += 1) {
       if (gen.cancelled) break;
       this.deps.emit({ type: 'gen_start', id, prompt_tokens: promptTokens, prefilled_tokens: 0 });
-      const cStart = Date.now();
       const turn = await this.complete(gen, messages, useTools ? CHAT_TOOLS : [], step);
-      decodeMs += Date.now() - cStart;
+      streamMs += turn.streamMs;
+      prefillMs += turn.prefillMs;
       totalTokens += turn.tokens;
       if (firstTokAt === null && turn.tokens > 0) firstTokAt = Date.now();
       const assistant: ChatMsg = { role: 'assistant', content: turn.text.trim(), tool_calls: turn.calls.length ? turn.calls : undefined, reasoning: turn.reasoning.trim() || undefined };
@@ -295,6 +321,10 @@ export class Remote {
       if (gen.cancelled || turn.calls.length === 0) break;
 
       for (let k = 0; k < turn.calls.length; k += 1) {
+        if (gen.cancelled) {
+          messages.push({ role: 'tool', content: 'Not done, because the run was stopped.', tool_call_id: turn.calls[k].id, name: turn.calls[k].name });
+          continue;
+        }
         const call = turn.calls[k];
         const cid = `${id}.${step}.${k}`;
         const out = await this.runTool(gen, cid, call.name, call.args, { workspace: ws, bypass, id });
@@ -303,10 +333,11 @@ export class Remote {
       promptTokens = Math.ceil(messages.reduce((s, m) => s + m.content.length, 0) / 4);
     }
 
-    const secs = Math.max(0.001, decodeMs / 1000);
+    // Floor the denominator so a single-delta reply cannot divide by ~0.
+    const secs = Math.max(0.05, streamMs / 1000);
     this.deps.emit({
       type: 'done', id, cancelled: gen.cancelled,
-      stats: { tokens: totalTokens, tok_s: Math.round((totalTokens / secs) * 10) / 10, context_used: promptTokens + totalTokens, prompt_tokens: promptTokens },
+      stats: { tokens: totalTokens, tok_s: Math.round((totalTokens / secs) * 10) / 10, context_used: promptTokens + totalTokens, prompt_tokens: promptTokens, prefill_ms: prefillMs, decode_ms: streamMs },
     });
   }
 
@@ -339,17 +370,32 @@ export class Remote {
     let totalTokens = 0;
     let firstTokAt: number | null = null;
     let lastText = '';
-    // Pure LLM round-trip time only — the ~0.5-1 s PowerShell UIA startup per
-    // computer action (and every other tool wait) must NOT count against tok/s.
-    let decodeMs = 0;
+    // tok/s uses pure token-STREAM time (first delta -> last delta of each
+    // step). Per-step wall time also contains the server's prefill of the
+    // ever-growing session plus the ~0.5-1 s PowerShell UIA startup per
+    // computer action — that is why agent runs reported ~9 tok/s.
+    let streamMs = 0;
+    let prefillMs = 0;
+    // Loop guards (v1 safety net until v2 native UIA + vision):
+    //  - the exact same computer action+target repeating (Fusion 360 case:
+    //    open/close the side menu over and over with no progress);
+    //  - consecutive computer actions that change nothing on screen;
+    //  - a total action cap.
+    const seenSigs = new Map<string, number>();
+    let lastSig = '';
+    let sameCount = 0;
+    let unchanged = 0;
+    let actions = 0;
+    let guardNote = '';
+    let guardHit = false;
     const maxSteps = 80;
 
     for (let step = 0; step < maxSteps; step += 1) {
       if (gen.cancelled) break;
       this.deps.emit({ type: 'gen_start', id, prompt_tokens: Math.ceil(session.reduce((s, m) => s + m.content.length, 0) / 4), prefilled_tokens: 0 });
-      const cStart = Date.now();
       const turn = await this.complete(gen, session, PC_TOOLS, step);
-      decodeMs += Date.now() - cStart;
+      streamMs += turn.streamMs;
+      prefillMs += turn.prefillMs;
       totalTokens += turn.tokens;
       if (firstTokAt === null && turn.tokens > 0) firstTokAt = Date.now();
       const assistant: ChatMsg = { role: 'assistant', content: turn.text.trim(), tool_calls: turn.calls.length ? turn.calls : undefined };
@@ -367,9 +413,35 @@ export class Remote {
           continue;
         }
         if (call.name === 'computer') {
+          if (gen.cancelled) {
+            session.push({ role: 'tool', content: 'Not done, because the run was stopped.', tool_call_id: call.id, name: call.name });
+            broke = true;
+            continue;
+          }
+          actions += 1;
+          const sig = actionSig(call.args);
+          sameCount = sig === lastSig ? sameCount + 1 : 1;
+          lastSig = sig;
+          seenSigs.set(sig, (seenSigs.get(sig) ?? 0) + 1);
           const out = await this.runComputer(gen, cid, call.args);
           session.push({ role: 'tool', content: out.model, tool_call_id: call.id, name: call.name });
           if (!out.ok) broke = true;
+          unchanged = this.pcLastChanged ? 0 : unchanged + 1;
+          const seen = seenSigs.get(sig) ?? 1;
+          if (sameCount >= 3) guardNote = `the exact same PC action was repeated ${sameCount} times without progress: ${describeArgs(call.args)}`;
+          else if (seen >= 3 && actions >= 6) guardNote = `"${describeArgs(call.args)}" has now been tried ${seen} times in this run without the task completing`;
+          else if (unchanged >= 12) guardNote = `${unchanged} consecutive PC actions produced no visible change on screen`;
+          else if (actions >= 60) guardNote = `the run reached its ${actions}-action safety cap`;
+          if (guardNote) {
+            guardHit = true;
+            // Give the remaining calls of this turn a tool result so the
+            // session stays valid, then leave the loops.
+            for (let j = k + 1; j < turn.calls.length; j += 1) {
+              session.push({ role: 'tool', content: 'Not done, because the loop guard stopped the run.', tool_call_id: turn.calls[j].id, name: turn.calls[j].name });
+            }
+            broke = true;
+            break;
+          }
         } else {
           const out = await this.runTool(gen, cid, call.name, call.args, { workspace: ws, bypass: true, id });
           session.push({ role: 'tool', content: out.model, tool_call_id: call.id, name: call.name });
@@ -381,12 +453,33 @@ export class Remote {
         const tail = session.slice(-40);
         this.pcSessions.set(key, [...head, ...tail]);
       }
+      if (guardHit) break;
     }
 
-    const secs = Math.max(0.001, decodeMs / 1000);
+    // Guard tripped: one final model turn explains what is blocking the task
+    // (its output streams to the user and is read aloud like any other reply).
+    if (guardHit && !gen.cancelled) {
+      session.push({
+        role: 'user',
+        content: `[LocalMaxxer loop guard — stopped automatically] ${guardNote}. Do not retry the same actions. Now explain to the user, in 1-3 short sentences, exactly what is blocking the task and what they can do next (for example: this application exposes too few UI Automation elements for precise control without vision, so a screenshot/vision step or native UIA support is needed).`,
+      });
+      const turn = await this.complete(gen, session, [], 0);
+      streamMs += turn.streamMs;
+      prefillMs += turn.prefillMs;
+      totalTokens += turn.tokens;
+      if (turn.text.trim()) {
+        lastText = turn.text;
+        const assistant: ChatMsg = { role: 'assistant', content: turn.text.trim() };
+        session.push(assistant);
+        this.deps.emit({ type: 'turn_end', id, step: maxSteps - 1, calls: 0, retry: false });
+      }
+    }
+
+    // Floor the denominator so a single-delta reply cannot divide by ~0.
+    const secs = Math.max(0.05, streamMs / 1000);
     this.deps.emit({
       type: 'done', id, cancelled: gen.cancelled,
-      stats: { tokens: totalTokens, tok_s: Math.round((totalTokens / secs) * 10) / 10, context_used: 0, prompt_tokens: 0 },
+      stats: { tokens: totalTokens, tok_s: Math.round((totalTokens / secs) * 10) / 10, context_used: 0, prompt_tokens: 0, prefill_ms: prefillMs, decode_ms: streamMs, actions },
     });
 
     // Spoken wrap-up (optional, Settings → Remote LLM): read the final
@@ -421,9 +514,11 @@ export class Remote {
       const after = r.snapshot ?? [];
       this.pcLastSnapshot = after;
       const diff = diffSnapshots(before, after);
+      this.pcLastChanged = diff.length > 0;
       const detail = r.text + (diff ? `\n\n[Screen changed]\n${diff}` : '');
       out = { ok: r.ok, title: r.ok ? 'Done' : 'Failed', detail, model: r.ok ? `${r.text}${diff ? `\n[Screen changed]\n${diff}` : ''}` : `Error: ${r.text}` };
     } catch (e) {
+      this.pcLastChanged = false;
       out = err('PC control failed', e instanceof Error ? e.message : String(e));
     }
     this.deps.emit({ type: 'tool_start', id: gen.id, call: cid });
@@ -626,7 +721,7 @@ export class Remote {
 
   // ---- OpenAI-compatible streaming call (mirrors runtime.rs token events) ----
 
-  private async complete(gen: Gen, messages: ChatMsg[], tools: unknown[], step: number): Promise<{ text: string; reasoning: string; calls: { id: string; name: string; args: Record<string, string> }[]; tokens: number }> {
+  private async complete(gen: Gen, messages: ChatMsg[], tools: unknown[], step: number): Promise<{ text: string; reasoning: string; calls: { id: string; name: string; args: Record<string, string> }[]; tokens: number; streamMs: number; prefillMs: number }> {
     const url = `${this.cfg.baseUrl}/chat/completions`;
     const body: Record<string, unknown> = {
       model: this.cfg.model,
@@ -641,12 +736,22 @@ export class Remote {
     };
     if (tools.length) body.tools = tools;
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', ...(this.cfg.apiKey ? { authorization: `Bearer ${this.cfg.apiKey}` } : {}) },
-      body: JSON.stringify(body),
-      signal: gen.abort.signal,
-    });
+    const reqStart = Date.now();
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(this.cfg.apiKey ? { authorization: `Bearer ${this.cfg.apiKey}` } : {}) },
+        body: JSON.stringify(body),
+        signal: gen.abort.signal,
+      });
+    } catch (e) {
+      // Stop/Esc landed mid-request: return the partial result so the caller
+      // loop breaks and still emits `done` (the renderer only settles on
+      // done/error — without this the UI stays "busy" forever).
+      if (gen.cancelled) return { text: '', reasoning: '', calls: [], tokens: 0, streamMs: 0, prefillMs: 0 };
+      throw e;
+    }
     if (!res.ok || !res.body) {
       const t = await res.text().catch(() => '');
       throw new Error(`The remote endpoint answered ${res.status}. ${t.slice(0, 300)}`);
@@ -671,23 +776,34 @@ export class Remote {
     const reader = res.body.getReader();
     const dec = new TextDecoder();
     let buf = '';
-    for (;;) {
-      if (gen.cancelled) { await reader.cancel().catch(() => undefined); break; }
-      const { done, value } = await reader.read();
-      if (done) break;
-      buf += dec.decode(value, { stream: true });
-      let nl: number;
-      while ((nl = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        if (!line.startsWith('data:')) continue;
-        const data = line.slice(5).trim();
-        if (data === '[DONE]') continue;
-        let j: any;
-        try { j = JSON.parse(data); } catch { continue; }
-        const ch = j?.choices?.[0];
-        const d = ch?.delta;
-        if (d?.reasoning_content) {
+    // Pure token-stream timing: first delta -> last delta. This excludes the
+    // server's prompt prefill (which dominates agent steps with big contexts)
+    // and every tool/UIA wait, so tok/s reflects real decode speed.
+    let firstDeltaAt = 0;
+    let lastDeltaAt = 0;
+    try {
+      for (;;) {
+        if (gen.cancelled) { await reader.cancel().catch(() => undefined); break; }
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl: number;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (data === '[DONE]') continue;
+          let j: any;
+          try { j = JSON.parse(data); } catch { continue; }
+          const ch = j?.choices?.[0];
+          const d = ch?.delta;
+          if (d && (d.content || d.reasoning_content || d.tool_calls)) {
+            const now = Date.now();
+            if (!firstDeltaAt) firstDeltaAt = now;
+            lastDeltaAt = now;
+          }
+          if (d?.reasoning_content) {
           if (!thinking) { flush(); thinking = true; }
           reasoning += d.reasoning_content;
           pending += d.reasoning_content;
@@ -716,7 +832,12 @@ export class Remote {
         if (ch?.finish_reason === 'tool_calls' || ch?.finish_reason === 'stop') {
           // final flush happens after the loop
         }
+        }
       }
+    } catch (e) {
+      // Stop/Esc landed mid-stream: keep the partial result. The caller
+      // loop breaks on gen.cancelled and emits done with the partial stats.
+      if (!gen.cancelled) throw e;
     }
     flush(thinking);
 
@@ -732,7 +853,9 @@ export class Remote {
         }
         return { id: c.id || `${gen.id}.${step}.${i}`, name: c.name, args };
       });
-    return { text, reasoning, calls, tokens };
+    const streamMs = firstDeltaAt && lastDeltaAt > firstDeltaAt ? lastDeltaAt - firstDeltaAt : 0;
+    const prefillMs = firstDeltaAt ? Math.max(0, firstDeltaAt - reqStart) : 0;
+    return { text, reasoning, calls, tokens, streamMs, prefillMs };
   }
 }
 

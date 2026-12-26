@@ -6,7 +6,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { app } from 'electron';
 
 export interface PcActionRequest {
@@ -409,6 +409,21 @@ $result | ConvertTo-Json -Depth 4 -Compress
 
 export class UiaPc {
   private scriptFile: string | null = null;
+  // The in-flight helper process, so cancel() can kill it immediately
+  // (a hung Fusion-360-style UIA query would otherwise occupy the agent
+  // loop until the 45 s timeout).
+  private current: ChildProcessWithoutNullStreams | null = null;
+  private currentKilled = false;
+
+  // Kill the running UIA helper (if any). The pending act()/snapshot()
+  // promise resolves right away with a "stopped" result.
+  kill(): void {
+    const c = this.current;
+    if (c && c.exitCode === null && !c.killed) {
+      this.currentKilled = true;
+      try { c.kill(); } catch { /* ignore */ }
+    }
+  }
 
   private ensureScript(): string {
     if (this.scriptFile && fs.existsSync(this.scriptFile)) return this.scriptFile;
@@ -450,6 +465,8 @@ export class UiaPc {
         return;
       }
       const child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', file], { windowsHide: true });
+      this.current = child;
+      this.currentKilled = false;
       let out = '';
       let errOut = '';
       const timer = setTimeout(() => {
@@ -460,6 +477,11 @@ export class UiaPc {
       child.stderr.on('data', (d: Buffer) => { errOut += d.toString(); });
       child.on('close', () => {
         clearTimeout(timer);
+        if (this.current === child) this.current = null;
+        if (this.currentKilled) {
+          resolve({ ok: false, text: 'Stopped: the PC action was cancelled by the user.', snapshot: [] });
+          return;
+        }
         try {
           const j = JSON.parse(out.trim() || '{}') as { ok?: boolean; text?: string; snapshot?: string[] };
           resolve({
@@ -473,6 +495,7 @@ export class UiaPc {
       });
       child.on('error', (e) => {
         clearTimeout(timer);
+        if (this.current === child) this.current = null;
         resolve({ ok: false, text: e.message });
       });
       child.stdin.write(JSON.stringify(req));

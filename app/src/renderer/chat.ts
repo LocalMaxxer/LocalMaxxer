@@ -32,6 +32,9 @@ interface Stats {
   files_changed?: number;
   lines_added?: number;
   lines_removed?: number;
+  // Remote mode: prefill vs pure decode split (tok_s = tokens / decode).
+  prefill_ms?: number;
+  decode_ms?: number;
 }
 
 interface Msg {
