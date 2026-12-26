@@ -425,11 +425,13 @@ Open **Settings → Models** and click **Hugging Face**. Search by name, paste a
 
 Extra models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases). Install it once and click **Choose llama-server** to select `llama-server.exe` on Windows or `llama-server` on Mac and Linux. You can skip this step if it's already on your PATH. Click **Use in chat** to start. You can try the Muse Glimmer 1.5 and Qwen 4 Uncensored repositories in the search window.
 
+If your build supports GPU acceleration, llama.cpp picks the GPUs automatically. Click **Choose GPUs** to see which ones it found. Give each GPU a share of the layers, or enter 0 to skip it. For example, 1 and 1 split the layers evenly. Click **Automatic** to go back to the default. The same settings apply to chat and the local API.
+
 Use a text chat GGUF supported by your version of llama.cpp. The built-in models keep using the LocalMaxxer engine. Tools, PC Maxxer and video generation stay with the built-in models that support them.
 
 ### Dory 2 and looped models
 
-Open **Settings → Models → Hugging Face** and pick [Dory 2](https://huggingface.co/Me-Daniel/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF). Start with **Q4_K_M** (2.7 GB). You need a `llama-server` built with Dory 2 support. Follow [NVIDIA's build instructions](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF#llamacpp) and use **Choose llama-server** to select it.
+Open **Settings → Models → Hugging Face** and pick [Dory 2](https://huggingface.co/Me-Daniel/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF). Start with **Q4_K_M** (2.7 GB). You need a `llama-server` built with Dory 2 support. Follow [NVIDIA's build instructions](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF#llamacpp) and use **Choose llama-server** to select it. For NVIDIA GPUs, build with `-DGGML_CUDA=ON` and check that `llama-server --list-devices` shows your cards.
 
 The [Dory 2 preset](https://www.youtube.com/watch?v=pOXjgLcSyN4) starts at 2 loops, 512 thinking tokens and a separate KV cache for each loop. A loop runs the same block of layers again for each token. Try 1 loop for speed or 4 for harder questions. You can turn thinking off independently, or raise the limit to 4,000 tokens for math. **Last loop only** saves cache memory but can hurt long document answers. On a 4 GB GPU, start with 8K context.
 
