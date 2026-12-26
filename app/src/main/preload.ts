@@ -17,6 +17,7 @@ contextBridge.exposeInMainWorld('lmx', {
   server: (cfg?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:server', cfg),
   downloads: (): Promise<unknown> => ipcRenderer.invoke('lmx:downloads'),
   llamaPath: (choose?: boolean): Promise<string | null> => ipcRenderer.invoke('lmx:llamaPath', choose),
+  loops: (model: string, variant: string, patch: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:loops', model, variant, patch),
   openGguf: (): Promise<unknown> => ipcRenderer.invoke('lmx:openGguf'),
   download: (action: string, model: string, variant: string): Promise<boolean> => ipcRenderer.invoke('lmx:download', { action, model, variant }),
   chooseModelsDir: (): Promise<unknown> => ipcRenderer.invoke('lmx:chooseModelsDir'),

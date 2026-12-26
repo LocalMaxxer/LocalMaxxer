@@ -47,6 +47,8 @@ function dialog(title: string, sub: string, list: HTMLElement, search?: HTMLElem
   document.body.append(back);
 }
 
+export const dorySetup = () => window.lmx.openLink('https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF#llamacpp');
+
 export function openHub(): void {
   if (document.querySelector('.pal-back')) return;
   const input = h('input', { class: 'pal-input', placeholder: 'Model name, owner/repo or Hugging Face link', maxlength: 120, spellcheck: 'false' });

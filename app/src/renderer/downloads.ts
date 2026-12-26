@@ -18,7 +18,10 @@ export async function initDownloads(): Promise<void> {
     if (i >= 0) items[i] = s;
     else items.push(s);
     notifyDownloads();
-    if (s.status === 'done') void window.lmx.send({ type: 'hello' });
+    if (s.status === 'done') {
+      if (s.custom) void refresh();
+      void window.lmx.send({ type: 'hello' });
+    }
   });
   await refresh();
 }

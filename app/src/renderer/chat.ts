@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, ServerConfig, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, DlState, HwReport, LoopSettings, ModelRec, Plan, ServerConfig, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -15,7 +15,7 @@ import { MediaItem, PanelTask, TaskStep, TermEntry, createPanel } from './panel.
 import { IMAGE_VARIANTS, ImageItem, ImageMode, ImageRun, SIZES, chosenImage, createImageView, imageDone, imageParts, imageReady, imageSize, mergePrompt, setImageVariant, startImageDownload, threadOf } from './images.js';
 import { iconPop } from './popover.js';
 import { Recorder, microphones, transcribe } from './voice.js';
-import { openHub } from './versions.js';
+import { dorySetup, openHub } from './versions.js';
 import { PaletteItem, openPalette } from './palette.js';
 import { notify, setNotesRight } from './notes.js';
 import { select } from './select.js';
@@ -293,7 +293,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const ctxMax = () => model()?.context_max ?? 32768;
   const VIDEO_MIN_CTX = 32768;
   const contextLen = () => {
-    const c = Math.min(store.load<number>('context', 32768), ctxMax());
+    const m = model();
+    const small = m && doryFor(m.id) && (primaryGpu(ctx.hw)?.vram_gb ?? Infinity) <= 4;
+    const c = Math.min(store.load<number>('context', small ? 8192 : 32768), ctxMax());
     return isVideoChat() ? Math.max(c, Math.min(VIDEO_MIN_CTX, ctxMax())) : c;
   };
   if (!store.load<boolean>('videoDefaults2', false)) {
@@ -339,6 +341,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const ready = variantsOf(id).filter((v) => v.status === 'done');
     return ready.find((v) => v.variant === pick)?.variant ?? ready[0]?.variant ?? null;
   };
+  const doryFor = (id: string) => variantsOf(id).find((v) => v.loops?.arch === 'dory2' && v.variant === variantOf(id));
+  const effortFor = (v?: DlState): Effort => v?.loops ? v.loops.budget ? 'high' : 'off' : effort;
   const isDeep = (id: string | undefined): boolean => /^deepseek/i.test(id ?? '');
   const deepTurbo = (): boolean => store.load<boolean>('deepTurbo', true);
   const turboOf = (id: string): boolean => !isDeep(id) || deepTurbo();
@@ -553,9 +557,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         })
       : null;
     const EFFORTS: [Effort, string, string][] = [['high', 'On', 'Thinks step by step first. Slower, smarter.'], ['off', 'Off', 'Answers right away.']];
+    const dory = m ? doryFor(m.id) : undefined;
+    const thinking = effortFor(dory) !== 'off';
     const thinkPop = iconPop({
-      icon: 'brain', tip: effort === 'off' ? 'Thinking: off' : 'Thinking: on', on: effort !== 'off', off: effort === 'off',
-      sections: () => [{ title: 'Thinking', items: EFFORTS.map(([v, label, sub]) => ({ label, sub, checked: (effort === 'off') === (v === 'off'), onClick: () => { effort = v; store.save('effort', v); store.save('thinking', v !== 'off'); renderControls(); } })) }],
+      icon: 'brain', tip: thinking ? 'Thinking: on' : 'Thinking: off', on: thinking, off: !thinking, disabled: !!dory && (!!active || loading),
+      sections: () => [{ title: 'Thinking', items: EFFORTS.map(([v, label, sub]) => ({ label, sub, checked: thinking === (v !== 'off'), onClick: () => {
+        if (dory) return void setLoops(dory, { budget: v === 'off' ? 0 : dory.loops?.budget || 512 });
+        effort = v;
+        store.save('effort', v);
+        store.save('thinking', v !== 'off');
+        renderControls();
+      } })) }],
     });
     const turboPop = isDeep(m?.id)
       ? iconPop({
@@ -1721,6 +1733,36 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return h('div', { class: 'set-row' }, h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, title), sub ? h('div', { class: 'set-sub' }, sub) : null), control);
   }
 
+  async function setLoops(v: DlState, patch: Partial<LoopSettings>) {
+    const next = await window.lmx.loops(v.model, v.variant, patch);
+    if (next) v.loops = next;
+    else toast('Wait for the model to finish before changing loops.');
+    renderControls();
+    if (view === 'models') renderModels();
+  }
+
+  function loopRows(v: DlState): HTMLElement[] {
+    const l = v.loops;
+    if (!l) return [];
+    const opts = { cls: 'sel-plain', disabled: loading || !!active };
+    const counts = Array.from({ length: l.max }, (_, i) => ({ value: String(i + 1), label: i ? `${i + 1} loops` : '1 loop' }));
+    const rows = [setRow('Loops per token', 'More passes through the same layers take longer. Changes apply on the next load.',
+      select(counts, String(l.count), (n) => void setLoops(v, { count: Number(n) }), opts))];
+    if (l.arch === 'dory2') rows.push(
+      setRow('Dory 2 thinking', 'Limit reasoning before the answer. You can also turn thinking off in chat.', select([
+        { value: '0', label: 'Off' }, { value: '512', label: '512 tokens' }, { value: '1000', label: '1,000 tokens' }, { value: '4000', label: '4,000 tokens' },
+      ], String(l.budget), (n) => void setLoops(v, { budget: Number(n) }), opts)),
+      setRow('KV cache', 'Keeping only the last loop saves memory but can reduce accuracy on long documents.', select([
+        { value: 'all', label: 'Per loop' }, { value: 'last', label: 'Last loop only' },
+      ], l.lastLoop ? 'last' : 'all', (n) => void setLoops(v, { lastLoop: n === 'last' }), opts)),
+      setRow('Dory 2 preset', 'Requires a llama-server build with Dory 2 support.', h('div', { class: 'row-acts' },
+        h('button', { class: 'link-btn', type: 'button', onclick: dorySetup }, 'Build instructions'),
+        h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: opts.disabled, onclick: () => void setLoops(v, { count: 2, budget: 512, lastLoop: false }) }, 'Restore defaults'),
+      )),
+    );
+    return rows;
+  }
+
   const serverCard = h('div', { class: 'card set-card' });
   function showServer(cfg: ServerConfig | null): void {
     if (!cfg) return;
@@ -1922,13 +1964,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => { llamaPath.textContent = await window.lmx.llamaPath(true); } }, 'Choose llama-server'),
           ),
         ),
-        ...ggufModels().flatMap((m) => variantsOf(m.id).map((v) => h('div', { class: 'card tier-row' },
-          h('div', { class: 'tier-main' },
-            h('div', { class: 'tier-name' }, h('span', null, m.name), h('span', { class: 'tier-ver' }, v.label)),
-            h('div', { class: 'tier-sub' }, v.note),
-          ),
-          rowActions(m, v.variant, true),
-        ))),
+        ...ggufModels().flatMap((m) => variantsOf(m.id).map((v) => {
+          const row = h('div', { class: v.loops ? 'set-row' : 'card tier-row' },
+            h('div', { class: 'tier-main' },
+              h('div', { class: 'tier-name' }, h('span', null, m.name), h('span', { class: 'tier-ver' }, v.label)),
+              h('div', { class: 'tier-sub' }, v.note),
+            ),
+            rowActions(m, v.variant, true),
+          );
+          return v.loops ? h('div', { class: 'card set-card' }, row, ...loopRows(v)) : row;
+        })),
         ...tiers(),
       ),
       sec('server', 'terminal', 'Local API', serverCard),
@@ -2573,7 +2618,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (opts.skill?.note) messages.unshift({ role: 'system', content: opts.skill.note });
     const used = chat.messages.some((x) => x.steps?.some((s) => s.t === 'tool' && s.name));
     return {
-      type: 'generate', id, chat: chat.id, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effort, model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
+      type: 'generate', id, chat: chat.id, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effortFor(doryFor(m.id)), model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
       think_limit: THINK[thinkLimit()], plain: !useTools, ...(opts.wrap ? { summary: true, max_tokens: 500 } : {}),
       agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: (opts.perm ?? permMode) === 'bypass', research: RESEARCH[research()], video: !!chat.video, skills: opts.skill?.dirs ?? [], used } : undefined,
     };
@@ -3832,7 +3877,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   renderAll();
   let custom = '';
   watch(appEl, () => {
-    const key = ggufModels().flatMap((m) => variantsOf(m.id).map((v) => `${m.id}/${v.variant}/${v.status}`)).join(',');
+    const key = ggufModels().flatMap((m) => variantsOf(m.id).map((v) => `${m.id}/${v.variant}/${v.status}/${v.loops?.arch}`)).join(',');
     if (custom === key) return;
     custom = key;
     renderAll();

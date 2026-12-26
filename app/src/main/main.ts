@@ -10,7 +10,7 @@ import { DocResult, readDoc, writeDoc } from './docs';
 import { DlState, Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hfModelId, hubSearch, localGguf, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
-import { Llama } from './llama';
+import { Llama, LoopSettings, loopSettings } from './llama';
 import { ApiServer, ServerConfig } from './server';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
@@ -80,6 +80,7 @@ const pcOverlay = new PcOverlay(ORIGIN, (m) => sendModel(m as Record<string, unk
 interface Settings {
   modelsDir?: string;
   llama?: string;
+  loops?: Record<string, LoopSettings>;
   server?: ServerConfig;
   local?: { model: string; file: string; context: number }[];
   agentBrowser?: 'hidden' | 'visible';
@@ -131,6 +132,23 @@ const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
 const TRUSTED = ['unsloth', 'ggml-org', 'bartowski', 'lmstudio-community', 'Qwen', 'google', 'openai', 'mradermacher'];
 const repoCache = new Map<string, { at: number; model: string; sha: string; variants: VariantSpec[]; probe: GgufProbe | null; error?: string }>();
 
+const ggufFile = (model: string, variant?: string) => settings.local?.find((x) => x.model === model && (!variant || variant === 'local'))?.file ?? downloads.gguf(model, variant);
+const loopCache = new Map<string, { mtime: number; loop?: { arch: string; max: number } }>();
+
+async function loopsFor(file: string, model: string, variant?: string): Promise<LoopSettings | undefined> {
+  try {
+    const { mtimeMs } = await fs.stat(file);
+    let hit = loopCache.get(file);
+    if (hit?.mtime !== mtimeMs) {
+      hit = { mtime: mtimeMs, loop: (await localGguf(file)).loop };
+      loopCache.set(file, hit);
+    }
+    const saved = settings.loops?.[`${model}/${variant}`];
+    if (hit.loop) return loopSettings(hit.loop, saved?.arch === hit.loop.arch ? saved : undefined);
+  } catch {
+  }
+}
+
 async function modelList(): Promise<DlState[]> {
   const items = await downloads.list();
   for (const { model, file, context } of settings.local ?? []) {
@@ -140,7 +158,10 @@ async function modelList(): Promise<DlState[]> {
       status: size ? 'done' : 'missing', done: size, total: size, speed: 0, error: null, wait: null, room: null, dir: path.dirname(file), drafter: false,
     });
   }
-  return items;
+  return Promise.all(items.map(async (v) => {
+    const file = v.custom && v.status === 'done' && ggufFile(v.model, v.variant);
+    return file ? { ...v, loops: await loopsFor(file, v.model, v.variant) } : v;
+  }));
 }
 
 async function repoInfo(repo: string, model: string) {
@@ -167,8 +188,9 @@ const agentBrowser = new AgentBrowser((s) => toUI({ type: 'browser_state', ...s 
 const vault = new Vault(() => app.getPath('userData'));
 const llama = new Llama(
   () => settings.llama ?? 'llama-server',
-  (model, variant) => settings.local?.find((x) => x.model === model)?.file ?? downloads.gguf(model, variant),
+  ggufFile,
   (m) => { if (!apiEvent(m)) toUI(m); },
+  loopsFor,
 );
 
 const pending = new Set<string>();
@@ -767,6 +789,23 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       return { dir: modelsDir(), items: await modelList() };
     });
 
+    ipcMain.handle('lmx:loops', async (e, model: unknown, variant: unknown, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof model !== 'string' || typeof variant !== 'string' || !variant || !patch || typeof patch !== 'object') return null;
+      const file = ggufFile(model, variant);
+      const current = file && await loopsFor(file, model, variant);
+      if (!current) return null;
+      const next = loopSettings(current, { ...current, ...patch });
+      if (current.count === next.count && current.budget === next.budget && current.lastLoop === next.lastLoop) return current;
+      if (llama.uses(model, variant)) {
+        if (llama.busy || llama.loading || api.busy) return null;
+        llama.stop();
+      }
+      settings.loops ??= {};
+      settings.loops[`${model}/${variant}`] = next;
+      saveSettings(settings);
+      return next;
+    });
+
     ipcMain.handle('lmx:llamaPath', async (e, choose: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return null;
       if (choose === true) {
@@ -784,10 +823,10 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       const r = await dialog.showOpenDialog(win, { title: 'Choose a GGUF model', properties: ['openFile'], filters: [{ name: 'GGUF models', extensions: ['gguf'] }] });
       if (r.canceled || !r.filePaths[0]) return null;
       try {
-        const item = await localGguf(r.filePaths[0]);
-        settings.local = [...(settings.local ?? []).filter((x) => x.model !== item.model), item];
+        const { model, file, context } = await localGguf(r.filePaths[0]);
+        settings.local = [...(settings.local ?? []).filter((x) => x.model !== model), { model, file, context }];
         saveSettings(settings);
-        return { model: item.model };
+        return { model };
       } catch (err) {
         return { error: err instanceof Error ? err.message : String(err) };
       }

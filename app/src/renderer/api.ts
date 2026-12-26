@@ -28,6 +28,14 @@ export interface ServerConfig {
   error?: string;
 }
 
+export interface LoopSettings {
+  arch: string;
+  max: number;
+  count: number;
+  lastLoop: boolean;
+  budget: number;
+}
+
 export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean; unsaved?: boolean };
 
 export interface Skill {
@@ -57,6 +65,7 @@ export interface LmxBridge {
   server(cfg?: ServerConfig): Promise<ServerConfig | null>;
   downloads(): Promise<{ dir: string; items: DlState[] } | null>;
   llamaPath(choose?: boolean): Promise<string | null>;
+  loops(model: string, variant: string, patch: Partial<LoopSettings>): Promise<LoopSettings | null>;
   openGguf(): Promise<{ model?: string; error?: string } | null>;
   download(action: 'start' | 'pause' | 'remove', model: string, variant: string): Promise<boolean>;
   chooseModelsDir(): Promise<{ dir: string; error: string | null } | null>;
@@ -122,6 +131,7 @@ export interface DlState {
   model: string;
   custom?: string;
   context?: number;
+  loops?: LoopSettings;
   variant: string;
   label: string;
   note: string;
