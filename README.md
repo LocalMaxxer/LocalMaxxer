@@ -427,7 +427,9 @@ Extra models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases). In
 
 If your build supports GPU acceleration, llama.cpp picks the GPUs automatically. Click **Choose GPUs** to see which ones it found. Give each GPU a share of the layers, or enter 0 to skip it. For example, 1 and 1 split the layers evenly. Click **Automatic** to go back to the default. The same settings apply to chat and the local API.
 
-Use a text chat GGUF supported by your version of llama.cpp. The built-in models keep using the LocalMaxxer engine. Tools, PC Maxxer and video generation stay with the built-in models that support them.
+Use a text chat GGUF supported by your version of llama.cpp. The built-in models keep using the LocalMaxxer engine. PC Maxxer and video generation still need a supported built-in model.
+
+For Dory 2 and other GGUFs with tool calling in their chat template, click the wrench in chat, choose **On** and pick a working folder. Use a recent llama-server with Jinja support. LocalMaxxer runs the tools through the same engine as the built-in models. With **Ask first**, you can review edits and commands before they run. If the wrench is disabled, check that the selected GGUF includes a tool-aware chat template. The local API never runs tools on your computer.
 
 ### Dory 2 and looped models
 
