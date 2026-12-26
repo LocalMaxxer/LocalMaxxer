@@ -90,6 +90,15 @@ test('flushes a partial stop at the end and optionally reports stream usage', as
   assert.equal(events.map((c) => c.choices[0].delta.content).join(''), 'Hello!');
 });
 
+test('keeps a model stop at the token limit', async (t) => {
+  const { post } = await setup(t, (m, emit) => {
+    emit({ type: 'tokens', text: 'Hi' });
+    emit({ type: 'done', finish_reason: 'stop', stats: { tokens: 1 } });
+  });
+  const chat = await (await post({ max_tokens: 1 })).json();
+  assert.equal(chat.choices[0].finish_reason, 'stop');
+});
+
 test('can stop while starting and listen again on the same port', { timeout: 5000 }, async (t) => {
   const { api, port, url } = await setup(t, () => assert.fail('unexpected inference'));
   const cfg = { enabled: true, port, lan: false, token: '' };

@@ -208,7 +208,8 @@ export class ApiServer {
       prompt_tokens = Number(stats?.prompt_tokens ?? prompt_tokens);
       completion_tokens = Number(stats?.tokens ?? completion_tokens);
       const usage = { prompt_tokens, completion_tokens, total_tokens: prompt_tokens + completion_tokens };
-      const finish_reason = !stopped && (stats?.context_full || m.finish_reason === 'length' || (max_tokens && completion_tokens >= max_tokens)) ? 'length' : 'stop';
+      const limit = m.finish_reason ? m.finish_reason === 'length' : stats?.context_full || (max_tokens && completion_tokens >= max_tokens);
+      const finish_reason = !stopped && limit ? 'length' : 'stop';
       if (stream) {
         chunk({}, finish_reason);
         if (includeUsage) chunk({}, null, usage);
