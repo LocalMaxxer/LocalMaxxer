@@ -419,6 +419,49 @@ Everything runs on your computer. There's no account, no subscription, and no cl
 <tr><td><b>Look</b></td><td>Dark and light, a sidebar that folds away, and a side panel with Tasks, Terminal, Browser and Context</td></tr>
 </table>
 
+## Run Other GGUF Models
+
+Open **Settings → Models** and click **Hugging Face**. Search by name, paste a model link or enter `owner/repo`. Pick a version to see its size and download it. LocalMaxxer checks the files against the hashes on Hugging Face. For a model already on your drive, click **Open GGUF** and choose the first file if it's split into parts. Removing it from the list keeps the files on your drive.
+
+Extra models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases). Install it once and click **Choose llama-server** to select `llama-server.exe` on Windows or `llama-server` on Mac and Linux. You can skip this step if it's already on your PATH. Click **Use in chat** to start. You can try the Muse Glimmer 1.5 and Qwen 4 Uncensored repositories in the search window.
+
+If your build supports GPU acceleration, llama.cpp picks the GPUs automatically. Click **Choose GPUs** to see which ones it found. Give each GPU a share of the layers, or enter 0 to skip it. For example, 1 and 1 split the layers evenly. Click **Automatic** to go back to the default. The same settings apply to chat and the local API.
+
+Use a text chat GGUF supported by your version of llama.cpp. The built-in models keep using the LocalMaxxer engine. PC Maxxer and video generation still need a supported built-in model.
+
+For Dory 2 and other GGUFs with tool calling in their chat template, click the wrench in chat, choose **On** and pick a working folder. Use a recent llama-server with Jinja support. LocalMaxxer runs the tools through the same engine as the built-in models. With **Ask first**, you can review edits and commands before they run. If the wrench is disabled, check that the selected GGUF includes a tool-aware chat template. The local API never runs tools on your computer.
+
+### Dory 2 and looped models
+
+Open **Settings → Models → Hugging Face** and pick [Dory 2](https://huggingface.co/Me-Daniel/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF). Start with **Q4_K_M** (2.7 GB). You need a `llama-server` built with Dory 2 support. Follow [NVIDIA's build instructions](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF#llamacpp) and use **Choose llama-server** to select it. For NVIDIA GPUs, build with `-DGGML_CUDA=ON` and check that `llama-server --list-devices` shows your cards.
+
+The [Dory 2 preset](https://www.youtube.com/watch?v=pOXjgLcSyN4) starts at 2 loops, 512 thinking tokens and a separate KV cache for each loop. A loop runs the same block of layers again for each token. Try 1 loop for speed or 4 for harder questions. You can turn thinking off independently, or raise the limit to 4,000 tokens for math. **Last loop only** saves cache memory but can hurt long document answers. On a 4 GB GPU, start with 8K context.
+
+LocalMaxxer reads the GGUF header for both downloaded and local files. **Loops per token** also lets you reduce the number of passes on Nanbeige and variable-loop Inkling 2 models. Changes are saved for that version and take effect on the next load, including through the local API. Dory 2 skips thinking for summaries and when the requested output limit is no larger than the thinking budget.
+
+## Use LocalMaxxer From Other Apps
+
+Turn on **Settings → Local API → Enable local API server**. The server is off by default. Point an OpenAI-compatible client at `http://127.0.0.1:8317/v1` or change the port before turning it on.
+
+Check the server and list your installed chat models with
+
+```sh
+curl http://127.0.0.1:8317/health
+curl http://127.0.0.1:8317/v1/models
+```
+
+Use an ID from the list in place of `qwen4-35b-a3b` if you have a different model. Set `stream` to `false` for a single JSON response.
+
+```sh
+curl -N http://127.0.0.1:8317/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+The API shares the app's engine and handles one text chat at a time. If the engine is busy, retry after the current reply finishes. API clients can send system, user and assistant messages and set `temperature`, `top_p`, `max_tokens` and `stop`. They have no access to your saved chats or agent tools. Locking the app stops the server until you unlock it.
+
+For another device on your network, turn on **Allow other devices** before starting the server. Use the computer's IP address in place of `127.0.0.1` and copy the generated key to your client. With a key set, include `-H "Authorization: Bearer $LMX_API_KEY"` on every request. The key is stored in the app's settings. Use a dedicated key and a trusted network. LAN mode uses plain HTTP on all IPv4 interfaces.
+
 ## The Right Model, Picked For You
 
 <p align="center"><img src="assets/screens/onboarding-scan.png" width="100%" alt="LocalMaxxer measuring the processor, memory and graphics card on first launch"></p>
@@ -533,8 +576,8 @@ Yes. The engine runs on **Vulkan**, so it doesn't need CUDA or ROCm. You need a 
 Yes. LocalMaxxer is **free and open source**. There's no account, no subscription and no usage limit.
 
 ### Does LocalMaxxer Send My Data Anywhere?
-No. Chats, files and jobs stay on your computer. LocalMaxxer only goes online in four cases:
-- downloading a model;
+Chats, files and jobs stay on your computer. If you enable the local API, replies go back to the requesting client. LocalMaxxer uses the internet for
+- searching Hugging Face or downloading a model;
 - checking for updates when you click the button;
 - using web tools you've turned on;
 - loading anything a page you build pulls from the web.

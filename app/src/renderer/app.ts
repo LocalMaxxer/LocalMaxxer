@@ -1,7 +1,7 @@
 import { Bench, HwReport, Plan, initEvents, on, send } from './api.js';
 import { demoHw, demoPlan, withBits } from './tiers.js';
 import { runMain } from './chat.js';
-import { hasQwen4, initDownloads, onDownloads } from './downloads.js';
+import { ggufModels, hasQwen4, initDownloads, onDownloads } from './downloads.js';
 import { h, icon, logo, pcMark, themeMark } from './dom.js';
 import { playIntro } from './intro.js';
 import { lockScreen, setupPin } from './lock.js';
@@ -38,7 +38,7 @@ function titlebar(): HTMLElement {
 
   const nameOf = (id: string | null) => {
     const plan = store.load<Plan | null>('plan', null);
-    const m = plan?.models.find((x) => x.id === id);
+    const m = plan?.models.find((x) => x.id === id) ?? ggufModels().find((x) => x.id === id);
     return m?.short ?? m?.name ?? id ?? '';
   };
   const render = () => {

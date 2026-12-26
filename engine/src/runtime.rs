@@ -712,6 +712,7 @@ pub struct GenParams {
     pub summary: bool,
     pub fold: bool,
     pub plain: bool,
+    pub api: bool,
     pub tools: bool,
     pub name: bool,
     pub real: bool,
@@ -719,12 +720,9 @@ pub struct GenParams {
 }
 
 impl GenParams {
-    pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
-        if effort == Effort::Off {
-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
-        } else {
-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
-        }
+    pub fn for_effort(effort: Effort, max_tokens: usize, lfm: bool) -> GenParams {
+        let (temp, top_k, top_p) = if lfm { (0.2, 80, 1.0) } else if effort == Effort::Off { (0.7, 20, 0.8) } else { (1.0, 20, 0.95) };
+        GenParams { effort, temp, top_k, top_p, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, api: false, tools: false, name: false, real: false, form: None }
     }
 }
 
@@ -895,7 +893,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
         Ok(lg) => {
             let stops: Vec<u32> = ["<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<｜begin▁of▁sentence｜>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
             let marks: Vec<u32> = out.think_start.into_iter().chain(out.think_end).collect();
-            let ban: Vec<u32> = if params.no_tools { out.dsml.into_iter().collect() } else { Vec::new() };
+            let ban: Vec<u32> = if params.no_tools || params.api { out.dsml.into_iter().collect() } else { Vec::new() };
             let words = d.words.clone();
             let writer = |lg: Vec<f32>| {
                 let mut w = deepseek::Writer::new(ids, lg, ban.clone(), deepseek::Dice::new(seed(&start)), turbo, stops.clone(), words.clone());
@@ -912,7 +910,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
                 tok.encode("I").first().filter(|k| share_of(&open, **k) < 0.5).into_iter().for_each(|k| lg[*k as usize] = -1e9);
             }
             let mut w = writer(lg);
-            let aside = params.summary || about_users(tok, ids);
+            let aside = params.api || params.summary || about_users(tok, ids);
             let mut firm = false;
             let mut leads: Vec<u32> = Vec::new();
             let (mut cut, mut rounds) = (usize::MAX, 0usize);
@@ -940,6 +938,8 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
                 }
                 if let Some(end) = out.think_end.filter(|_| params.think_limit > 0 && out.thinking && out.think_n >= params.think_limit) {
                     w.force(end);
+                } else if params.api {
+                    w.sample(params.temp, params.top_k, params.top_p);
                 }
                 let body = out.call.as_ref().and_then(|c| crate::form::Form::body(c)).filter(|b| b.kind.is_some());
                 w.call(out.call.is_some(), body.as_ref().and_then(|b| b.kind.map(|k| (k, b.text))));
@@ -1665,7 +1665,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
     engine.save_usage();
     out.finish();
     let secs = first.elapsed().as_secs_f64();
-    if !out.thinking && out.call.is_none() {
+    if !params.api && !out.thinking && out.call.is_none() {
         tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
     }
     if let Some(buf) = out.call.take() {
@@ -1852,19 +1852,12 @@ fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: 
 }
 
 fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize, leads: &[u32]) -> Result<Result<Turn, u32>, String> {
-    let own;
-    let params = if engine.tok.lfm_tools {
-        own = GenParams { temp: 0.2, top_k: 80, top_p: 1.0, ..params.clone() };
-        &own
-    } else {
-        params
-    };
     let tok = &engine.tok;
     let cpu = engine.model.as_deref().ok_or("no model is loaded")?;
     let start = Instant::now();
     let mut gpu_guard = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
     let mut max_tokens = params.max_tokens;
-    if let Some(limit) = gpu_guard.as_ref().map(|st| st.model.max_t) {
+    if let Some(limit) = gpu_guard.as_ref().map(|st| st.model.max_t).or_else(|| params.api.then_some(crate::DEFAULT_CONTEXT)) {
         let keep = spare(limit, params);
         if ids.len() + least(limit, params) + keep > limit {
             return if params.fold { Ok(Ok(filled(id, ids.len()))) } else { Err(too_long(ids.len(), limit)) };
@@ -1968,7 +1961,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         logits = logits.map(|l| weary(&l, &heard));
     }
     let mut next = logits.as_ref().map(|lg| pick(lg, &mut rng, true));
-    let watch = leads.len() < 3 && !params.summary && !params.act_first && !about_users(tok, ids);
+    let watch = !params.api && leads.len() < 3 && !params.summary && !params.act_first && !about_users(tok, ids);
     let mut strayed = None;
     if let (true, true, Some(tc)) = (params.act_first, next.is_some(), out.tc.0) {
         let mut lead = vec![tc];
@@ -2110,7 +2103,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     engine.save_usage();
     out.flush();
-    if tok.style == tokenizer::ChatStyle::Qwen4 && !out.thinking && out.call.is_none() {
+    if !params.api && tok.style == tokenizer::ChatStyle::Qwen4 && !out.thinking && out.call.is_none() {
         tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
     }
     if let Some(buf) = out.call.take() {
@@ -2257,11 +2250,11 @@ pub fn settle(engine: &Engine) {
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
     let _perf = crate::os::perf_hold();
-    let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
+    let noted = !params.api && engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
     if noted {
         messages.insert(0, ChatMessage::new("system", &plain_note(&engine, params.effort, params.plain)));
     }
-    if engine.deep.is_none() {
+    if !params.api && engine.deep.is_none() {
         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     }
     let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
@@ -2325,14 +2318,79 @@ fn args_json(c: &tokenizer::ToolCall) -> Json {
     j
 }
 
+// GGUF models can only call the tools we advertised, never internal aliases.
+fn gguf_call(msg: &Json, schema: &[Json]) -> Option<tokenizer::ToolCall> {
+    let name = msg.str_of("name")?;
+    let def = schema.iter().filter_map(|t| t.get("function")).find(|f| f.str_of("name") == Some(name))?;
+    let params = def.get("parameters")?;
+    let props = params.get("properties")?;
+    let Json::Obj(args) = msg.get("args")? else { return None };
+    let mut call = tokenizer::ToolCall { name: name.into(), args: Vec::new() };
+    for (key, value) in args {
+        let v = value.as_str()?;
+        if tools::arg(&call, key).is_some() {
+            return None;
+        }
+        match props.get(key)?.str_of("type")? {
+            "string" => {}
+            "integer" if v.parse::<i64>().is_ok() => {}
+            "boolean" if matches!(v, "true" | "false") => {}
+            _ => return None,
+        }
+        call.args.push((key.clone(), v.into()));
+    }
+    for key in params.get("required")?.as_arr()? {
+        tools::arg(&call, key.as_str()?)?;
+    }
+    Some(call)
+}
+
+pub fn gguf_agent(id: String, cfg: tools::AgentCfg, schema: Vec<Json>, queue: std::sync::mpsc::Receiver<Json>, rx: std::sync::mpsc::Receiver<AgentMsg>, cancel: Arc<AtomicBool>) {
+    let mut always = cfg.allow.iter().cloned().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut web_used = 0;
+    let mut query = String::new();
+    let started = Instant::now();
+    while let Ok(msg) = queue.recv() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(cid) = msg.str_of("call").filter(|c| !c.is_empty() && c.len() <= 128 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))) else {
+            ipc::send(&crate::error(Some(&id), "gguf_tool needs a call id"));
+            continue;
+        };
+        let reject = |why: &str| ipc::send(&Json::obj().set("type", "tool_result").set("id", &id).set("call", cid).set("ok", false).set("title", "Tool not run").set("detail", why).set("model", why).set("ms", 0u64));
+        if seen.len() >= 120 || !seen.insert(cid.to_string()) {
+            reject("Duplicate call or tool limit reached.");
+            continue;
+        }
+        let Some(call) = gguf_call(&msg, &schema) else {
+            reject("Unknown tool or invalid arguments.");
+            continue;
+        };
+        if tools::kind(&call.name) == "web" {
+            if web_used >= cfg.web_max || started.elapsed().as_secs() >= cfg.web_secs {
+                skip_tool(&id, cid, &call, "Research limit reached", "Answer the user now with what you found. Do not search or browse again.");
+                continue;
+            }
+            web_used += 1;
+            if let Some(q) = tools::arg(&call, "query") {
+                query = q.chars().take(200).collect();
+            }
+        }
+        while rx.try_recv().is_ok() {}
+        run_tool(&id, cid, cfg.room, &call, &cfg, &mut always, &rx, &cancel, &query);
+    }
+}
+
 fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &tools::AgentCfg, always: &mut std::collections::HashSet<String>, rx: &std::sync::mpsc::Receiver<AgentMsg>, cancel: &AtomicBool, focus: &str) -> tools::ToolOut {
     let base = || Json::obj().set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call));
     ipc::send(&base().set("type", "tool_call"));
-    if tools::needs_approval(call, cfg) && !always.contains(&call.name) {
+    if tools::needs_approval(call, cfg, always.contains(&call.name)) {
         ipc::send(&base().set("type", "tool_ask").set("preview", tools::preview(call, cfg)));
         match wait_for(rx, cid, cancel) {
             Some(AgentMsg::Decision { allow: true, always: a, .. }) => {
-                if a {
+                if a && !tools::is_upload(call) {
                     always.insert(call.name.clone());
                 }
             }
@@ -2342,6 +2400,9 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
                 return o;
             }
         }
+    }
+    if cfg.stopped() {
+        return tools::ToolOut::err("Stopped", "The action was stopped.");
     }
     ipc::send(&Json::obj().set("type", "tool_start").set("id", id).set("call", cid));
     let t0 = Instant::now();
@@ -3103,7 +3164,7 @@ impl<'a> Out<'a> {
             said: Vec::new(),
             call: None,
             calls: Vec::new(),
-            tc: if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
+            tc: if params.api { (None, None) } else if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
             lfm: tok.lfm_tools,
             dsml: if tok.style == tokenizer::ChatStyle::DeepSeek { tok.special(tokenizer::DSML) } else { None },
             drafting: false,
@@ -3484,6 +3545,7 @@ impl<'a> Out<'a> {
 }
 pub fn parse_messages(msg: &Json) -> Vec<ChatMessage> {
     if let Some(arr) = msg.get("messages").and_then(|m| m.as_arr()) {
+        let api = msg.bool_of("api").unwrap_or(false);
         let out: Vec<ChatMessage> = arr
             .iter()
             .filter_map(|m| {
@@ -3492,6 +3554,10 @@ pub fn parse_messages(msg: &Json) -> Vec<ChatMessage> {
                     return None;
                 }
                 let mut cm = ChatMessage::new(role, m.str_of("content").unwrap_or(""));
+                if api {
+                    cm.stateless = true;
+                    return Some(cm);
+                }
                 cm.reasoning = m.str_of("reasoning").unwrap_or("").to_string();
                 if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_arr()) {
                     for c in calls {
@@ -3838,4 +3904,34 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
         args = loose_args(rest[e + 1..].split("</function>").next().unwrap_or(""));
     }
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
+}
+
+#[test]
+fn gguf_tools_match_the_chat_schema() {
+    let schema = tools::schema(false).lines().map(|s| crate::json::parse(s).unwrap()).collect::<Vec<_>>();
+    let valid = |name: &str, args: Json| gguf_call(&Json::obj().set("name", name).set("args", args), &schema).is_some();
+    let file = Json::obj().set("path", "test.txt");
+    assert!(valid("read", file.clone().set("limit", "10")));
+    assert!(valid("write", file.clone().set("content", "")));
+    assert!(!valid("read", file.clone().set("path", "other.txt")));
+    assert!(!valid("read", file.clone().set("limit", "all")));
+    assert!(!valid("read", file.clone().set("bypass", "true")));
+    assert!(!valid("write", file.clone()));
+    assert!(!valid("write", file.clone().set("content", Json::obj())));
+    assert!(!valid("read_file", file.clone()));
+    assert!(!valid("computer", Json::obj().set("action", "look")));
+    assert!(!valid("video", file.set("action", "render")));
+}
+
+#[test]
+fn api_messages_are_stateless() {
+    let input = crate::json::parse(r#"{"messages":[{"role":"assistant","content":"Hello","reasoning":"private","tool_calls":[{"name":"read"}]}]}"#).unwrap();
+    let chat = parse_messages(&input);
+    assert!(!chat[0].stateless);
+    assert_eq!(chat[0].reasoning, "private");
+    assert_eq!(chat[0].tool_calls.len(), 1);
+    let api = parse_messages(&input.set("api", true));
+    assert!(api[0].stateless);
+    assert_eq!(api[0].content, "Hello");
+    assert!(api[0].reasoning.is_empty() && api[0].tool_calls.is_empty());
 }

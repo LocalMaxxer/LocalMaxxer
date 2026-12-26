@@ -20,6 +20,24 @@ export interface LockState {
   max: number;
 }
 
+export interface ServerConfig {
+  enabled: boolean;
+  port: number;
+  lan: boolean;
+  token: string;
+  error?: string;
+}
+
+export type GpuShare = { id: string; share: number };
+
+export interface LoopSettings {
+  arch: string;
+  max: number;
+  count: number;
+  lastLoop: boolean;
+  budget: number;
+}
+
 export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean; unsaved?: boolean };
 
 export interface Skill {
@@ -46,7 +64,12 @@ export interface LmxBridge {
   onEvent(cb: (msg: any) => void): () => void;
   setIcon(dataUrl: string): Promise<boolean>;
   status(): Promise<{ running: boolean; error: string | null } | null>;
+  server(cfg?: ServerConfig): Promise<ServerConfig | null>;
   downloads(): Promise<{ dir: string; items: DlState[] } | null>;
+  llamaPath(choose?: boolean): Promise<string | null>;
+  llamaGpus(request?: 'scan' | GpuShare[]): Promise<{ selected: GpuShare[]; devices?: { id: string; name: string }[]; error?: string } | null>;
+  loops(model: string, variant: string, patch: Partial<LoopSettings>): Promise<LoopSettings | null>;
+  openGguf(): Promise<{ model?: string; error?: string } | null>;
   download(action: 'start' | 'pause' | 'remove', model: string, variant: string): Promise<boolean>;
   chooseModelsDir(): Promise<{ dir: string; error: string | null } | null>;
   reveal(model: string, variant: string): Promise<boolean>;
@@ -109,6 +132,10 @@ export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'p
 
 export interface DlState {
   model: string;
+  custom?: string;
+  context?: number;
+  loops?: LoopSettings;
+  tools?: boolean;
   variant: string;
   label: string;
   note: string;

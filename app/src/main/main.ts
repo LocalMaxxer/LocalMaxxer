@@ -7,9 +7,11 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { AgentBrowser, SearchEngine } from './agentBrowser';
 import { DocResult, readDoc, writeDoc } from './docs';
-import { Downloads, VariantSpec } from './downloads';
-import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
+import { DlState, Downloads, VariantSpec } from './downloads';
+import { GgufProbe, headerFile, hfModelId, hubSearch, localGguf, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
+import { GpuShare, Llama, LoopSettings, listGpus, loopSettings, validGpus } from './llama';
+import { ApiServer, ServerConfig } from './server';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
@@ -73,10 +75,15 @@ function engineRequest(msg: Record<string, unknown>, types: string[], ms: number
     engineWait.set(id, { types, done: (m) => { clearTimeout(timer); resolve(m); } });
   });
 }
-const pcOverlay = new PcOverlay(ORIGIN, (m) => engine?.send(m) ?? false, engineRequest, (m) => toUI(m));
+const pcOverlay = new PcOverlay(ORIGIN, (m) => sendModel(m as Record<string, unknown>), engineRequest, (m) => toUI(m));
 
 interface Settings {
   modelsDir?: string;
+  llama?: string;
+  llamaGpus?: GpuShare[];
+  loops?: Record<string, LoopSettings>;
+  server?: ServerConfig;
+  local?: { model: string; file: string; context: number }[];
   agentBrowser?: 'hidden' | 'visible';
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
@@ -126,11 +133,44 @@ const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
 const TRUSTED = ['unsloth', 'ggml-org', 'bartowski', 'lmstudio-community', 'Qwen', 'google', 'openai', 'mradermacher'];
 const repoCache = new Map<string, { at: number; model: string; sha: string; variants: VariantSpec[]; probe: GgufProbe | null; error?: string }>();
 
-function hfModelId(repo: string): string {
-  return `hf-${repo.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`.slice(0, 80);
+const ggufFile = (model: string, variant?: string) => settings.local?.find((x) => x.model === model && (!variant || variant === 'local'))?.file ?? downloads.gguf(model, variant);
+const ggufCache = new Map<string, { mtime: number; size: number; context: number; tools: boolean; loop?: { arch: string; max: number } }>();
+
+async function ggufSettings(file: string, model: string, variant?: string) {
+  try {
+    const { mtimeMs, size } = await fs.stat(file);
+    let hit = ggufCache.get(file);
+    if (hit?.mtime !== mtimeMs || hit.size !== size) {
+      const { context, loop, tools } = await localGguf(file);
+      hit = { mtime: mtimeMs, size, context, loop, tools };
+      ggufCache.set(file, hit);
+    }
+    const saved = settings.loops?.[`${model}/${variant}`];
+    return { context: hit.context, tools: hit.tools, loops: hit.loop && loopSettings(hit.loop, saved?.arch === hit.loop.arch ? saved : undefined) };
+  } catch {
+    return { tools: false };
+  }
+}
+
+async function modelList(): Promise<DlState[]> {
+  const items = await downloads.list();
+  for (const { model, file, context } of settings.local ?? []) {
+    const size = await fs.stat(file).then((s) => s.isFile() ? s.size : 0).catch(() => 0);
+    items.push({
+      model, variant: 'local', custom: path.basename(file, '.gguf'), context, label: 'Local GGUF', note: file,
+      status: size ? 'done' : 'missing', done: size, total: size, speed: 0, error: null, wait: null, room: null, dir: path.dirname(file), drafter: false,
+    });
+  }
+  return Promise.all(items.map(async (v) => {
+    const file = v.custom && v.status === 'done' && ggufFile(v.model, v.variant);
+    if (!file) return v;
+    const cfg = await ggufSettings(file, v.model, v.variant);
+    return { ...v, ...cfg, context: cfg.context || v.context };
+  }));
 }
 
 async function repoInfo(repo: string, model: string) {
+  if (model !== hfModelId(repo) && !MODEL_REPOS[model]?.repos?.includes(repo)) throw new Error('Unknown model repository.');
   const hit = repoCache.get(repo);
   if (hit && hit.model === model && Date.now() - hit.at < 10 * 60_000) return hit;
   const listing = await repoListing(repo);
@@ -151,6 +191,82 @@ async function repoInfo(repo: string, model: string) {
 }
 const agentBrowser = new AgentBrowser((s) => toUI({ type: 'browser_state', ...s }));
 const vault = new Vault(() => app.getPath('userData'));
+const llama = new Llama(
+  () => settings.llama ?? 'llama-server',
+  ggufFile,
+  (m) => { if (!apiEvent(m)) toUI(m); },
+  ggufSettings,
+  () => settings.llamaGpus,
+  (msg) => engine?.send(msg) ?? false,
+);
+
+const pending = new Set<string>();
+let removing = false;
+let imageActive = false;
+let loaded: string | null = null;
+const modelBusy = () => removing || pending.size > 0 || llama.busy || llama.loading || pcOverlay.running();
+const api = new ApiServer(
+  async () => {
+    const items = (await modelList()).filter((v) => v.status === 'done' && !v.drafter && (v.custom || MODEL_REPOS[v.model] || v.model === 'deepseek-v4.1-flash'));
+    const current = (v: DlState) => Number(loaded === `${v.model}/${v.variant}`);
+    return items.sort((a, b) => current(b) - current(a));
+  },
+  sendModel,
+  () => !modelBusy() && !imageActive,
+);
+const apiDefaults: ServerConfig = { enabled: false, port: 8317, lan: false, token: '' };
+let apiError = '';
+let apiChange = 0;
+
+function apiEvent(m: Record<string, unknown>): boolean {
+  if (m.type === 'model_state') {
+    imageActive = !!m.image;
+    loaded = m.loaded ? `${m.model}/${m.variant}` : null;
+  }
+  return api.message(m);
+}
+
+async function configureApi(cfg: ServerConfig): Promise<void> {
+  const change = ++apiChange;
+  apiError = '';
+  try {
+    await api.configure(cfg);
+  } catch (e) {
+    if (change !== apiChange) return;
+    apiError = e instanceof Error ? e.message : String(e);
+    cfg.enabled = false;
+  }
+  if (change === apiChange && (cfg !== settings.server || apiError)) {
+    settings.server = cfg;
+    saveSettings(settings);
+  }
+}
+
+function sendModel(msg: Record<string, unknown>): boolean {
+  const { type, model } = msg;
+  const loading = type === 'load' || type === 'image_load';
+  const task = loading || type === 'generate' || type === 'image';
+  if (task && removing) {
+    toUI({ type: 'error', id: msg.id, message: 'Wait for the model files to be removed first.' });
+    return false;
+  }
+  if (api.busy && !msg.api && (task || type === 'unload')) {
+    toUI({ type: 'error', id: msg.id, message: 'The local API is answering a request. Try again when it finishes.' });
+    return false;
+  }
+  if (type === 'config') llama.send(msg);
+  if (type === 'cancel' && llama.send(msg)) return true;
+  if ((type === 'load' || type === 'generate') && typeof model === 'string' && /^(hf|local)-/.test(model)) {
+    if (!llama.active) engine?.send({ type: 'unload' });
+    return llama.send(msg);
+  }
+  if (task || type === 'unload') llama.stop();
+  if (loading && !msg.id) msg.id = crypto.randomUUID();
+  const ok = engine?.send(msg) ?? false;
+  if (ok && task && !msg.api && typeof msg.id === 'string') pending.add(msg.id);
+  return ok;
+}
+
 const BOOK = (): string => path.join(app.getPath('userData'), 'chats.json');
 
 function readBook(file: string): string | null {
@@ -283,6 +399,8 @@ async function panic(): Promise<string[]> {
   }
   if (wiping) return targets;
   wiping = true;
+  api.stop();
+  llama.stop();
   downloads.pauseAll();
   vault.lock();
   engine?.stop();
@@ -467,6 +585,10 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
 function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
+    if (llama.engineMessage(m)) return;
+    if (m?.id && ['done', 'error', 'image_done', 'model_state'].includes(m.type)) pending.delete(m.id);
+    if (m?.type === 'model_state' && llama.active && !m.loaded) return;
+    if (m && apiEvent(m)) return;
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
       const w = ttsWait.get(m.id);
@@ -520,6 +642,12 @@ function startEngine(): void {
   });
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
+    if (!s.running) {
+      llama.engineStopped();
+      pending.clear();
+      imageActive = false;
+      if (!llama.busy) api.engineStopped();
+    }
     if (!s.running && pcOverlay.running()) pcOverlay.close();
     toUI({ type: 'engine_status', ...s });
   });
@@ -562,6 +690,7 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     settings = loadSettings();
+    if (!validGpus(settings.llamaGpus)) delete settings.llamaGpus;
     agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
     protocol.handle('lmx', serveUI);
     videoMaker.init();
@@ -651,20 +780,103 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (type === 'generate') {
         const g = msg as { id?: unknown; agent?: { pc?: unknown } };
         if (g.agent?.pc === true && typeof g.id === 'string') {
-          const ok = engine?.send(msg) ?? false;
+          const ok = sendModel(msg as Record<string, unknown>);
           if (ok) pcOverlay.start(g.id);
           return ok;
         }
       }
       if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
-      return engine?.send(msg) ?? false;
+      return sendModel(msg as Record<string, unknown>);
     });
 
     ipcMain.handle('lmx:status', (e) => (fromOurUI(e.senderFrame?.url) ? engineStatus : null));
 
+    ipcMain.handle('lmx:server', async (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const lock = vault.state();
+      if (lock.enabled && !lock.unlocked) return null;
+      if (patch && typeof patch === 'object') {
+        const { enabled, lan, port, token } = patch as Partial<ServerConfig>;
+        if (typeof enabled !== 'boolean' || typeof lan !== 'boolean' || typeof port !== 'number' || typeof token !== 'string') return null;
+        await configureApi({ enabled, lan, port, token });
+      }
+      return { ...(settings.server ?? apiDefaults), error: apiError };
+    });
+
     ipcMain.handle('lmx:downloads', async (e) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
-      return { dir: modelsDir(), items: await downloads.list() };
+      return { dir: modelsDir(), items: await modelList() };
+    });
+
+    ipcMain.handle('lmx:loops', async (e, model: unknown, variant: unknown, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof model !== 'string' || typeof variant !== 'string' || !variant || !patch || typeof patch !== 'object') return null;
+      const file = ggufFile(model, variant);
+      const current = file && (await ggufSettings(file, model, variant)).loops;
+      if (!current) return null;
+      const next = loopSettings(current, { ...current, ...patch });
+      if (current.count === next.count && current.budget === next.budget && current.lastLoop === next.lastLoop) return current;
+      if (llama.uses(model, variant)) {
+        if (llama.busy || llama.loading || api.busy) return null;
+        llama.stop();
+      }
+      settings.loops ??= {};
+      settings.loops[`${model}/${variant}`] = next;
+      saveSettings(settings);
+      return next;
+    });
+
+    ipcMain.handle('lmx:llamaPath', async (e, choose: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !win) return null;
+      if (choose === true) {
+        const r = await dialog.showOpenDialog(win, { title: 'Choose llama-server from llama.cpp', properties: ['openFile'] });
+        if (!r.canceled && r.filePaths[0] && r.filePaths[0] !== settings.llama) {
+          if (llama.busy || llama.loading || api.busy) return null;
+          llama.stop();
+          settings.llama = r.filePaths[0];
+          delete settings.llamaGpus;
+          saveSettings(settings);
+        }
+      }
+      return settings.llama ?? 'llama-server on PATH';
+    });
+
+    ipcMain.handle('lmx:llamaGpus', async (e, request: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const selected = settings.llamaGpus ?? [];
+      if (request === undefined) return { selected };
+      if (request !== 'scan' && !validGpus(request)) return null;
+      const exe = settings.llama;
+      if (request === 'scan' || request.length) {
+        try {
+          const devices = await listGpus(exe ?? 'llama-server');
+          if (exe !== settings.llama) return null;
+          if (request === 'scan') return { selected, devices };
+          if (request.some((g) => !devices.some((d) => d.id === g.id))) return { selected, error: 'A GPU is no longer available. Choose GPUs again.' };
+        } catch (err) {
+          return { selected, error: (err as Error).message };
+        }
+      }
+      const next = request.map(({ id, share }) => ({ id, share }));
+      if (JSON.stringify(next) === JSON.stringify(settings.llamaGpus ?? [])) return { selected };
+      if (llama.busy || llama.loading || api.busy) return { selected, error: 'Wait for the model to finish before changing GPUs.' };
+      llama.stop();
+      settings.llamaGpus = next;
+      saveSettings(settings);
+      return { selected: next };
+    });
+
+    ipcMain.handle('lmx:openGguf', async (e) => {
+      if (!fromOurUI(e.senderFrame?.url) || !win) return null;
+      const r = await dialog.showOpenDialog(win, { title: 'Choose a GGUF model', properties: ['openFile'], filters: [{ name: 'GGUF models', extensions: ['gguf'] }] });
+      if (r.canceled || !r.filePaths[0]) return null;
+      try {
+        const { model, file, context } = await localGguf(r.filePaths[0]);
+        settings.local = [...(settings.local ?? []).filter((x) => x.model !== model), { model, file, context }];
+        saveSettings(settings);
+        return { model };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
     });
 
     ipcMain.handle('lmx:hubSearch', async (e, q: unknown) => {
@@ -692,8 +904,9 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     ipcMain.handle('lmx:hubRepo', async (e, repo: unknown, model: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
-      const id = typeof model === 'string' && model ? model : hfModelId(repo);
+      let id = '';
       try {
+        id = typeof model === 'string' && model ? model : hfModelId(repo);
         const info = await repoInfo(repo, id);
         const states = await downloads.list();
         return {
@@ -707,13 +920,14 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     ipcMain.handle('lmx:hubAdd', async (e, repo: unknown, variant: unknown, model: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof repo !== 'string' || typeof variant !== 'string') return { ok: false, error: 'bad request' };
-      const id = typeof model === 'string' && model ? model : hfModelId(repo);
       try {
+        const id = typeof model === 'string' && model ? model : hfModelId(repo);
         const info = await repoInfo(repo, id);
-        if (!info.probe?.moe) return { ok: false, error: 'LocalMaxxer only runs mixture-of-experts (MoE) models, and this one is not MoE.' };
+        if (!id.startsWith('hf-') && !info.probe?.moe) return { ok: false, error: 'This version needs a mixture-of-experts model.' };
         const v = info.variants.find((x) => x.id === variant);
         if (!v) return { ok: false, error: 'That version is no longer in the repository.' };
-        downloads.register(v);
+        if (removing) return { ok: false, error: 'Wait for the model files to be removed first.' };
+        downloads.register({ ...v, context: info.probe?.context });
         void downloads.start(id, v.id);
         return { ok: true, model: id };
       } catch (err) {
@@ -724,6 +938,16 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:download', async (e, req: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return false;
       const { action, model, variant } = req as { action?: unknown; model?: unknown; variant?: unknown };
+      if ((action === 'start' && removing) || (action === 'remove' && (api.busy || modelBusy()))) {
+        toUI({ type: 'error', message: 'Wait for the current operation to finish before changing models.' });
+        return false;
+      }
+      if (action === 'remove' && variant === 'local' && typeof model === 'string' && model.startsWith('local-')) {
+        if (llama.uses(model, variant)) llama.stop();
+        settings.local = settings.local?.filter((x) => x.model !== model);
+        saveSettings(settings);
+        return true;
+      }
       if (typeof model !== 'string' || typeof variant !== 'string' || !downloads.find(model, variant)) return false;
       if (action === 'start') {
         void downloads.start(model, variant);
@@ -732,9 +956,17 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       }
       else if (action === 'pause') downloads.pause(model, variant);
       else if (action === 'remove') {
-        engine?.send({ type: 'unload' });
-        await new Promise((r) => setTimeout(r, 1500));
-        await downloads.remove(model, variant);
+        removing = true;
+        try {
+          const native = !llama.active && (loaded?.startsWith(model + '/') || (imageActive && model === 'qwen-image-2.1-turbo'));
+          if (native || llama.uses(model, variant)) {
+            sendModel({ type: 'unload' });
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+          await downloads.remove(model, variant);
+        } finally {
+          removing = false;
+        }
       } else return false;
       return true;
     });
@@ -765,9 +997,12 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
       if (patch && typeof patch === 'object' && typeof (patch as { maxSpeed?: unknown }).maxSpeed === 'boolean') {
         const want = (patch as { maxSpeed: boolean }).maxSpeed;
+        if (api.busy) return null;
         if (want !== fullSpeed()) {
           settings = { ...settings, maxSpeed: want };
           saveSettings(settings);
+          pending.clear();
+          imageActive = false;
           const old = engine;
           engine = null;
           old?.removeAllListeners();
@@ -850,6 +1085,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:unlock', (e, pin: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !validPin(pin)) return { ok: false, left: vault.state().max - vault.state().fails, wipe: false };
       const r = vault.unlock(pin);
+      if (r.ok && settings.server?.enabled) void configureApi(settings.server);
       if (!r.ok && r.wipe) setTimeout(() => void panic(), 900);
       return r;
     });
@@ -860,6 +1096,8 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       fsSync.writeFileSync(RESTORE_FILE(), JSON.stringify(plain && typeof plain === 'object' ? plain : {}));
       fsSync.writeFileSync(PURGE_FLAG(), '1');
       setTimeout(() => {
+        api.stop();
+        llama.stop();
         app.relaunch();
         app.exit(0);
       }, 1600);
@@ -899,6 +1137,8 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:lockNow', (e) => {
       if (!fromOurUI(e.senderFrame?.url) || !vault.state().enabled) return false;
       vault.lock();
+      api.stop();
+      llama.stop();
       agentBrowser.close();
       win?.webContents.reload();
       return true;
@@ -971,7 +1211,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     ipcMain.handle('lmx:pcVoice', (e, cfg: unknown) => {
-      if (!fromOurUI(e.senderFrame?.url) || !cfg || typeof cfg !== 'object') return false;
+      if (!fromOurUI(e.senderFrame?.url) || !cfg || typeof cfg !== 'object' || api.busy) return false;
       const c = cfg as { whisper?: unknown; lang?: unknown; mic?: unknown; gen?: { model?: unknown; variant?: unknown; context?: unknown; turbo?: unknown; think_limit?: unknown } };
       const g = c.gen ?? {};
       if (typeof c.whisper !== 'string' || !/^[\w.-]{1,40}$/.test(c.whisper) || typeof g.model !== 'string' || !/^[\w.-]{1,80}$/.test(g.model)) return false;
@@ -1022,7 +1262,8 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return false;
       const { model, variant } = req as { model?: unknown; variant?: unknown };
       if (typeof model !== 'string' || typeof variant !== 'string') return false;
-      const dir = downloads.folder(model, variant);
+      const local = settings.local?.find((x) => x.model === model);
+      const dir = local ? path.dirname(local.file) : downloads.folder(model, variant);
       if (!dir) return false;
       const target = fsSync.existsSync(dir) ? dir : modelsDir();
       return (await shell.openPath(target)) === '';
@@ -1030,10 +1271,14 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     ipcMain.handle('lmx:chooseModelsDir', async (e) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return null;
-      if (downloads.busy()) return { dir: modelsDir(), error: 'Pause downloads before changing the model folder.' };
+      if (downloads.busy() || removing) return { dir: modelsDir(), error: 'Finish removing models or pause downloads before changing the model folder.' };
       const r = await dialog.showOpenDialog(win, { title: 'Choose a folder for model files', defaultPath: modelsDir(), properties: ['openDirectory', 'createDirectory'] });
       if (r.canceled || !r.filePaths[0]) return { dir: modelsDir(), error: null };
+      if (downloads.busy() || api.busy || modelBusy()) return { dir: modelsDir(), error: 'Wait for the current operation to finish before changing the model folder.' };
       settings = { ...settings, modelsDir: r.filePaths[0] };
+      llama.stop();
+      pending.clear();
+      imageActive = false;
       saveSettings(settings);
       const old = engine;
       engine = null;
@@ -1055,6 +1300,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     startEngine();
+    if (settings.server?.enabled === true && !vault.state().enabled) void configureApi(settings.server);
     createWindow();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
@@ -1089,6 +1335,8 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });  });
 
   app.on('before-quit', () => {
+    api.stop();
+    llama.stop();
     agentBrowser.close();
     engine?.stop();
   });

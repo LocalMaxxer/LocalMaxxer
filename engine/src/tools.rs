@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,11 +22,16 @@ pub struct AgentCfg {
     pub skills: Vec<PathBuf>,
     pub room: usize,
     pub asked: String,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl AgentCfg {
     pub fn new(workspace: PathBuf) -> AgentCfg {
-        AgentCfg { workspace, allow: Vec::new(), bypass: false, web_max: 8, web_secs: 240, video: false, pc: false, used: false, session: String::new(), skills: Vec::new(), room: MODEL_MAX, asked: String::new() }
+        AgentCfg { workspace, allow: Vec::new(), bypass: false, web_max: 8, web_secs: 240, video: false, pc: false, used: false, session: String::new(), skills: Vec::new(), room: MODEL_MAX, asked: String::new(), cancel: None }
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 }
 
@@ -667,11 +673,15 @@ pub fn begs(question: &str) -> bool {
     asks && !q.contains(" or ") && ["edit", "write", "change", "create", "save", "update", "overwrite", "replace", "fix", "proceed", "go ahead", "approve", "permission"].iter().any(|w| q.contains(w))
 }
 
-pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg) -> bool {
-    if c.name == "browser" && arg(c, "action").map(|a| a.trim().eq_ignore_ascii_case("upload")).unwrap_or(false) {
+pub fn is_upload(c: &ToolCall) -> bool {
+    c.name == "browser" && arg(c, "action").is_some_and(|a| a.trim().eq_ignore_ascii_case("upload"))
+}
+
+pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg, allowed: bool) -> bool {
+    if is_upload(c) {
         return true;
     }
-    if cfg.bypass {
+    if cfg.bypass || allowed {
         return false;
     }
     match kind(&c.name) {
@@ -684,6 +694,16 @@ pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg) -> bool {
         "web" => matches!(arg(c, "action").map(|a| a.trim().to_ascii_lowercase()).as_deref(), Some("click") | Some("type") | Some("key") | Some("select") | Some("rightclick") | Some("download")),
         _ => false,
     }
+}
+
+#[test]
+fn uploads_always_ask() {
+    let mut cfg = AgentCfg::new(PathBuf::new());
+    let browser = |action: &str| ToolCall { name: "browser".into(), args: vec![("action".into(), action.into())] };
+    assert!(!needs_approval(&browser("click"), &cfg, true));
+    assert!(needs_approval(&browser("upload"), &cfg, true));
+    cfg.bypass = true;
+    assert!(needs_approval(&browser("upload"), &cfg, true));
 }
 
 pub fn preview(c: &ToolCall, cfg: &AgentCfg) -> String {
@@ -1040,6 +1060,9 @@ fn search_files(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let pat = if pat.contains('/') { pat } else { format!("**/{pat}") };
     let mut hits = Vec::new();
     walk(&root, |_, r| {
+        if cfg.stopped() {
+            return false;
+        }
         if glob_match(pat.as_bytes(), r.as_bytes()) {
             hits.push(r.to_string());
         }
@@ -1057,6 +1080,9 @@ fn grep(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let mut out = Vec::new();
     let mut files = 0usize;
     let mut check = |p: &Path, r: &str| -> bool {
+        if cfg.stopped() {
+            return false;
+        }
         if let Some(g) = &inc {
             if !glob_match(g.as_bytes(), r.as_bytes()) {
                 return true;
@@ -1273,7 +1299,7 @@ fn shell(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
         if let Some(s) = child.try_wait().map_err(|e| e.to_string())? {
             break Some(s);
         }
-        if t0.elapsed() > limit {
+        if cfg.stopped() || t0.elapsed() > limit {
             kill_tree(&mut child);
             break None;
         }
@@ -1285,6 +1311,7 @@ fn shell(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let secs = t0.elapsed().as_secs_f64();
     let (code, note) = match status {
         Some(s) => (s.code().unwrap_or(-1), String::new()),
+        None if cfg.stopped() => (-1, "\n[stopped]".into()),
         None => (-1, format!("\n[stopped after {} seconds]", limit.as_secs())),
     };
     let note = note + &put_back(kept);

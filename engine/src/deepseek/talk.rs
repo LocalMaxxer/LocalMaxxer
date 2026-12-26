@@ -900,6 +900,14 @@ impl Writer {
         self.eye = None;
     }
 
+    pub fn sample(&mut self, temp: f32, top_k: usize, top_p: f32) {
+        if self.held.is_some() || self.lg.is_empty() {
+            return;
+        }
+        let k = crate::model::sample_but(&self.lg, &self.ban, temp, top_k, top_p, &mut self.dice.0);
+        self.force(k);
+    }
+
     fn plain(&mut self, v: &mut Live) -> Result<Vec<u32>, String> {
         if let Some(k) = self.queue.pop_front() {
             self.force(k);

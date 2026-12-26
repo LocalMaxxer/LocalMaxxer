@@ -1,4 +1,4 @@
-import { DlState, on } from './api.js';
+import { DlState, ModelRec, on } from './api.js';
 import { fmt, h, icon } from './dom.js';
 
 let items: DlState[] = [];
@@ -18,7 +18,10 @@ export async function initDownloads(): Promise<void> {
     if (i >= 0) items[i] = s;
     else items.push(s);
     notifyDownloads();
-    if (s.status === 'done') void window.lmx.send({ type: 'hello' });
+    if (s.status === 'done') {
+      if (s.custom) void refresh();
+      void window.lmx.send({ type: 'hello' });
+    }
   });
   await refresh();
 }
@@ -42,6 +45,23 @@ export const running = (s: DlState | null | undefined): boolean => !!s && ['down
 
 export function variantsOf(model: string): DlState[] {
   return items.filter((x) => x.model === model && !x.drafter);
+}
+
+export function ggufModels(selected?: (model: string) => string | null): ModelRec[] {
+  const models = new Map<string, ModelRec>();
+  for (const v of items) {
+    if (!v.custom || models.has(v.model)) continue;
+    const name = v.custom.replace(/-GGUF$/i, '');
+    const variant = selected?.(v.model);
+    const ready = variantsOf(v.model).find((x) => x.status === 'done' && (!variant || x.variant === variant));
+    const context = ready?.context || v.context || 8192;
+    models.set(v.model, {
+      id: v.model, name, short: name.split('/').pop(), maker: v.custom.split('/')[0], tools: !!ready?.tools, vision: false,
+      context: String(context), context_max: context, context_max_model: context, blurb: v.note, released: '', available_in: 'llama.cpp',
+      aa_index: null, fits: true, best: false, fastest: false,
+    });
+  }
+  return [...models.values()];
 }
 
 export const hasQwen4 = (): boolean => items.some((x) => /^qwen4/i.test(x.model) && !x.drafter && x.status === 'done');

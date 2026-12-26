@@ -23,6 +23,7 @@ export interface VariantSpec {
   after?: string;
   spare?: number;
   drafter?: boolean;
+  context?: number;
 }
 
 export const VARIANTS: VariantSpec[] = [
@@ -152,6 +153,8 @@ export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'p
 
 export interface DlState {
   model: string;
+  custom?: string;
+  context?: number;
   variant: string;
   label: string;
   note: string;
@@ -202,8 +205,17 @@ const STOPPED = 'The download stopped by itself. Press Try again to go on where 
 const key = (v: VariantSpec) => `${v.model}/${v.id}`;
 const total = (v: VariantSpec) => v.files.reduce((s, f) => s + f.bytes, 0);
 const nameOf = (f: FileSpec) => path.basename(f.path);
-const ENDS = ['', '.sums', '.sha', '.part', '.part.sums', '.part.sha'];
+const PARTS = ['.part', '.part.sums', '.part.sha'];
 const MADE = /^(?:start-[0-9a-f]+\.(?:bin|new|tmp)|expert-usage\.(?:bin|tmp|new)|opening\.(?:bin|new|tmp))$/;
+const folderName = (s: string) => typeof s === 'string' && /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(s);
+const directory = (p: string) => fsp.lstat(p).then((s) => s.isDirectory()).catch(() => false);
+const recorded = (v: VariantSpec, f: FileSpec, m: Manifest | null) => m && m.repo === v.repo && m.files.some((x) => x.file === nameOf(f) && x.sha256 === f.sha256 && x.bytes === f.bytes);
+
+function validExtra(v: VariantSpec): boolean {
+  if (!v || !folderName(v.model) || !folderName(v.id) || !folderName(v.dir) || !Array.isArray(v.files) || !v.files.length) return false;
+  if (typeof v.repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(v.repo) || !/^[0-9a-f]{40}$/.test(v.revision)) return false;
+  return v.files.every((f) => typeof f?.path === 'string' && /\.gguf$/i.test(f.path) && !/[\\:*?"<>|\x00-\x1f]/.test(f.path) && !f.url && Number.isSafeInteger(f.bytes) && f.bytes > 0 && /^[0-9a-f]{64}$/.test(f.sha256));
+}
 
 function ownManifest(raw: string): Manifest | null {
   try {
@@ -221,7 +233,8 @@ function fileUrl(v: VariantSpec, f: FileSpec): string {
 
 async function size(p: string): Promise<number> {
   try {
-    return (await fsp.stat(p)).size;
+    const st = await fsp.lstat(p);
+    return st.isFile() ? st.size : -1;
   } catch {
     return -1;
   }
@@ -230,6 +243,9 @@ async function size(p: string): Promise<number> {
 async function partDone(final: string, bytes: number): Promise<number> {
   const have = await size(final + '.part');
   if (have <= 0) return 0;
+  const length = await size(final + '.part.sums');
+  if (length < 0) return Math.min(have, bytes);
+  if (length !== Math.ceil(bytes / BLOCK) * 16) return 0;
   let sums: Buffer;
   try {
     sums = await fsp.readFile(final + '.part.sums');
@@ -273,7 +289,7 @@ export class Downloads extends EventEmitter {
     if (this.extra) return this.extra;
     try {
       const raw = JSON.parse(fs.readFileSync(this.catalogFile(), 'utf8')) as VariantSpec[];
-      this.extra = Array.isArray(raw) ? raw.filter((v) => v && typeof v.model === 'string' && typeof v.id === 'string' && Array.isArray(v.files)) : [];
+      this.extra = Array.isArray(raw) ? raw.filter(validExtra) : [];
     } catch {
       this.extra = [];
     }
@@ -293,12 +309,13 @@ export class Downloads extends EventEmitter {
   }
 
   register(v: VariantSpec): void {
-    if (!/^[A-Za-z0-9._-]+$/.test(v.model) || !/^[A-Za-z0-9._-]+$/.test(v.id) || !/^[A-Za-z0-9._-]+$/.test(v.dir)) throw new Error('bad variant name');
-    if (VARIANTS.some((x) => x.model === v.model && x.id === v.id)) return;
+    if (!validExtra(v)) throw new Error('Invalid model download.');
+    if (this.live.has(key(v)) || VARIANTS.some((x) => x.model === v.model && x.id === v.id)) return;
     const list = this.extras();
     const i = list.findIndex((x) => x.model === v.model && x.id === v.id);
     if (i >= 0) list[i] = v;
     else list.push(v);
+    this.states.delete(key(v));
     this.saveExtras();
   }
 
@@ -311,35 +328,30 @@ export class Downloads extends EventEmitter {
     }
   }
 
-  private async traces(dir: string, names: string[]): Promise<{ files: string[]; empty: string[] }> {
+  private async traces(dir: string, v: VariantSpec): Promise<{ files: string[]; empty: string[] }> {
+    if (!(await directory(path.dirname(dir))) || !(await directory(dir))) return { files: [], empty: [] };
     const files = new Set<string>();
-    for (const n of names) for (const end of ENDS) files.add(path.join(dir, n + end));
-    if (ownManifest(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8').catch(() => ''))) for (const n of ['manifest.json', 'manifest.json.tmp', 'manifest.json.new']) files.add(path.join(dir, n));
-    for (const n of await fsp.readdir(dir).catch(() => [] as string[])) if (MADE.test(n)) files.add(path.join(dir, n));
+    const entries = new Set(await fsp.readdir(dir).catch(() => [] as string[]));
+    const m = await this.readManifest(dir);
+    const names = v.files.filter((f) => recorded(v, f, m)).map(nameOf);
+    for (const n of names) for (const end of ['', '.sums', '.sha']) files.add(path.join(dir, n + end));
+    for (const n of v.files.map(nameOf)) {
+      if (entries.has(n + '.part.sums') || entries.has(n + '.part.sha')) for (const end of PARTS) files.add(path.join(dir, n + end));
+    }
+    if (!files.size) return { files: [], empty: [] };
+    if (names.length) for (const n of ['manifest.json', 'manifest.json.tmp', 'manifest.json.new']) files.add(path.join(dir, n));
+    if (names.length && !v.model.startsWith('hf-')) for (const n of entries) if (MADE.test(n)) files.add(path.join(dir, n));
     const pack = path.join(dir, 'dense');
-    const packed = names.includes('drafter.bin') ? await fsp.readdir(pack).catch(() => [] as string[]) : [];
-    for (const n of packed) files.add(path.join(pack, n));
+    const packed = names.includes('drafter.bin') && await directory(pack) ? await fsp.readdir(pack).catch(() => [] as string[]) : [];
+    for (const n of packed) if (/^(output|blk\.\d+\.\w+)\.weight$/.test(n)) files.add(path.join(pack, n));
     return { files: [...files], empty: [...(packed.length ? [pack] : []), dir, path.dirname(dir)] };
   }
 
   async ownFiles(root: string = this.root()): Promise<{ files: string[]; empty: string[] }> {
-    const dirs = new Map<string, Set<string>>();
-    const add = (dir: string, names: string[]) => {
-      const had = dirs.get(dir) ?? new Set<string>();
-      for (const n of names) had.add(n);
-      dirs.set(dir, had);
-    };
-    for (const v of this.all()) add(path.join(root, v.model, v.dir), v.files.map(nameOf));
-    const folders = async (p: string) => (await fsp.readdir(p, { withFileTypes: true }).catch(() => [] as fs.Dirent[])).filter((d) => d.isDirectory()).map((d) => path.join(p, d.name));
-    for (const model of await folders(root)) {
-      for (const dir of await folders(model)) {
-        const m = ownManifest(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8').catch(() => ''));
-        if (m) add(dir, m.files.map((f) => f.file).filter((n) => typeof n === 'string' && n !== '..' && n !== '.' && n === path.basename(n)));
-      }
-    }
     const out = { files: [] as string[], empty: [] as string[] };
-    for (const [dir, names] of dirs) {
-      const t = await this.traces(dir, [...names]);
+    if (!(await directory(root))) return out;
+    for (const v of this.all()) {
+      const t = await this.traces(path.join(root, v.model, v.dir), v);
       out.files.push(...t.files);
       out.empty.push(...t.empty);
     }
@@ -349,6 +361,12 @@ export class Downloads extends EventEmitter {
   folder(model: string, variant: string): string | null {
     const v = this.find(model, variant);
     return v ? this.dirOf(v) : null;
+  }
+
+  gguf(model: string, variant?: string): string | null {
+    const v = this.extras().find((x) => x.model === model && (!variant || x.id === variant) && this.states.get(key(x))?.status === 'done');
+    if (!v || !v.files.length || !model.startsWith('hf-') || this.states.get(key(v))?.dir !== this.dirOf(v)) return null;
+    return path.join(this.dirOf(v), nameOf(v.files[0]));
   }
 
   find(model: string, variant: string): VariantSpec | undefined {
@@ -363,47 +381,44 @@ export class Downloads extends EventEmitter {
     return path.join(this.paths.home(), `${v.model}__${v.id}.json`);
   }
 
-  private async readManifest(v: VariantSpec): Promise<Manifest | null> {
+  private async readManifest(dir: string): Promise<Manifest | null> {
     try {
-      const raw = (await fsp.readFile(path.join(this.dirOf(v), 'manifest.json'), 'utf8')).replace(/^\uFEFF/, '');
-      const m = JSON.parse(raw) as Manifest;
-      return m && Array.isArray(m.files) ? m : null;
+      const file = path.join(dir, 'manifest.json');
+      return (await fsp.lstat(file)).isFile() ? ownManifest(await fsp.readFile(file, 'utf8')) : null;
     } catch {
       return null;
     }
   }
 
-  private async isVerified(v: VariantSpec, f: FileSpec, m: Manifest | null): Promise<boolean> {
-    if (!m || !m.files.some((x) => x.file === nameOf(f) && x.sha256 === f.sha256 && x.bytes === f.bytes)) return false;
-    return (await size(path.join(this.dirOf(v), nameOf(f)))) === f.bytes;
-  }
-
   private base(v: VariantSpec): DlState {
-    return { model: v.model, variant: v.id, label: v.label, note: v.note, status: 'missing', done: 0, total: total(v), speed: 0, error: null, wait: null, room: null, dir: this.dirOf(v), drafter: !!v.drafter };
+    const extra = v.model.startsWith('hf-') ? { custom: v.repo, context: v.context } : {};
+    return { model: v.model, variant: v.id, label: v.label, note: v.note, status: 'missing', done: 0, total: total(v), speed: 0, error: null, wait: null, room: null, dir: this.dirOf(v), drafter: !!v.drafter, ...extra };
   }
 
   async scan(v: VariantSpec): Promise<DlState> {
     const now = this.live.get(key(v));
     if (now) return now.state;
     const before = this.states.get(key(v));
-    const m = await this.readManifest(v);
+    const state = this.base(v);
+    const m = await directory(path.dirname(state.dir)) && await directory(state.dir) ? await this.readManifest(state.dir) : null;
     let done = 0;
     let complete = true;
     for (const f of v.files) {
-      if (await this.isVerified(v, f, m)) {
+      const file = path.join(state.dir, nameOf(f));
+      if (recorded(v, f, m) && await size(file) === f.bytes) {
         done += f.bytes;
         continue;
       }
       complete = false;
-      done += await partDone(path.join(this.dirOf(v), nameOf(f)), f.bytes);
+      done += await partDone(file, f.bytes);
     }
-    const s = { ...this.base(v), done, status: (complete ? 'done' : done > 0 ? 'paused' : 'missing') as DlStatus };
-    if (before?.status === 'error' && !complete) {
+    const s = { ...state, done, status: (complete ? 'done' : done > 0 ? 'paused' : 'missing') as DlStatus };
+    if (before?.status === 'error' && before.dir === s.dir && !complete) {
       s.status = 'error';
       s.error = before.error;
       s.room = before.room;
     }
-    this.states.set(key(v), s);
+    if (state.dir === this.dirOf(v) && this.find(v.model, v.id) === v && !this.live.has(key(v))) this.states.set(key(v), s);
     return s;
   }
 
@@ -592,6 +607,7 @@ export class Downloads extends EventEmitter {
     if (!v) return;
     this.pause(model, variant);
     await this.stopped(key(v));
+    if (this.live.has(key(v))) return;
     const dir = this.dirOf(v);
     let failed = false;
     const drop = async (target: string) => {
@@ -601,7 +617,7 @@ export class Downloads extends EventEmitter {
         failed = true;
       }
     };
-    const own = await this.traces(dir, v.files.map(nameOf));
+    const own = await this.traces(dir, v);
     for (const f of own.files) await drop(f);
     if (!failed) for (const p of own.empty) await fsp.rmdir(p).catch(() => {});
     this.states.delete(key(v));
@@ -623,7 +639,7 @@ export class Downloads extends EventEmitter {
     if (!v || this.live.has(key(v))) return;
     this.states.delete(key(v));
     const s = await this.scan(v);
-    if (this.live.has(key(v))) return;
+    if (this.live.has(key(v)) || s.dir !== this.dirOf(v) || this.find(model, variant) !== v) return;
     if (s.status === 'done' && !recheck) {
       this.tell(s);
       return;
@@ -633,7 +649,24 @@ export class Downloads extends EventEmitter {
     this.tell(s);
     const fail = async (msg: string, room: DlState['room'] = null) => this.finish(l, 'error', msg, room);
     try {
-      await fsp.mkdir(this.dirOf(v), { recursive: true });
+      const parent = path.dirname(s.dir);
+      await fsp.mkdir(parent, { recursive: true });
+      if (!(await directory(parent))) throw new Error('The model folder is a link. Choose another model folder in Settings.');
+      await fsp.mkdir(s.dir, { recursive: true });
+      if (!(await directory(s.dir))) throw new Error('The download folder is a link. Choose another model folder in Settings.');
+      const entries = await fsp.readdir(s.dir, { withFileTypes: true });
+      if (entries.some((e) => e.isSymbolicLink())) throw new Error('The download folder contains links. Choose another model folder in Settings.');
+      if (v.model.startsWith('hf-') && entries.length) {
+        const m = await this.readManifest(s.dir);
+        const known = m?.repo === v.repo;
+        if (!known && fs.existsSync(path.join(s.dir, 'manifest.json'))) throw new Error('This folder already contains a different manifest. Choose another model folder in Settings.');
+        for (const f of v.files) {
+          const name = nameOf(f);
+          const target = path.join(s.dir, name);
+          if (!fs.existsSync(target) || (known && m.files.some((x) => x.file === name))) continue;
+          if (await size(target + '.sums') !== Math.ceil(f.bytes / BLOCK) * 16) throw new Error(`A file named ${name} is already here. Open it as a local GGUF or choose another model folder.`);
+        }
+      }
       const need = Math.max(0, s.total - s.done) + (v.spare ?? 0);
       const st = await fsp.statfs(this.dirOf(v));
       const free = Number(st.bavail) * Number(st.bsize);

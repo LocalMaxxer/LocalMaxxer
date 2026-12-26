@@ -11,6 +11,7 @@
   "desktopName": "localmaxxer.desktop",
   "scripts": {
     "build": "tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json",
+    "test": "npm run build && node --test",
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit"
   },
   "devDependencies": {
