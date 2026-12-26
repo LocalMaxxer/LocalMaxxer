@@ -201,8 +201,10 @@ const llama = new Llama(
 );
 
 const pending = new Set<string>();
+let removing = false;
 let imageActive = false;
 let loaded: string | null = null;
+const modelBusy = () => removing || pending.size > 0 || llama.busy || llama.loading || pcOverlay.running();
 const api = new ApiServer(
   async () => {
     const items = (await modelList()).filter((v) => v.status === 'done' && !v.drafter && (v.custom || MODEL_REPOS[v.model] || v.model === 'deepseek-v4.1-flash'));
@@ -210,7 +212,7 @@ const api = new ApiServer(
     return items.sort((a, b) => current(b) - current(a));
   },
   sendModel,
-  () => !pending.size && !imageActive && !llama.busy && !llama.loading && !pcOverlay.running(),
+  () => !modelBusy() && !imageActive,
 );
 const apiDefaults: ServerConfig = { enabled: false, port: 8317, lan: false, token: '' };
 let apiError = '';
@@ -244,6 +246,10 @@ function sendModel(msg: Record<string, unknown>): boolean {
   const { type, model } = msg;
   const loading = type === 'load' || type === 'image_load';
   const task = loading || type === 'generate' || type === 'image';
+  if (task && removing) {
+    toUI({ type: 'error', id: msg.id, message: 'Wait for the model files to be removed first.' });
+    return false;
+  }
   if (api.busy && !msg.api && (task || type === 'unload')) {
     toUI({ type: 'error', id: msg.id, message: 'The local API is answering a request. Try again when it finishes.' });
     return false;
@@ -920,6 +926,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         if (!id.startsWith('hf-') && !info.probe?.moe) return { ok: false, error: 'This version needs a mixture-of-experts model.' };
         const v = info.variants.find((x) => x.id === variant);
         if (!v) return { ok: false, error: 'That version is no longer in the repository.' };
+        if (removing) return { ok: false, error: 'Wait for the model files to be removed first.' };
         downloads.register({ ...v, context: info.probe?.context });
         void downloads.start(id, v.id);
         return { ok: true, model: id };
@@ -931,8 +938,8 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:download', async (e, req: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return false;
       const { action, model, variant } = req as { action?: unknown; model?: unknown; variant?: unknown };
-      if (action === 'remove' && api.busy) {
-        toUI({ type: 'error', message: 'Wait for the API request to finish before removing a model.' });
+      if ((action === 'start' && removing) || (action === 'remove' && (api.busy || modelBusy()))) {
+        toUI({ type: 'error', message: 'Wait for the current operation to finish before changing models.' });
         return false;
       }
       if (action === 'remove' && variant === 'local' && typeof model === 'string' && model.startsWith('local-')) {
@@ -949,11 +956,17 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       }
       else if (action === 'pause') downloads.pause(model, variant);
       else if (action === 'remove') {
-        if (!model.startsWith('hf-') || llama.uses(model, variant)) {
-          sendModel({ type: 'unload' });
-          await new Promise((r) => setTimeout(r, 1500));
+        removing = true;
+        try {
+          const native = !llama.active && (loaded?.startsWith(model + '/') || (imageActive && model === 'qwen-image-2.1-turbo'));
+          if (native || llama.uses(model, variant)) {
+            sendModel({ type: 'unload' });
+            await new Promise((r) => setTimeout(r, 1500));
+          }
+          await downloads.remove(model, variant);
+        } finally {
+          removing = false;
         }
-        await downloads.remove(model, variant);
       } else return false;
       return true;
     });
@@ -1258,10 +1271,10 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     ipcMain.handle('lmx:chooseModelsDir', async (e) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return null;
-      if (downloads.busy()) return { dir: modelsDir(), error: 'Pause downloads before changing the model folder.' };
+      if (downloads.busy() || removing) return { dir: modelsDir(), error: 'Finish removing models or pause downloads before changing the model folder.' };
       const r = await dialog.showOpenDialog(win, { title: 'Choose a folder for model files', defaultPath: modelsDir(), properties: ['openDirectory', 'createDirectory'] });
       if (r.canceled || !r.filePaths[0]) return { dir: modelsDir(), error: null };
-      if (api.busy) return { dir: modelsDir(), error: 'Wait for the API request to finish before changing the model folder.' };
+      if (downloads.busy() || api.busy || modelBusy()) return { dir: modelsDir(), error: 'Wait for the current operation to finish before changing the model folder.' };
       settings = { ...settings, modelsDir: r.filePaths[0] };
       llama.stop();
       pending.clear();
