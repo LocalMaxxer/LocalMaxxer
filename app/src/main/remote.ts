@@ -276,12 +276,17 @@ export class Remote {
     let totalTokens = 0;
     let promptTokens = Math.ceil(messages.reduce((s, m) => s + m.content.length, 0) / 4);
     let firstTokAt: number | null = null;
+    // Pure LLM round-trip time only — tool/UIA waits are excluded from tok/s
+    // so agent runs report true decode speed, not wall time.
+    let decodeMs = 0;
     const maxSteps = 40;
 
     for (let step = 0; step < maxSteps; step += 1) {
       if (gen.cancelled) break;
       this.deps.emit({ type: 'gen_start', id, prompt_tokens: promptTokens, prefilled_tokens: 0 });
+      const cStart = Date.now();
       const turn = await this.complete(gen, messages, useTools ? CHAT_TOOLS : [], step);
+      decodeMs += Date.now() - cStart;
       totalTokens += turn.tokens;
       if (firstTokAt === null && turn.tokens > 0) firstTokAt = Date.now();
       const assistant: ChatMsg = { role: 'assistant', content: turn.text.trim(), tool_calls: turn.calls.length ? turn.calls : undefined, reasoning: turn.reasoning.trim() || undefined };
@@ -298,7 +303,7 @@ export class Remote {
       promptTokens = Math.ceil(messages.reduce((s, m) => s + m.content.length, 0) / 4);
     }
 
-    const secs = Math.max(0.001, (Date.now() - t0) / 1000);
+    const secs = Math.max(0.001, decodeMs / 1000);
     this.deps.emit({
       type: 'done', id, cancelled: gen.cancelled,
       stats: { tokens: totalTokens, tok_s: Math.round((totalTokens / secs) * 10) / 10, context_used: promptTokens + totalTokens, prompt_tokens: promptTokens },
@@ -334,12 +339,17 @@ export class Remote {
     let totalTokens = 0;
     let firstTokAt: number | null = null;
     let lastText = '';
+    // Pure LLM round-trip time only — the ~0.5-1 s PowerShell UIA startup per
+    // computer action (and every other tool wait) must NOT count against tok/s.
+    let decodeMs = 0;
     const maxSteps = 80;
 
     for (let step = 0; step < maxSteps; step += 1) {
       if (gen.cancelled) break;
       this.deps.emit({ type: 'gen_start', id, prompt_tokens: Math.ceil(session.reduce((s, m) => s + m.content.length, 0) / 4), prefilled_tokens: 0 });
+      const cStart = Date.now();
       const turn = await this.complete(gen, session, PC_TOOLS, step);
+      decodeMs += Date.now() - cStart;
       totalTokens += turn.tokens;
       if (firstTokAt === null && turn.tokens > 0) firstTokAt = Date.now();
       const assistant: ChatMsg = { role: 'assistant', content: turn.text.trim(), tool_calls: turn.calls.length ? turn.calls : undefined };
@@ -373,7 +383,7 @@ export class Remote {
       }
     }
 
-    const secs = Math.max(0.001, (Date.now() - t0) / 1000);
+    const secs = Math.max(0.001, decodeMs / 1000);
     this.deps.emit({
       type: 'done', id, cancelled: gen.cancelled,
       stats: { tokens: totalTokens, tok_s: Math.round((totalTokens / secs) * 10) / 10, context_used: 0, prompt_tokens: 0 },

@@ -1735,9 +1735,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             h('div', { class: 'set-row' },
               h('button', {
                 class: 'btn btn-sm btn-ghost', type: 'button',
-                onclick: () => { void window.lmx.remoteSay('Hello! This is the local Windows voice. From now on, when PC Maxxer finishes explaining something, it will read its summary out loud, just like this.'); },
+                // Two utterances, queued in order: English first, then Arabic.
+                // If the Arabic part comes out as a short notice instead of
+                // speech, no Arabic voice is registered yet (see re_notes).
+                onclick: () => {
+                  void window.lmx.remoteSay('Hello! This is the local Windows voice. When PC Maxxer finishes explaining something, it will read its summary out loud, just like this.');
+                  void window.lmx.remoteSay('هذا اختبار الصوت العربي. إذا سمعت هذه الجملة تُنطق بوضوح، فالصوت العربي مثبَّت ويعمل بشكل صحيح.');
+                },
               }, 'Test voice'),
-              h('span', { class: 'set-note' }, 'Arabic replies automatically pick an Arabic voice when one is installed on this PC.')),
+              h('span', { class: 'set-note' }, 'Speaks an English phrase, then an Arabic one. Arabic replies automatically pick an Arabic voice when one is installed on this PC.')),
             h('div', { class: 'set-note' }, icon('info', 14), 'Images attached to a message are sent to the remote model as text only — remote vision depends on the server.'),
           ) : null,
         ),
