@@ -127,6 +127,7 @@ export interface GgufProbe {
 }
 
 const RUNNABLE = new Set(['qwen4exp', 'lfm2moe']);
+const sizes: Record<number, number> = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
 
 class Reader {
   o = 0;
@@ -146,15 +147,13 @@ class Reader {
     this.o += 8;
     return v;
   }
-  str() {
-    const n = this.u64();
+  str(n = this.u64()) {
     this.need(n);
     const s = this.b.toString('utf8', this.o, this.o + n);
     this.o += n;
     return s;
   }
   value(t: number): unknown {
-    const sizes: Record<number, number> = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 };
     if (t === 8) return this.str();
     if (t === 9) {
       const et = this.u32();
@@ -238,6 +237,76 @@ export async function probeGguf(repo: string, revision: string, path: string): P
   throw new Error('The model header is too large to check');
 }
 
+function toolTemplate(s: string): boolean {
+  let tools = false;
+  let calls = false;
+  const tag = /{[{%#]/g;
+  let open;
+  while ((open = tag.exec(s))) {
+    const end = s.indexOf(open[0] === '{{' ? '}}' : open[0][1] + '}', tag.lastIndex);
+    if (end < 0) return false;
+    const body = s.slice(tag.lastIndex, end);
+    tag.lastIndex = end + 2;
+    if (open[0] === '{#') continue;
+    const code = body.replace(/(?:\[\s*|\.get\(\s*)['"]tool_calls?['"]|['"]tool_calls?['"](?=\s+in\b)/g, '.tool_calls')
+      .replace(/"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?/gs, ' ');
+    tools ||= /(?:^|[^.\w])tools\b/.test(code);
+    calls ||= /\btool_calls?\b/.test(code);
+    if (tools && calls) return true;
+  }
+  return false;
+}
+
+// The template often follows hundreds of thousands of tokens. Skip their bytes
+// without decoding the vocabulary or keeping the entire header in memory.
+async function localTools(f: fs.FileHandle, b: Buffer): Promise<boolean> {
+  const limit = 32 << 20;
+  let r = new Reader(b);
+  let base = 0;
+  async function need(n: number) {
+    if (r.o + n <= b.length) return;
+    base += r.o;
+    if (n > b.length || base + n > limit) throw new RangeError('GGUF metadata too large');
+    const { bytesRead } = await f.read(b, 0, Math.min(b.length, limit - base), base);
+    b = b.subarray(0, bytesRead);
+    r = new Reader(b);
+    r.need(n);
+  }
+  r.o = 16;
+  const kvs = r.u64();
+  if (kvs > 65536) return false;
+  for (let i = 0; i < kvs; i++) {
+    await need(8);
+    const len = r.u64();
+    if (len > 65535) return false;
+    await need(len + 4);
+    const key = r.str(len);
+    const type = r.u32();
+    let t = type;
+    let count = 1;
+    if (type === 9) {
+      await need(12);
+      t = r.u32();
+      count = r.u64();
+    }
+    if (t !== 8) {
+      if (!sizes[t]) return false;
+      r.o += sizes[t] * count;
+      continue;
+    }
+    if (count > (1 << 20)) return false;
+    for (let j = 0; j < count; j++) {
+      if (r.o + 8 > b.length) await need(8);
+      const n = r.u64();
+      if (type === 8 && (key === 'tokenizer.chat_template' || key === 'tokenizer.chat_template.tool_use')) {
+        await need(n);
+        if (toolTemplate(r.str(n))) return true;
+      } else r.o += n;
+    }
+  }
+  return false;
+}
+
 export async function localGguf(file: string) {
   const name = path.basename(file);
   if (!/\.gguf$/i.test(name)) throw new Error('Choose a GGUF file.');
@@ -250,7 +319,8 @@ export async function localGguf(file: string) {
     const p = parseHeader(b.subarray(0, bytesRead));
     if (bytesRead < 24 || (p !== 'more' && !p.arch)) throw new Error('Could not read the model header.');
     const loop = p !== 'more' && p.maxLoops ? { arch: p.arch, max: p.maxLoops } : undefined;
-    return { model: 'local-' + suffix(file), file, context: p === 'more' ? 0 : p.context, loop };
+    const tools = await localTools(f, b.subarray(0, bytesRead)).catch(() => false);
+    return { model: 'local-' + suffix(file), file, context: p === 'more' ? 0 : p.context, loop, tools };
   } finally {
     await f.close();
   }
