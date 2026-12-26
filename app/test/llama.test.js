@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { EventEmitter, once } = require('node:events');
 const processApi = require('node:child_process');
-const { Llama, loopSettings } = require('../dist/main/llama');
+const { Llama, listGpus, loopSettings, validGpus } = require('../dist/main/llama');
 
 const model = { model: 'hf-smol', variant: 'q4', context: 2048 };
 const chat = { ...model, type: 'generate', id: 'a', messages: [{ role: 'user', content: 'Hello' }], temperature: 0, top_p: 0.8, max_tokens: 5 };
@@ -39,6 +39,53 @@ test('Only the launched llama-server can receive chat messages', { timeout: 5000
   assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/v1\/models$/);
   assert.equal(req.headers.Authorization, `Bearer ${opts.env.LLAMA_API_KEY}`);
   assert.equal(req.body, undefined);
+});
+
+test('Lists distinct GPUs from the selected llama-server', async (t) => {
+  let output = 'CUDA9: startup log\r\nAvailable devices:\r\n  CUDA0: GTX 1080\r\n  CUDA0: GTX 1080\r\n  CPU: host\r\n  Vulkan1: Radeon (8192 MiB)\r\n';
+  const exec = t.mock.method(processApi, 'execFile', (_, args, opts, done) => done(null, output));
+  assert.deepEqual(await listGpus('my llama-server'), [{ id: 'CUDA0', name: 'GTX 1080' }, { id: 'Vulkan1', name: 'Radeon (8192 MiB)' }]);
+  assert.deepEqual(exec.mock.calls[0].arguments.slice(0, 2), ['my llama-server', ['--list-devices']]);
+  output = 'Available devices:\n';
+  assert.deepEqual(await listGpus('llama-server'), []);
+  output = 'Unknown option';
+  await assert.rejects(listGpus('llama-server'), /Could not list GPUs/);
+});
+
+test('GPU shares require distinct device IDs and integer weights from 1 to 100', () => {
+  const gpu = { id: 'CUDA0', share: 1 };
+  assert.ok(validGpus([]) && validGpus([gpu, { id: 'CUDA1', share: 100 }]));
+  assert.ok(validGpus([gpu, { id: 'CUDA1', share: 1 }]));
+  for (const id of ['', 'cpu', 'NONE', '--host', 'CUDA0,CUDA1', 'CUDA 1', null]) assert.ok(!validGpus([{ ...gpu, id }]));
+  for (const share of [0, -1, 101, 1.5, '2', null]) assert.ok(!validGpus([{ ...gpu, share }]));
+  assert.ok(!validGpus([gpu, { ...gpu, share: 2 }]));
+  assert.ok(!validGpus(Array.from({ length: 17 }, (_, i) => ({ ...gpu, id: 'CUDA' + i }))));
+  assert.ok(!validGpus(null) && !validGpus([null]) && !validGpus(new Array(1)));
+});
+
+test('Only GPU settings control automatic, single and split loads', { timeout: 5000 }, async (t) => {
+  const events = new EventEmitter();
+  let settings = [];
+  const llama = new Llama(() => 'llama-server', () => 'model.gguf', (m) => events.emit(m.type, m), undefined, () => settings);
+  t.after(() => llama.stop());
+  t.mock.method(processApi, 'spawn', (_, args) => {
+    events.emit('args', args);
+    return new EventEmitter();
+  });
+  const load = async () => {
+    llama.stop();
+    const spawned = once(events, 'args');
+    llama.send({ ...chat, gpus: [{ id: 'CUDA9', share: 99 }], device: 'CUDA9', tensor_split: '99' });
+    const [args] = await spawned;
+    return args.slice(args.indexOf('--no-webui') + 1);
+  };
+  assert.deepEqual(await load(), []);
+  settings = [{ id: 'CUDA1', share: 3 }];
+  assert.deepEqual(await load(), ['--device', 'CUDA1']);
+  settings.push({ id: 'CUDA0', share: 1 });
+  assert.deepEqual(await load(), ['--device', 'CUDA1,CUDA0', '--split-mode', 'layer', '--tensor-split', '3,1']);
+  settings.push(settings[0]);
+  await assert.rejects(load(), { type: 'error', message: /GPUs/ });
 });
 
 test('loop settings only override supported metadata at load time', async (t) => {

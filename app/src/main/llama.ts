@@ -1,9 +1,39 @@
-import { ChildProcess, spawn } from 'node:child_process';
+import { ChildProcess, execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { setTimeout as wait } from 'node:timers/promises';
 
 type Msg = Record<string, unknown>;
+
+export type GpuShare = { id: string; share: number };
+
+const llamaEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^LLAMA_/i.test(k)));
+const deviceId = (id: unknown): id is string => typeof id === 'string' && /^[a-z][a-z0-9_.-]{0,31}$/i.test(id) && !/^(none|cpu)$/i.test(id);
+
+export function validGpus(list: unknown): list is GpuShare[] {
+  if (!Array.isArray(list) || list.length > 16) return false;
+  const ids = new Set<string>();
+  for (const g of list) {
+    if (!deviceId(g?.id) || ids.has(g.id) || !Number.isInteger(g.share) || g.share < 1 || g.share > 100) return false;
+    ids.add(g.id);
+  }
+  return true;
+}
+
+export function listGpus(exe: string): Promise<{ id: string; name: string }[]> {
+  return new Promise((resolve, reject) => {
+    execFile(exe, ['--list-devices'], { env: llamaEnv(), windowsHide: true, timeout: 15000 }, (err, stdout, stderr) => {
+      const devices = stdout.split('Available devices:')[1] ?? stderr?.split('Available devices:')[1];
+      if (err || devices === undefined) return reject(new Error('Could not list GPUs. Check the llama-server path and build.'));
+      const out = new Map<string, string>();
+      for (const line of devices.split('\n')) {
+        const m = /^([^:]+):\s+(.+)$/.exec(line.trim());
+        if (m && deviceId(m[1])) out.set(m[1], m[2]);
+      }
+      resolve([...out].map(([id, name]) => ({ id, name })));
+    });
+  });
+}
 
 export interface LoopSettings {
   arch: string;
@@ -70,6 +100,7 @@ export class Llama {
     private file: (model: string, variant?: string) => string | null,
     private emit: (m: Msg) => void,
     private loops?: (file: string, model: string, variant?: string) => Promise<LoopSettings | undefined>,
+    private gpus?: () => GpuShare[] | undefined,
   ) {}
 
   get active(): boolean {
@@ -143,14 +174,18 @@ export class Llama {
     if (s !== this.session) return;
     const url = `http://127.0.0.1:${port}`;
     const alias = randomBytes(16).toString('hex');
-    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^LLAMA_/i.test(k)));
     const args = ['-m', file, '--host', '127.0.0.1', '--port', String(port), '--alias', alias, '-c', String(s.context), '-np', '1', '--no-webui'];
+    const gpus = this.gpus?.() ?? [];
+    if (!validGpus(gpus)) throw new Error('Choose GPUs again in Settings.');
+    if (gpus.length) args.push('--device', gpus.map((g) => g.id).join(','));
+    if (gpus.length > 1) args.push('--split-mode', 'layer', '--tensor-split', gpus.map((g) => g.share).join(','));
     if (s.loops) args.push(...loopArgs(s.loops));
-    const child = spawn(this.exe(), args, { env: { ...env, LLAMA_API_KEY: s.key }, windowsHide: true, stdio: 'ignore' });
+    const child = spawn(this.exe(), args, { env: { ...llamaEnv(), LLAMA_API_KEY: s.key }, windowsHide: true, stdio: 'ignore' });
     s.child = child;
     child.on('error', () => this.fail(s, 'Could not start llama-server. Install llama.cpp or select llama-server in Settings.'));
     const failed = s.loops?.arch === 'dory2' ? 'Could not load Dory 2. Choose a llama-server build with Dory 2 support in Settings and check available memory.' : 'llama-server could not load this GGUF. Check the model and available memory.';
-    child.on('exit', () => this.fail(s, s.url ? 'llama-server stopped unexpectedly.' : failed));
+    const hint = gpus.length ? ' Check the selected GPUs in Settings or try Automatic.' : '';
+    child.on('exit', () => this.fail(s, s.url ? 'llama-server stopped unexpectedly.' : failed + hint));
     const headers = { Authorization: `Bearer ${s.key}` };
     const end = Date.now() + 300_000;
     while (Date.now() < end) {
