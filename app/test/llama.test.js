@@ -94,7 +94,7 @@ test('loop settings only override supported metadata at load time', async (t) =>
   assert.deepEqual(settings, { ...dory, count: 2, budget: 512, lastLoop: false });
   for (const count of [0, -1, 5, 1.5, '3']) assert.deepEqual(loopSettings(dory, { count, budget: -1, lastLoop: 'false' }), settings);
   const events = new EventEmitter();
-  const llama = new Llama(() => 'llama-server', () => 'model.gguf', () => {}, async () => settings);
+  const llama = new Llama(() => 'llama-server', () => 'model.gguf', () => {}, async () => ({ loops: settings }));
   t.after(() => llama.stop());
   t.mock.method(processApi, 'spawn', (_, args) => {
     events.emit('args', args);
@@ -128,7 +128,7 @@ test('loop settings only override supported metadata at load time', async (t) =>
 test('Dory keeps room for an answer when thinking is enabled', async (t) => {
   const events = new EventEmitter();
   const preset = loopSettings({ arch: 'dory2', max: 4 });
-  const llama = new Llama(() => 'llama-server', () => 'model.gguf', (m) => events.emit(m.type, m), async () => preset);
+  const llama = new Llama(() => 'llama-server', () => 'model.gguf', (m) => events.emit(m.type, m), async () => ({ loops: preset }));
   t.after(() => llama.stop());
   const spawn = t.mock.method(processApi, 'spawn', () => new EventEmitter());
   const requests = [];

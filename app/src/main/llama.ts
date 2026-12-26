@@ -2,6 +2,7 @@ import { ChildProcess, execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { setTimeout as wait } from 'node:timers/promises';
+import { ToolAgent, ToolCalls, toolHistory } from './llamaTools';
 
 type Msg = Record<string, unknown>;
 
@@ -74,6 +75,7 @@ interface Session {
   variant?: string;
   context: number;
   loops?: LoopSettings;
+  tools?: boolean;
   key: string;
   url: string;
 }
@@ -91,6 +93,7 @@ function freePort(): Promise<number> {
 
 export class Llama {
   private session: Session | null = null;
+  private agent?: ToolAgent;
   private current: { msg: Msg; cancel: AbortController } | null = null;
   private idle = 0;
   private timer?: NodeJS.Timeout;
@@ -99,8 +102,9 @@ export class Llama {
     private exe: () => string,
     private file: (model: string, variant?: string) => string | null,
     private emit: (m: Msg) => void,
-    private loops?: (file: string, model: string, variant?: string) => Promise<LoopSettings | undefined>,
+    private settings?: (file: string, model: string, variant?: string) => Promise<{ loops?: LoopSettings; tools?: boolean }>,
     private gpus?: () => GpuShare[] | undefined,
+    private engine?: (msg: Msg) => boolean,
   ) {}
 
   get active(): boolean {
@@ -117,6 +121,21 @@ export class Llama {
 
   uses(model: string, variant: string): boolean {
     return this.session?.model === model && this.session.variant === variant;
+  }
+
+  engineMessage(m: Msg): boolean {
+    if (this.agent && m?.id === this.agent.id) {
+      if (m.type === 'error') {
+        this.finish({ type: 'error', message: m.message });
+        return true;
+      }
+      this.agent.message(m);
+    }
+    return m?.type === 'gguf_ready';
+  }
+
+  engineStopped(): void {
+    if (this.agent) this.finish({ type: 'error', message: 'The engine stopped while using tools.' });
   }
 
   send(msg: Msg): boolean {
@@ -169,7 +188,9 @@ export class Llama {
   }
 
   private async start(s: Session, file: string): Promise<void> {
-    s.loops = await this.loops?.(file, s.model, s.variant);
+    const cfg = await this.settings?.(file, s.model, s.variant);
+    s.loops = cfg?.loops;
+    s.tools = cfg?.tools;
     const port = await freePort();
     if (s !== this.session) return;
     const url = `http://127.0.0.1:${port}`;
@@ -180,6 +201,7 @@ export class Llama {
     if (gpus.length) args.push('--device', gpus.map((g) => g.id).join(','));
     if (gpus.length > 1) args.push('--split-mode', 'layer', '--tensor-split', gpus.map((g) => g.share).join(','));
     if (s.loops) args.push(...loopArgs(s.loops));
+    if (s.tools && s.loops?.arch !== 'dory2') args.push('--jinja');
     const child = spawn(this.exe(), args, { env: { ...llamaEnv(), LLAMA_API_KEY: s.key }, windowsHide: true, stdio: 'ignore' });
     s.child = child;
     child.on('error', () => this.fail(s, 'Could not start llama-server. Install llama.cpp or select llama-server in Settings.'));
@@ -221,14 +243,60 @@ export class Llama {
 
   private async generate(s: Session, msg: Msg, signal: AbortSignal): Promise<void> {
     const { id, max_tokens, temperature, top_p, stop } = msg;
-    const messages = (msg.messages as Msg[]).map(({ role, content }) => ({ role: role === 'tool' ? 'user' : role, content: String(content ?? '') }));
+    const history = msg.messages as Msg[];
+    const agent = msg.agent as Msg | undefined;
+    if (agent && !msg.api && !msg.summary && msg.plain === false) {
+      if (!s.tools || agent.pc || agent.video) throw new Error('This model does not support these tools.');
+      if (!this.engine || typeof id !== 'string') throw new Error('The LocalMaxxer engine is unavailable.');
+      this.agent = new ToolAgent(id, this.engine);
+    }
+    const runner = this.agent;
+    this.emit({ type: 'gen_start', id });
+    const messages: Msg[] = runner ? toolHistory(history, await runner.start(agent, s.context))
+      : history.map(({ role, content }) => ({ role: role === 'tool' ? 'user' : role, content: String(content ?? '') }));
     let thinking = !!msg.effort && msg.effort !== 'off';
     if (s.loops?.arch === 'dory2') {
       const room = !max_tokens || Number(max_tokens) > s.loops.budget;
       thinking = !!s.loops.budget && !msg.summary && room && (!!msg.api || thinking);
     }
-    const body = { messages, max_tokens, temperature, top_p, stop, stream: true, stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: thinking } };
-    this.emit({ type: 'gen_start', id });
+    const body = { messages, tools: runner?.tools, max_tokens, temperature, top_p, stop, stream: true, stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: thinking } };
+    let total = 0;
+    let count = 0;
+    let elapsed = 0;
+    let ttft = 0;
+    for (let step = 0; !signal.aborted; step++) {
+      const turn = await this.stream(s, id, body, signal);
+      if (signal.aborted) return;
+      const { tokens, prompt, reused, reason, text, calls } = turn;
+      const actions = calls.finish(reason, body.tools);
+      if (runner) this.emit({ type: 'turn_end', id, step, calls: actions.length });
+      total += tokens;
+      elapsed += turn.secs;
+      ttft ||= turn.ttft;
+      if (!runner || !actions.length) {
+        const stats = {
+          tokens: total, prompt_tokens: prompt, prefilled_tokens: reused, context_used: prompt + tokens,
+          context_full: reason === 'length' && !max_tokens, ttft_ms: ttft, tok_s: Math.max(0, total - step - 1) / elapsed,
+        };
+        this.finish({ type: 'done', cancelled: false, finish_reason: reason, stats });
+        return;
+      }
+      if (count + actions.length > 120) throw new Error('Too many tool calls. Try a smaller task.');
+      messages.push({ role: 'assistant', content: text, tool_calls: actions.map((a) => a.call) });
+      for (const { call, name, args } of actions) {
+        if (signal.aborted) return;
+        const result = await runner.run(`${id}.${step}.${count++}`, name, args);
+        if (signal.aborted) return;
+        if (result.denied) {
+          this.finish({ type: 'done', cancelled: true });
+          return;
+        }
+        messages.push({ role: 'tool', tool_call_id: call.id, content: String(result.model ?? '') });
+      }
+    }
+  }
+
+  private async stream(s: Session, id: unknown, body: Msg, signal: AbortSignal) {
     const start = performance.now();
     const res = await fetch(s.url + '/v1/chat/completions', {
       method: 'POST', signal, redirect: 'error', body: JSON.stringify(body),
@@ -244,27 +312,29 @@ export class Llama {
     let prompt = 0;
     let reused = 0;
     let reason = 'stop';
+    let text = '';
+    const calls = new ToolCalls();
     const decoder = new TextDecoder();
     for await (const chunk of res.body) {
       const lines = (pending + decoder.decode(chunk, { stream: true })).split('\n');
       pending = lines.pop()!;
       for (const line of lines) {
-        if (signal.aborted) return;
+        signal.throwIfAborted();
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
         if (data === '[DONE]') {
           const secs = Math.max(0.001, (performance.now() - first) / 1000);
-          const stats = {
-            tokens, prompt_tokens: prompt, prefilled_tokens: reused, context_used: prompt + tokens,
-            context_full: reason === 'length' && !max_tokens, ttft_ms: first ? first - start : 0, tok_s: Math.max(0, tokens - 1) / secs,
-          };
-          this.finish({ type: 'done', cancelled: false, finish_reason: reason, stats });
-          return;
+          return { tokens, prompt, reused, reason, text, calls, secs, ttft: first ? first - start : 0 };
         }
         const part = JSON.parse(data);
         if (part.error) throw new Error(part.error.message || 'llama-server could not answer.');
         const choice = part.choices?.[0];
         reason = choice?.finish_reason ?? reason;
+        for (const delta of choice?.delta?.tool_calls ?? []) {
+          if (!first) first = performance.now();
+          calls.add(delta);
+        }
+        if (body.tools && choice?.delta?.content) text += choice.delta.content;
         for (const [key, think] of [['reasoning_content', true], ['content', false]] as const) {
           const text = choice?.delta?.[key];
           if (!text) continue;
@@ -287,6 +357,8 @@ export class Llama {
     if (!job) return;
     this.current = null;
     job.cancel.abort();
+    this.agent?.stop();
+    this.agent = undefined;
     this.resetIdle();
     this.emit({ ...event, id: job.msg.id });
   }

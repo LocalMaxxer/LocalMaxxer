@@ -134,19 +134,21 @@ const TRUSTED = ['unsloth', 'ggml-org', 'bartowski', 'lmstudio-community', 'Qwen
 const repoCache = new Map<string, { at: number; model: string; sha: string; variants: VariantSpec[]; probe: GgufProbe | null; error?: string }>();
 
 const ggufFile = (model: string, variant?: string) => settings.local?.find((x) => x.model === model && (!variant || variant === 'local'))?.file ?? downloads.gguf(model, variant);
-const loopCache = new Map<string, { mtime: number; loop?: { arch: string; max: number } }>();
+const ggufCache = new Map<string, { mtime: number; tools: boolean; loop?: { arch: string; max: number } }>();
 
-async function loopsFor(file: string, model: string, variant?: string): Promise<LoopSettings | undefined> {
+async function ggufSettings(file: string, model: string, variant?: string) {
   try {
     const { mtimeMs } = await fs.stat(file);
-    let hit = loopCache.get(file);
+    let hit = ggufCache.get(file);
     if (hit?.mtime !== mtimeMs) {
-      hit = { mtime: mtimeMs, loop: (await localGguf(file)).loop };
-      loopCache.set(file, hit);
+      const { loop, tools } = await localGguf(file);
+      hit = { mtime: mtimeMs, loop, tools };
+      ggufCache.set(file, hit);
     }
     const saved = settings.loops?.[`${model}/${variant}`];
-    if (hit.loop) return loopSettings(hit.loop, saved?.arch === hit.loop.arch ? saved : undefined);
+    return { tools: hit.tools, loops: hit.loop && loopSettings(hit.loop, saved?.arch === hit.loop.arch ? saved : undefined) };
   } catch {
+    return { tools: false };
   }
 }
 
@@ -161,7 +163,7 @@ async function modelList(): Promise<DlState[]> {
   }
   return Promise.all(items.map(async (v) => {
     const file = v.custom && v.status === 'done' && ggufFile(v.model, v.variant);
-    return file ? { ...v, loops: await loopsFor(file, v.model, v.variant) } : v;
+    return file ? { ...v, ...await ggufSettings(file, v.model, v.variant) } : v;
   }));
 }
 
@@ -191,8 +193,9 @@ const llama = new Llama(
   () => settings.llama ?? 'llama-server',
   ggufFile,
   (m) => { if (!apiEvent(m)) toUI(m); },
-  loopsFor,
+  ggufSettings,
   () => settings.llamaGpus,
+  (msg) => engine?.send(msg) ?? false,
 );
 
 const pending = new Set<string>();
@@ -571,6 +574,7 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
 function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
+    if (llama.engineMessage(m)) return;
     if (m?.id && ['done', 'error', 'image_done', 'model_state'].includes(m.type)) pending.delete(m.id);
     if (m?.type === 'model_state' && llama.active && !m.loaded) return;
     if (m && apiEvent(m)) return;
@@ -628,6 +632,7 @@ function startEngine(): void {
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
     if (!s.running) {
+      llama.engineStopped();
       pending.clear();
       imageActive = false;
       if (!llama.busy) api.engineStopped();
@@ -795,7 +800,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:loops', async (e, model: unknown, variant: unknown, patch: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof model !== 'string' || typeof variant !== 'string' || !variant || !patch || typeof patch !== 'object') return null;
       const file = ggufFile(model, variant);
-      const current = file && await loopsFor(file, model, variant);
+      const current = file && (await ggufSettings(file, model, variant)).loops;
       if (!current) return null;
       const next = loopSettings(current, { ...current, ...patch });
       if (current.count === next.count && current.budget === next.budget && current.lastLoop === next.lastLoop) return current;
