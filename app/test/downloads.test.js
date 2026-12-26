@@ -102,3 +102,16 @@ test('changing folders during a scan does not start a download in either folder'
   assert.equal(fs.existsSync(first), false);
   assert.equal(fs.existsSync(d.folder(v.model, v.id)), false);
 });
+
+test('starting a GGUF download does not overwrite a file with the same name', async (t) => {
+  const root = fixture(t);
+  const d = new Downloads(() => root, () => path.join(root, 'catalog.json'), { home: () => root });
+  d.register(v);
+  const dir = d.folder(v.model, v.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const target = path.join(dir, file.path);
+  fs.writeFileSync(target, 'keep');
+  await d.start(v.model, v.id);
+  assert.match((await d.scan(d.find(v.model, v.id))).error, /already here/);
+  assert.equal(fs.readFileSync(target, 'utf8'), 'keep');
+});

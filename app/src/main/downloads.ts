@@ -656,6 +656,17 @@ export class Downloads extends EventEmitter {
       if (!(await directory(s.dir))) throw new Error('The download folder is a link. Choose another model folder in Settings.');
       const entries = await fsp.readdir(s.dir, { withFileTypes: true });
       if (entries.some((e) => e.isSymbolicLink())) throw new Error('The download folder contains links. Choose another model folder in Settings.');
+      if (v.model.startsWith('hf-') && entries.length) {
+        const m = await this.readManifest(s.dir);
+        const known = m?.repo === v.repo;
+        if (!known && fs.existsSync(path.join(s.dir, 'manifest.json'))) throw new Error('This folder already contains a different manifest. Choose another model folder in Settings.');
+        for (const f of v.files) {
+          const name = nameOf(f);
+          const target = path.join(s.dir, name);
+          if (!fs.existsSync(target) || (known && m.files.some((x) => x.file === name))) continue;
+          if (await size(target + '.sums') !== Math.ceil(f.bytes / BLOCK) * 16) throw new Error(`A file named ${name} is already here. Open it as a local GGUF or choose another model folder.`);
+        }
+      }
       const need = Math.max(0, s.total - s.done) + (v.spare ?? 0);
       const st = await fsp.statfs(this.dirOf(v));
       const free = Number(st.bavail) * Number(st.bsize);
