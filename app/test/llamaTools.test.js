@@ -93,6 +93,16 @@ test('Turning tools off keeps their results out of user messages', { timeout: 50
   assert.equal(sent.length, 0);
 });
 
+test('GGUF runs a complete batch in call order even if deltas arrive out of order', { timeout: 5000 }, async (t) => {
+  const batch = stream([{ tool_calls: [
+    { index: 1, function: { name: 'read', arguments: '{"path":"second"}' } },
+    { index: 0, function: { name: 'read', arguments: '{"path":"first"}' } },
+  ] }], 'tool_calls');
+  const { sent, run } = setup(t, [batch]);
+  assert.equal((await run()).type, 'done');
+  assert.deepEqual(sent.filter((m) => m.type === 'gguf_tool').map((m) => m.args.path), ['first', 'second']);
+});
+
 test('Cancelling a pending GGUF tool releases the chat and ignores late results', { timeout: 5000 }, async (t) => {
   const { llama, bus, sent, requests, run } = setup(t, [call()], true);
   const tool = once(bus, 'tool');
@@ -121,9 +131,10 @@ test('Malformed, unknown and truncated GGUF calls never reach the engine', { tim
     { index: 0, id: 'first', function: { name: 'read', arguments: '{"path":"file"}' } },
     { index: 1, id: 'second', function: { name: 'read', arguments: '{"path":"file","limit":1.5}' } },
   ] }], 'tool_calls');
-  for (const reply of [batch, call('read', '{'), call('read', '{}'), call('read', '{"path":false}'), call('other'), call('read', '{"path":"file"}', 'length')]) {
+  const missing = stream([{ tool_calls: [{ index: 1, function: { name: 'read', arguments: '{"path":"file"}' } }] }], 'tool_calls');
+  for (const reply of [batch, missing, call(['read']), call('read', '{'), call('read', '{}'), call('read', '{"path":false}'), call('other'), call('read', '{"path":"file"}', 'length')]) {
     replies.push(reply);
-    await run();
+    assert.equal((await run()).type, 'error');
     assert.equal(replies.length, 0);
   }
   assert.ok(!sent.some((m) => m.type === 'gguf_tool'));

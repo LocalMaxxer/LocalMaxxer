@@ -57,9 +57,11 @@ export function toolHistory(history: Msg[], system: string): Msg[] {
 export class ToolCalls {
   private calls = new Map<number, Call>();
 
-  add(delta: { index?: number; id?: string; function?: { name?: string; arguments?: string } }): void {
+  add(delta: { index?: number; id?: string; type?: string; function?: { name?: string; arguments?: string } }): void {
     const { index = 0, id, function: fn } = delta;
     if (!Number.isInteger(index) || index < 0 || index >= 120) throw new Error('Invalid tool call index.');
+    if ((delta.type != null && delta.type !== 'function') || (fn?.name != null && typeof fn.name !== 'string')
+      || (fn?.arguments != null && typeof fn.arguments !== 'string')) throw new Error('Invalid tool call.');
     const call = this.calls.get(index) ?? { id: '', type: 'function', function: { name: '', arguments: '' } };
     if (id) {
       if (typeof id !== 'string' || (call.id && call.id !== id)) throw new Error('Invalid tool call ID.');
@@ -75,7 +77,9 @@ export class ToolCalls {
     if (!this.calls.size && reason !== 'tool_calls') return [];
     if (!tools || !this.calls.size || reason !== 'tool_calls') throw new Error('Incomplete tool call. Try a shorter request.');
     const ids = new Set<string>();
-    return [...this.calls.values()].map((call) => {
+    return Array.from({ length: this.calls.size }, (_, index) => {
+      const call = this.calls.get(index);
+      if (!call) throw new Error('Missing tool call.');
       const { name, arguments: raw } = call.function;
       const schema = tools.find((t) => t.function.name === name)?.function.parameters;
       if (!schema) throw new Error('The model requested an unknown tool.');
