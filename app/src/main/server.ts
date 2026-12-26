@@ -96,6 +96,7 @@ export class ApiServer {
     });
     this.server = server;
     await new Promise<void>((resolve, reject) => {
+      server.once('close', resolve);
       server.once('error', (err) => {
         if (this.server === server) this.stop();
         reject(err);

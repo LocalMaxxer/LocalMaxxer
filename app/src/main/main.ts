@@ -214,6 +214,7 @@ const api = new ApiServer(
 );
 const apiDefaults: ServerConfig = { enabled: false, port: 8317, lan: false, token: '' };
 let apiError = '';
+let apiChange = 0;
 
 function apiEvent(m: Record<string, unknown>): boolean {
   if (m.type === 'model_state') {
@@ -224,14 +225,16 @@ function apiEvent(m: Record<string, unknown>): boolean {
 }
 
 async function configureApi(cfg: ServerConfig): Promise<void> {
+  const change = ++apiChange;
   apiError = '';
   try {
     await api.configure(cfg);
   } catch (e) {
+    if (change !== apiChange) return;
     apiError = e instanceof Error ? e.message : String(e);
     cfg.enabled = false;
   }
-  if (cfg !== settings.server || apiError) {
+  if (change === apiChange && (cfg !== settings.server || apiError)) {
     settings.server = cfg;
     saveSettings(settings);
   }
