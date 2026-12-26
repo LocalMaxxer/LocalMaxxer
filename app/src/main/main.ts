@@ -134,19 +134,19 @@ const TRUSTED = ['unsloth', 'ggml-org', 'bartowski', 'lmstudio-community', 'Qwen
 const repoCache = new Map<string, { at: number; model: string; sha: string; variants: VariantSpec[]; probe: GgufProbe | null; error?: string }>();
 
 const ggufFile = (model: string, variant?: string) => settings.local?.find((x) => x.model === model && (!variant || variant === 'local'))?.file ?? downloads.gguf(model, variant);
-const ggufCache = new Map<string, { mtime: number; tools: boolean; loop?: { arch: string; max: number } }>();
+const ggufCache = new Map<string, { mtime: number; size: number; context: number; tools: boolean; loop?: { arch: string; max: number } }>();
 
 async function ggufSettings(file: string, model: string, variant?: string) {
   try {
-    const { mtimeMs } = await fs.stat(file);
+    const { mtimeMs, size } = await fs.stat(file);
     let hit = ggufCache.get(file);
-    if (hit?.mtime !== mtimeMs) {
-      const { loop, tools } = await localGguf(file);
-      hit = { mtime: mtimeMs, loop, tools };
+    if (hit?.mtime !== mtimeMs || hit.size !== size) {
+      const { context, loop, tools } = await localGguf(file);
+      hit = { mtime: mtimeMs, size, context, loop, tools };
       ggufCache.set(file, hit);
     }
     const saved = settings.loops?.[`${model}/${variant}`];
-    return { tools: hit.tools, loops: hit.loop && loopSettings(hit.loop, saved?.arch === hit.loop.arch ? saved : undefined) };
+    return { context: hit.context, tools: hit.tools, loops: hit.loop && loopSettings(hit.loop, saved?.arch === hit.loop.arch ? saved : undefined) };
   } catch {
     return { tools: false };
   }
@@ -163,7 +163,9 @@ async function modelList(): Promise<DlState[]> {
   }
   return Promise.all(items.map(async (v) => {
     const file = v.custom && v.status === 'done' && ggufFile(v.model, v.variant);
-    return file ? { ...v, ...await ggufSettings(file, v.model, v.variant) } : v;
+    if (!file) return v;
+    const cfg = await ggufSettings(file, v.model, v.variant);
+    return { ...v, ...cfg, context: cfg.context || v.context };
   }));
 }
 

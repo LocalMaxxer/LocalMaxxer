@@ -3922,7 +3922,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   renderAll();
   let custom = '';
   watch(appEl, () => {
-    const key = ggufModels().flatMap((m) => variantsOf(m.id).map((v) => `${m.id}/${v.variant}/${v.status}/${v.loops?.arch}/${v.tools}`)).join(',');
+    const key = ggufModels().flatMap((m) => variantsOf(m.id).map((v) => `${m.id}/${v.variant}/${v.status}/${v.context}/${v.loops?.arch}/${v.tools}`)).join(',');
     if (custom === key) return;
     custom = key;
     renderAll();
