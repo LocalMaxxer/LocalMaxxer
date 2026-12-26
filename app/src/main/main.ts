@@ -13,6 +13,7 @@ import { EngineProcess } from './engine';
 import { PcOverlay } from './pcOverlay';
 import { Vault, runPendingWipe, scheduleWipe, validPin } from './vault';
 import { VideoMaker, VideoToolResult } from './video';
+import { Remote, RemoteCfg } from './remote';
 
 runPendingWipe();
 
@@ -72,7 +73,17 @@ function engineRequest(msg: Record<string, unknown>, types: string[], ms: number
     engineWait.set(id, { types, done: (m) => { clearTimeout(timer); resolve(m); } });
   });
 }
-const pcOverlay = new PcOverlay(ORIGIN, (m) => engine?.send(m) ?? false, engineRequest, (m) => toUI(m));
+const remote = new Remote({
+  emit: (m) => emitRemote(m),
+  workspace: () => settings.agentWorkspace ?? defaultWorkspace(),
+});
+const pcOverlay = new PcOverlay(ORIGIN, (m) => {
+  if (remote.config().enabled && (m as { type?: unknown }).type === 'generate') {
+    void remote.generate(m as Record<string, unknown>);
+    return true;
+  }
+  return engine?.send(m) ?? false;
+}, engineRequest, (m) => toUI(m));
 
 interface Settings {
   modelsDir?: string;
@@ -80,6 +91,7 @@ interface Settings {
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
   maxSpeed?: boolean;
+  remote?: Partial<RemoteCfg>;
 }
 
 function settingsFile(): string {
@@ -222,7 +234,9 @@ async function runVideoTool(m: { id: string; call: string; args?: Record<string,
   } catch (e) {
     r = { ok: false, text: `Rendering failed: ${e instanceof Error ? e.message : String(e)}`, title: 'Video not rendered' };
   }
-  engine?.send({ type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, path: r.path, added: 0, removed: 0 });
+  const toolOut = { type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, path: r.path, added: 0, removed: 0 };
+  if (remote.ownsCall(String(m.call))) remote.toolOutput(toolOut);
+  else engine?.send(toolOut);
 }
 let wiping = false;
 
@@ -293,7 +307,9 @@ async function runBrowserTool(m: { id: string; call: string; name: string; args?
   } catch (e) {
     r = { ok: false, text: e instanceof Error ? e.message : String(e), title: m.name === 'browser' ? 'Browser error' : 'File error' };
   }
-  engine?.send({ type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, path: r.path, added: r.added ?? 0, removed: r.removed ?? 0 });
+  const toolOut = { type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, path: r.path, added: r.added ?? 0, removed: r.removed ?? 0 };
+  if (remote.ownsCall(String(m.call))) remote.toolOutput(toolOut);
+  else engine?.send(toolOut);
 }
 function enginePath(): string {
   if (process.env.LMX_ENGINE) return process.env.LMX_ENGINE;
@@ -305,6 +321,23 @@ function enginePath(): string {
 
 function toUI(msg: unknown): void {
   if (win && !win.isDestroyed()) win.webContents.send('lmx:event', msg);
+}
+
+// Remote-mode events travel the same path as engine events: pcOverlay state,
+// delegated tool dispatch (browser/video), then the renderer.
+function emitRemote(m: Record<string, unknown>): void {
+  if (m && typeof m === 'object') pcOverlay.engineMessage(m);
+  if (m && typeof m.id === 'string' && pcOverlay.owns(m.id)) {
+    const hidden = pcOverlay.hides(m.id);
+    pcOverlay.onEngine(m);
+    if (hidden) return;
+  }
+  if (m && m.type === 'tool_exec') {
+    const t = m as { name?: unknown; id?: unknown; call?: unknown; args?: Record<string, string>; workspace?: string; resolved?: string };
+    if (t.name === 'video') void runVideoTool(t as { id: string; call: string; args?: Record<string, string>; workspace?: string });
+    else void runBrowserTool(t as { id: string; call: string; name: string; args?: Record<string, string>; workspace?: string; resolved?: string });
+  }
+  toUI(m);
 }
 
 function fromOurUI(frameUrl: string | undefined): boolean {
@@ -514,6 +547,7 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     settings = loadSettings();
+    remote.configure(settings.remote);
     agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
     protocol.handle('lmx', serveUI);
     videoMaker.init();
@@ -602,11 +636,22 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       }
       if (type === 'generate') {
         const g = msg as { id?: unknown; agent?: { pc?: unknown } };
+        if (remote.config().enabled) {
+          void remote.generate(msg as Record<string, unknown>);
+          if (g.agent?.pc === true && typeof g.id === 'string') pcOverlay.start(g.id);
+          return true;
+        }
         if (g.agent?.pc === true && typeof g.id === 'string') {
           const ok = engine?.send(msg) ?? false;
           if (ok) pcOverlay.start(g.id);
           return ok;
         }
+      }
+      if (remote.config().enabled) {
+        if (type === 'cancel') remote.cancel(String((msg as { id?: unknown }).id ?? ''));
+        else if (type === 'tool_decision') { remote.decision(msg as { id?: unknown; call?: unknown; allow?: unknown; always?: unknown }); return true; }
+        else if (type === 'tool_answer') { pcOverlay.answered((msg as { id?: unknown }).id); remote.answer(msg as { id?: unknown; call?: unknown; text?: unknown }); return true; }
+        else if (type === 'prime') return true;
       }
       if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
       return engine?.send(msg) ?? false;
@@ -697,6 +742,16 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (process.platform !== 'darwin') win.setTitleBarOverlay({ color: bar, symbolColor: symbols, height: BAR_HEIGHT });
       win.setBackgroundColor(back);
       return true;
+    });
+
+    ipcMain.handle('lmx:remoteConfig', (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (patch !== null && patch !== undefined && typeof patch === 'object') {
+        const cfg = remote.configure(patch as Partial<RemoteCfg>);
+        settings = { ...settings, remote: cfg };
+        saveSettings(settings);
+      }
+      return remote.config();
     });
 
     ipcMain.handle('lmx:agentSettings', (e, patch: unknown) => {

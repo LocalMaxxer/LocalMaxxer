@@ -37,6 +37,7 @@ export interface LmxBridge {
   setTheme(colors: { bar: string; symbols: string; back: string }): Promise<boolean>;
   copy(text: string): Promise<boolean>;
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
+  remoteConfig(patch?: Partial<RemoteSettings> | null): Promise<RemoteSettings | null>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   showAgentBrowser(): Promise<boolean>;
@@ -82,6 +83,13 @@ export interface AgentSettings {
   browser: 'hidden' | 'visible';
   search: 'duckduckgo' | 'bing' | 'brave';
   workspace: string;
+}
+
+export interface RemoteSettings {
+  enabled: boolean;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
 }
 
 export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'paused' | 'done' | 'error';

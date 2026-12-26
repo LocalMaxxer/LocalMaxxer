@@ -16,6 +16,15 @@ function titlebar(): HTMLElement {
   let offline = false;
   let image = false;
   let imaging = false;
+  let remoteOn = false;
+  let remoteModel = '';
+  void window.lmx.remoteConfig().then((s) => {
+    if (s && typeof s === 'object') {
+      remoteOn = (s as { enabled?: unknown }).enabled === true;
+      remoteModel = String((s as { model?: unknown }).model ?? '');
+      render();
+    }
+  });
   const pcIc = pcMark(18);
   pcIc.classList.add('dim');
   const pcBtn = h('button', { class: 'tb-btn tb-pc', type: 'button', 'data-tip': 'PC Maxxer (Voice): talk, and Qwen 4 uses your computer', 'aria-label': 'PC Maxxer (Voice)', onclick: () => window.dispatchEvent(new CustomEvent('lmx:pcvoice')) });
@@ -32,7 +41,7 @@ function titlebar(): HTMLElement {
     pill.classList.toggle('ok', on && !offline);
     pill.classList.toggle('bad', offline);
     pill.classList.toggle('busy', busy || imaging);
-    label.textContent = offline ? 'Engine offline' : imaging ? 'Making an image…' : busy ? 'Loading…' : loaded ? `${withBits(nameOf(loaded), variant)} loaded` : image ? 'Qwen-Image-2.1 loaded' : 'No model loaded';
+    label.textContent = offline ? 'Engine offline' : imaging ? 'Making an image…' : busy ? 'Loading…' : loaded ? `${withBits(nameOf(loaded), variant)} loaded` : image ? 'Qwen-Image-2.1 loaded' : remoteOn ? `Remote: ${remoteModel}` : 'No model loaded';
   };
   on((m) => {
     if (m.type === 'hello') offline = false;

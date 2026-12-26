@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, HwReport, ModelRec, Plan, RemoteSettings, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, needRam } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { Step, ToolHandlers, agentHistory, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -183,6 +183,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return p;
   }
   let agentCfg: AgentSettings | null = null;
+  let remoteOn = false;
+  let remoteCfg: RemoteSettings | null = null;
   let maxSpeed = false;
   void window.lmx.perf().then((p) => {
     maxSpeed = !!p?.maxSpeed;
@@ -190,6 +192,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
     renderControls();
+  });
+  void window.lmx.remoteConfig().then((s) => {
+    if (s && typeof s === 'object') {
+      remoteCfg = s as RemoteSettings;
+      remoteOn = remoteCfg.enabled === true;
+      renderControls();
+    }
   });
   interface Task { id: string; title: string; kind: 'agent' | 'shell'; started: number; ended?: number; state: string; chatId?: string; actions?: number; files?: number; added?: number; removed?: number; exit?: number }
   const tasks = new Map<string, Task>();
@@ -234,7 +243,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   const model = () => ctx.plan.models.find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
   const short = (m: ModelRec | null) => m?.short ?? m?.name ?? 'the model';
-  const haveModel = () => !!model() && downloaded.has(model()!.id);
+  const haveModel = () => remoteOn || (!!model() && downloaded.has(model()!.id));
   const ctxSteps = () => CTX_STEPS.filter((s) => s <= (model()?.context_max_model ?? 32768));
   const ctxMax = () => model()?.context_max ?? 32768;
   const VIDEO_MIN_CTX = 32768;
@@ -1552,6 +1561,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   const SECTIONS: [string, string, string][] = [
     ['model', 'memory', 'Model & memory'],
+    ['remote', 'globe', 'Remote LLM'],
     ['models', 'layers', 'Models'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
@@ -1679,6 +1689,52 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }, h('span', { class: 'knob' }));
     const sec = (id: string, ic: string, title: string, ...body: (HTMLElement | null)[]) =>
       h('section', { class: 'set-sec', id: `set-${id}`, 'data-sec': id }, h('h3', { class: 'set-h' }, icon(ic, 16), title), ...body);
+
+    function secRemote(): HTMLElement {
+      const cfg = remoteCfg ?? { enabled: false, baseUrl: 'http://localhost:8080/v1', apiKey: 'your-api-key', model: 'Qwen4-35B-A3B' };
+      const urlIn = h('input', { class: 'set-in', type: 'text', value: cfg.baseUrl, spellcheck: 'false', oninput: async (e: Event) => { remoteCfg = (await window.lmx.remoteConfig({ baseUrl: (e.target as HTMLInputElement).value })) ?? remoteCfg; } }) as HTMLInputElement;
+      const keyIn = h('input', { class: 'set-in', type: 'text', value: cfg.apiKey, spellcheck: 'false', oninput: async (e: Event) => { remoteCfg = (await window.lmx.remoteConfig({ apiKey: (e.target as HTMLInputElement).value })) ?? remoteCfg; } }) as HTMLInputElement;
+      const modelIn = h('input', { class: 'set-in', type: 'text', value: cfg.model, spellcheck: 'false', oninput: async (e: Event) => { remoteCfg = (await window.lmx.remoteConfig({ model: (e.target as HTMLInputElement).value })) ?? remoteCfg; } }) as HTMLInputElement;
+      const testOut = h('span', { class: 'set-note' });
+      const testBtn = h('button', {
+        class: 'btn btn-sm btn-ghost', type: 'button',
+        onclick: async () => {
+          testBtn.replaceChildren(h('span', { class: 'spinner-sm' }));
+          testOut.textContent = '';
+          try {
+            const base = (remoteCfg?.baseUrl ?? cfg.baseUrl).trim().replace(/\/+$/, '');
+            const res = await fetch(`${base}/chat/completions`, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json', ...(remoteCfg?.apiKey || cfg.apiKey ? { authorization: `Bearer ${remoteCfg?.apiKey || cfg.apiKey}` } : {}) },
+              body: JSON.stringify({ model: (remoteCfg?.model ?? cfg.model).trim(), messages: [{ role: 'user', content: 'Reply with the single word: ok' }], stream: false, max_tokens: 16 }),
+            });
+            if (!res.ok) { testOut.textContent = `Failed: the endpoint answered ${res.status}.`; return; }
+            const j = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+            const reply = j.choices?.[0]?.message?.content ?? '';
+            testOut.textContent = `Connected. The remote model answered: “${reply.trim().slice(0, 80)}”.`;
+          } catch (e) {
+            testOut.textContent = `Failed: ${e instanceof Error ? e.message : String(e)}`;
+          } finally {
+            testBtn.replaceChildren('Test connection');
+          }
+        },
+      }, 'Test connection');
+      return sec('remote', 'globe', 'Remote LLM',
+        h('div', { class: 'card set-card' },
+          setRow('Use a remote computer for the AI', 'On: chat, PC Maxxer and the video skill get their answers from an OpenAI-compatible server on your network. Voice typing, files and the browser still run on this PC.', h('button', {
+            class: `switch ${remoteOn ? 'on' : ''}`, role: 'switch', 'aria-checked': String(remoteOn), type: 'button',
+            onclick: async () => { remoteCfg = (await window.lmx.remoteConfig({ enabled: !remoteOn })) as RemoteSettings | null; remoteOn = remoteCfg?.enabled === true; renderModels(); renderControls(); },
+          }, h('span', { class: 'knob' }))),
+          remoteOn ? h('div', null,
+            setRow('Server address', 'The OpenAI-compatible endpoint, e.g. http://localhost:8080/v1.', urlIn),
+            setRow('API key', 'Sent as a Bearer token. Leave as-is for a local server that needs none.', keyIn),
+            setRow('Model name', 'The exact model id the server serves.', modelIn),
+            h('div', { class: 'set-row' }, setRow('Check the connection', 'Sends a tiny test message to the server.', testBtn), testOut),
+            h('div', { class: 'set-note' }, icon('info', 14), 'Images attached to a message are sent to the remote model as text only — remote vision depends on the server.'),
+          ) : null,
+        ),
+      );
+    }
     const nav = h('nav', { class: 'set-nav' },
       h('button', { class: 'set-back', type: 'button', onclick: () => showView('chat') }, icon('chevron', 14), 'Back to chat'),
       ...SECTIONS.map(([id, ic, label]) => h('button', {
@@ -1819,6 +1875,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           setRow('Scan again', 'Re-check the hardware after an upgrade or driver update.', h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => onRescan() }, icon('refresh', 14), 'Re-scan')),
         ),
       ),
+      secRemote(),
       sec('about', 'info', 'About & updates', h('div', { class: 'card set-card' }, updateRow())),
     );
     const scroller = h('div', { class: 'set-scroll' }, content);
@@ -2138,7 +2195,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   input.addEventListener('input', () => {
     const m = model();
-    if (m && haveModel() && !loadedId && !loading && !active && input.value.trim().length >= 2) loadModel(m.id);
+    if (m && !remoteOn && haveModel() && !loadedId && !loading && !active && input.value.trim().length >= 2) loadModel(m.id);
   });
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -2190,11 +2247,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (isPcChat()) {
       const q = pcModel();
       if (!(await pcAllowed(false))) return;
-      if (!q || !downloaded.has(q.id)) {
+      if (q && !remoteOn && !downloaded.has(q.id)) {
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;
       }
-      if (q.id !== ctx.modelId) {
+      if (q && q.id !== ctx.modelId) {
         ctx.modelId = q.id;
         store.save('model', q.id);
       }
@@ -2265,7 +2322,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function run(chat: Chat, opts: { thinking?: boolean; perm?: 'bypass' | 'ask'; tools?: boolean; model?: string } = {}) {
     const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? model();
-    if (!m || !downloaded.has(m.id)) return;
+    if (!m || (!remoteOn && !downloaded.has(m.id))) return;
     const refs = chat.messages.flatMap((x) => x.files ?? []);
     if (filesMissing(refs)) {
       void prefetch(refs).then(() => run(chat, opts));
@@ -2273,7 +2330,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     const think = opts.thinking ?? thinking;
     const mode = opts.perm ?? permMode;
-    const usePc = !chat.video && !!(chat.pc ?? pcOn) && /^qwen4/i.test(m.id);
+    const usePc = !chat.video && !!(chat.pc ?? pcOn) && (remoteOn || /^qwen4/i.test(m.id));
     const useTools = usePc || ((opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false);
     chat.model = chat.model ?? m.id;
     if (chat.video) {
@@ -2289,7 +2346,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const reply: Msg = useTools ? { role: 'assistant', text: '', agent: true, steps: [], at: Date.now() } : { role: 'assistant', text: '', at: Date.now() };
     chat.messages.push(reply);
     touch(chat);
-    if (loadedId !== m.id) loading = true;
+    if (!remoteOn && loadedId !== m.id) loading = true;
     renderAll();
     const el = chat === current ? msgs.querySelector<HTMLElement>(`[data-i="${chat.messages.length - 1}"]`) : null;
     const body = (el?.querySelector('.agent-steps, .md') as HTMLElement | null) ?? h('div', { class: reply.agent ? 'agent-steps' : 'md' });
@@ -2801,7 +2858,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const id = newId('k');
     const msg: Msg = { role: 'assistant', text: '' };
     active = { id, msg, body: h('div', null), sentAt: performance.now(), firstAt: null, tokens: 0, thinkAt: null, kind: 'compact', upTo: chat.messages.length, turn: 0 };
-    if (loadedId !== m.id) loading = true;
+    if (!remoteOn && loadedId !== m.id) loading = true;
     setBusy(true);
     renderCompactBar();
     send({ type: 'generate', id, chat: chat.id, messages: history, effort: 'off', max_tokens: 1500, model: m.id, context: contextLen(), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id) });

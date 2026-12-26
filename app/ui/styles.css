@@ -594,6 +594,8 @@ button:active:not(:disabled), .chip:active:not(:disabled) { transform: scale(0.9
 .set-text { min-width: 0; flex: 1; }
 .set-title { font-weight: 500; font-size: 14px; }
 .set-sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; overflow-wrap: anywhere; }
+.set-in { min-width: 240px; max-width: 340px; background: var(--bg2, rgba(255,255,255,0.06)); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 7px 10px; font-size: 13px; font-family: inherit; }
+.set-in:focus { outline: 1px solid var(--accent, #6ea8fe); border-color: var(--accent, #6ea8fe); }
 .set-note { display: flex; align-items: flex-start; gap: 8px; padding: 10px 0 14px; color: var(--muted); font-size: 12.5px; border-top: 1px solid var(--line); }
 .set-note .icon { margin-top: 2px; flex: none; }
 .mem-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; padding: 14px 0; }
