@@ -47,6 +47,7 @@ function dialog(title: string, sub: string, list: HTMLElement, search?: HTMLElem
   document.body.append(back);
 }
 
+const DORY = 'Me-Daniel/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF';
 export const dorySetup = () => window.lmx.openLink('https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF#llamacpp');
 
 export function openHub(): void {
@@ -71,6 +72,11 @@ export function openHub(): void {
         h('div', { class: 'vr-main' }, h('div', { class: 'vr-label' }, repo), h('div', { class: 'vr-note' }, [r.probe?.arch, 'llama.cpp'].filter(Boolean).join(' · '))),
         h('button', { class: 'link-btn', type: 'button', onclick: () => void window.lmx.openLink('https://huggingface.co/' + repo) }, 'Model card'),
       ),
+      ...(r.probe?.arch === 'dory2' || repo === DORY ? [h('div', { class: 'vr-row' },
+        h('div', { class: 'vr-main' }, h('div', { class: 'vr-label' }, 'Dory 2 · 2 loops · 512 thinking tokens'),
+          h('div', { class: 'vr-note' }, 'Requires a llama-server build with Dory 2 support. Change loops in Settings after downloading.')),
+        h('button', { class: 'link-btn', type: 'button', onclick: dorySetup }, 'Build instructions'),
+      )] : []),
       ...r.variants.map((v) => {
         const slot = h('div', { class: 'vr-act' });
         const start = async () => {
@@ -83,7 +89,7 @@ export function openHub(): void {
         slot.append(v.status === 'missing' ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void start() }, icon('download', 14), 'Download') : downloadPanel(r.model, { variant: v.id }));
         return h('div', { class: 'vr-row' }, h('div', { class: 'vr-main' },
           h('div', { class: 'vr-label' }, v.label, ' · ', v.bytes < 1e9 ? `${fmt(v.bytes / 1e6)} MB` : `${fmt(v.bytes / 1e9, 1)} GB`, v.parts > 1 ? ` · ${v.parts} parts` : ''),
-          h('div', { class: 'vr-note' }, v.note),
+          h('div', { class: 'vr-note' }, repo === DORY && v.label.includes('Q4_K_M') ? 'Recommended · ' + v.note : v.note),
         ), slot);
       }),
     );
@@ -93,6 +99,7 @@ export function openHub(): void {
     const q = input.value.trim().replace(/^https:\/\/huggingface\.co\//i, '').replace(/\/$/, '');
     if (!q) return list.replaceChildren(
       h('div', { class: 'vr-group-title' }, 'Try a repository'),
+      repoRow(DORY, 'Dory 2 · Q4_K_M · 2 loops · 512 thinking tokens'),
       repoRow('AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF', 'Muse Glimmer 1.5'),
       repoRow('AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF', 'Qwen 4'),
     );
