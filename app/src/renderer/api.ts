@@ -38,6 +38,7 @@ export interface LmxBridge {
   copy(text: string): Promise<boolean>;
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
   remoteConfig(patch?: Partial<RemoteSettings> | null): Promise<RemoteSettings | null>;
+  remoteTest(): Promise<{ ok: boolean; text: string } | null>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   showAgentBrowser(): Promise<boolean>;

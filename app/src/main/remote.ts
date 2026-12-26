@@ -103,6 +103,39 @@ export class Remote {
     return { ...this.cfg };
   }
 
+  // Non-streaming connection test. Runs in the Node main process, so it is
+  // NOT subject to renderer CORS (the Settings "Test connection" button).
+  async test(): Promise<{ ok: boolean; text: string }> {
+    const url = `${this.cfg.baseUrl}/chat/completions`;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 15_000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(this.cfg.apiKey ? { authorization: `Bearer ${this.cfg.apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: this.cfg.model,
+          messages: [{ role: 'user', content: 'Reply with the single word: ok' }],
+          stream: false,
+          max_tokens: 16,
+        }),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return { ok: false, text: `Failed: the endpoint answered ${res.status}.` };
+      const j = (await res.json()) as { choices?: { message?: { content?: string } }[] };
+      const reply = j.choices?.[0]?.message?.content ?? '';
+      return { ok: true, text: `Connected. The remote model answered: “${reply.trim().slice(0, 80)}”.` };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return { ok: false, text: /abort/i.test(msg) ? 'Failed: the server did not answer within 15 seconds.' : `Failed: ${msg}` };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   owns(id: string): boolean {
     return this.gens.has(id);
   }

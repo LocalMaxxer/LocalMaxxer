@@ -1701,17 +1701,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         onclick: async () => {
           testBtn.replaceChildren(h('span', { class: 'spinner-sm' }));
           testOut.textContent = '';
+          // The request runs in the main process (lmx:remoteTest) — renderer
+          // fetch to a LAN http:// endpoint is blocked by CORS.
           try {
-            const base = (remoteCfg?.baseUrl ?? cfg.baseUrl).trim().replace(/\/+$/, '');
-            const res = await fetch(`${base}/chat/completions`, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', ...(remoteCfg?.apiKey || cfg.apiKey ? { authorization: `Bearer ${remoteCfg?.apiKey || cfg.apiKey}` } : {}) },
-              body: JSON.stringify({ model: (remoteCfg?.model ?? cfg.model).trim(), messages: [{ role: 'user', content: 'Reply with the single word: ok' }], stream: false, max_tokens: 16 }),
-            });
-            if (!res.ok) { testOut.textContent = `Failed: the endpoint answered ${res.status}.`; return; }
-            const j = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-            const reply = j.choices?.[0]?.message?.content ?? '';
-            testOut.textContent = `Connected. The remote model answered: “${reply.trim().slice(0, 80)}”.`;
+            const r = await window.lmx.remoteTest();
+            testOut.textContent = r?.text ?? 'Failed: the main process returned nothing.';
           } catch (e) {
             testOut.textContent = `Failed: ${e instanceof Error ? e.message : String(e)}`;
           } finally {

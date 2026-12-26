@@ -754,6 +754,11 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       return remote.config();
     });
 
+    ipcMain.handle('lmx:remoteTest', async (e) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      return remote.test();
+    });
+
     ipcMain.handle('lmx:agentSettings', (e, patch: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
       if (patch && typeof patch === 'object') {

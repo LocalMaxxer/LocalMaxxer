@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('lmx', {
   copy: (text: string): Promise<boolean> => ipcRenderer.invoke('lmx:copy', text),
   agentSettings: (patch?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:agentSettings', patch ?? null),
   remoteConfig: (patch?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:remoteConfig', patch ?? null),
+  remoteTest: (): Promise<unknown> => ipcRenderer.invoke('lmx:remoteTest'),
   chooseWorkspace: (): Promise<string | null> => ipcRenderer.invoke('lmx:chooseWorkspace'),
   perf: (patch?: unknown): Promise<{ maxSpeed: boolean } | null> => ipcRenderer.invoke('lmx:perf', patch ?? null),
   showAgentBrowser: (): Promise<boolean> => ipcRenderer.invoke('lmx:showAgentBrowser'),
