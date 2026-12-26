@@ -89,7 +89,11 @@ export function openHub(): void {
   const search = async () => {
     const id = ++seq;
     const q = input.value.trim().replace(/^https:\/\/huggingface\.co\//i, '').replace(/\/$/, '');
-    if (!q) return message('Search by model name or enter a Hugging Face repository.');
+    if (!q) return list.replaceChildren(
+      h('div', { class: 'vr-group-title' }, 'Try a repository'),
+      repoRow('AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF', 'Muse Glimmer 1.5'),
+      repoRow('AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF', 'Qwen 4'),
+    );
     if (/^[\w.-]+\/[\w.-]+$/.test(q)) return show(q);
     message('Searching Hugging Face…');
     const r = await window.lmx.hubSearch(q);
