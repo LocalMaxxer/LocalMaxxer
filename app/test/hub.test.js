@@ -80,6 +80,11 @@ test('loop controls follow the GGUF architecture and its supported range', async
   assert.equal(await read('llama', { 'dory2.num_loops': 4 }), undefined);
 });
 
+test('a truncated GGUF header cannot be registered as a local model', async (t) => {
+  const read = await gguf(t);
+  await assert.rejects(read('llama', { 'general.name': Buffer.concat([int(8), int(50), int(0)]) }), /header/);
+});
+
 test('tool support requires both tools and calls in one chat template', async (t) => {
   const read = await gguf(t);
   const key = 'tokenizer.chat_template';

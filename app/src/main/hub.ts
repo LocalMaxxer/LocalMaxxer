@@ -318,7 +318,7 @@ export async function localGguf(file: string) {
     const b = Buffer.alloc(1 << 20);
     const { bytesRead } = await f.read(b, 0, b.length, 0);
     const p = parseHeader(b.subarray(0, bytesRead));
-    if (bytesRead < 24 || (p !== 'more' && !p.arch)) throw new Error('Could not read the model header.');
+    if (p === 'more' ? bytesRead < b.length : !p.arch) throw new Error('Could not read the model header.');
     const loop = p !== 'more' && p.maxLoops ? { arch: p.arch, max: p.maxLoops } : undefined;
     const tools = await localTools(f, b.subarray(0, bytesRead)).catch(() => false);
     return { model: 'local-' + suffix(file), file, context: p === 'more' ? 0 : p.context, loop, tools };
