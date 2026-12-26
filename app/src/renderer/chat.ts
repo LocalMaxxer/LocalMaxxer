@@ -205,7 +205,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let effort: Effort = store.load<Effort>('effort', store.load<boolean>('thinking', false) ? 'high' : 'off');
   let toolsOn = false;
   const chatTools = (): boolean => current?.tools ?? toolsOn;
-  const permissions = (id = '') => store.load<'bypass' | 'ask'>('permMode', /^(hf|local)-/.test(id) ? 'ask' : 'bypass');
+  const isGguf = (id: string | null) => /^(hf|local)-/.test(id ?? '');
+  const permissions = (id = '') => store.load<'bypass' | 'ask'>('permMode', isGguf(id) ? 'ask' : 'bypass');
   const RESEARCH = { quick: { lookups: 4, secs: 90 }, balanced: { lookups: 8, secs: 240 }, deep: { lookups: 16, secs: 600 } };
   const THINK = { short: 1000, medium: 3000, long: 12000, none: 0 };
   type Research = keyof typeof RESEARCH;
@@ -279,7 +280,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const hello = greeting();
 
   const models = () => ctx.plan.models.concat(ggufModels(variantOf));
-  const installed = (id: string) => /^(hf|local)-/.test(id) ? variantsOf(id).some((v) => v.status === 'done') : downloaded.has(id);
+  const installed = (id: string) => isGguf(id) ? variantsOf(id).some((v) => v.status === 'done') : downloaded.has(id);
   const pickedModel = () => models().find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
   const canVideo = (m: ModelRec | null | undefined): boolean => !!m && /^qwen/i.test(m.id) && m.tools !== false;
   const videoModel = (): ModelRec | null => (canVideo(pickedModel()) ? pickedModel() : ctx.plan.models.find((m) => canVideo(m) && downloaded.has(m.id)) ?? ctx.plan.models.find(canVideo) ?? null);
@@ -337,7 +338,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function variantOf(id: string) {
     const pick = store.load<string | null>(`variant.${id}`, null);
-    if (!/^(hf|local)-/.test(id)) return pick ?? ctx.plan.models.find((x) => x.id === id)?.plan?.pack ?? null;
+    if (!isGguf(id)) return pick ?? ctx.plan.models.find((x) => x.id === id)?.plan?.pack ?? null;
     const ready = variantsOf(id).filter((v) => v.status === 'done');
     return ready.find((v) => v.variant === pick)?.variant ?? ready[0]?.variant ?? null;
   }
@@ -1919,7 +1920,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     };
     const lm = models().find((x) => x.id === loadedId) ?? null;
     const cm = model();
-    const vlabel = (id: string) => variantsOf(id).find((v) => v.variant === variantOf(id))?.label ?? '';
+    const vlabel = (id: string) => variantsOf(id).find((v) => v.variant === loadedVariant)?.label ?? '';
     const clearBtn = h('button', {
       class: `btn btn-sm ${clearArmed ? 'btn-danger' : 'btn-ghost'}`,
       disabled: !chats.length || !!active,
@@ -1965,7 +1966,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       sec('model', 'memory', 'Model & memory',
         h('div', { class: 'card set-card' },
           setRow(lm ? `${lm.name} is loaded` : loading ? 'Loading…' : 'No model loaded', lm ? `${vlabel(lm.id)} · ${ctxLabel(loadedCtx)} context${lm.turbo ? ' · Turbo on' : ''}` : 'Loads automatically when you send a message.', loadSw),
-          h('div', { class: 'mem-grid' },
+          isGguf(loadedId) ? h('div', { class: 'set-sub' }, 'The built-in engine cannot measure memory used by llama-server.') : h('div', { class: 'mem-grid' },
             memBar('RAM', mem.ram_mb, ctx.hw.ram.total_gb, 'Model files and working memory used by the engine'),
             memBar('Graphics memory', mem.vram_mb, g ? g.vram_gb : null, gpuOff ? `Not used: ${gpuOff}` : 'Model layers and the expert cache on the GPU'),
           ),
@@ -2976,8 +2977,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       prompt: lastStats?.prompt_tokens,
       reused: lastStats?.prefilled_tokens,
       speed: lastStats?.tok_s,
-      ram_mb: mem.ram_mb,
-      vram_mb: mem.vram_mb,
+      ram_mb: isGguf(loadedId) ? null : mem.ram_mb,
+      vram_mb: isGguf(loadedId) ? null : mem.vram_mb,
       messages: current?.messages.length ?? 0,
       compacted: !!current?.summary,
       canCompact: !!current && current.messages.length > 1 && !active && haveModel(),
@@ -3186,7 +3187,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function jobModel(kind: string): ModelRec | null {
     const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && downloaded.has(x.id) && (kind !== 'video' || canVideo(x));
     const cur = pickedModel();
-    if (usable(cur) && !/^(hf|local)-/.test(cur.id)) return cur;
+    if (usable(cur) && !isGguf(cur.id)) return cur;
     const all = ctx.plan.models.filter(usable);
     return all.find((x) => /qwen/i.test(x.id)) ?? all[0] ?? null;
   }
