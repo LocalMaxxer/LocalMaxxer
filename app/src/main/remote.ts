@@ -427,9 +427,20 @@ export class Remote {
       return { ok: true, title: 'Listed a folder', detail: text, model: clip(`Contents of ${p}:\n${text}`, MODEL_MAX), path: p };
     }
     const num = (v?: string) => (v && Number.isFinite(Number(v)) ? Number(v) : undefined);
-    const r = readDoc(p, num(args.offset), num(args.limit));
-    if (!r.ok) return err(r.title ?? 'Could not read', r.text);
-    return { ok: true, title: r.title ?? 'Read a file', detail: clip(r.text, 40_000), model: clip(r.text, MODEL_MAX), path: p };
+    if (isDoc(p)) {
+      const r = readDoc(p, num(args.offset), num(args.limit));
+      if (!r.ok) return err(r.title ?? 'Could not read', r.text);
+      return { ok: true, title: r.title ?? 'Read a file', detail: clip(r.text, 40_000), model: clip(r.model ?? r.text, MODEL_MAX), path: p };
+    }
+    // Plain text file: line-windowed read like the engine does.
+    let content: string;
+    try { content = fsSync.readFileSync(p, 'utf8'); } catch (e) { return err('Could not read', e instanceof Error ? e.message : String(e)); }
+    const lines = content.split('\n');
+    const s = Math.max(0, (num(args.offset) ?? 1) - 1);
+    const e2 = Math.min(lines.length, s + (num(args.limit) ?? 400));
+    const more = e2 < lines.length ? `\n… ${lines.length - e2} more lines. Read again with offset=${e2 + 1}.` : '';
+    const body = lines.slice(s, e2).join('\n');
+    return { ok: true, title: `Read ${path.basename(p)} · ${lines.length} lines`, detail: clip(body, 40_000), model: clip(`${p} (${lines.length} lines of text):\n${body}${more}`, MODEL_MAX), path: p };
   }
 
   private async toolWrite(args: Record<string, string>, ws: string): Promise<ToolOut> {

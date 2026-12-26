@@ -75,24 +75,26 @@ function Get-WindowText([IntPtr]$h) {
 }
 
 function Get-VisibleWindows {
+  # Enumerate top-level windows via UIAutomation (scriptblock->delegate + EnumWindows
+  # does NOT bind reliably under PS 5.1: "does not contain a method named EnumWindows").
   $list = @()
-  $cb = [W32+EnumProc]{
-    param($h, $l)
-    if ([W32]::IsWindowVisible($h)) {
-      $t = Get-WindowText $h
-      if ($t.Trim().Length -gt 0) {
-        $r = New-Object W32+RECT
-        [void][W32]::GetWindowRect($h, [ref]$r)
-        if (($r.R - $r.L) -gt 80 -and ($r.B - $r.T) -gt 60) {
-          $script:winList += [pscustomobject]@{ h = $h; title = $t }
-        }
-      }
+  try {
+    $root = [System.Windows.Automation.AutomationElement]::RootElement
+    $tops = $root.FindAll([System.Windows.Automation.TreeScope]::Children, [System.Windows.Automation.Condition]::TrueCondition)
+    foreach ($w in $tops) {
+      try {
+        $t = [string]$w.Current.Name
+        if ($t.Trim().Length -eq 0) { continue }
+        $h = [IntPtr]$w.Current.NativeWindowHandle
+        if ($h -eq [IntPtr]::Zero) { continue }
+        if (-not [W32b]::IsWindowVisible($h)) { continue }
+        # No size filter: close/focus match by title, and UIA BoundingRectangle
+        # is unreliable for minimized windows (-Infinity or tiny).
+        $list += [pscustomobject]@{ h = $h; title = $t }
+      } catch { continue }
     }
-    return $true
-  }
-  $script:winList = @()
-  [void][W32]::EnumerWindows($cb, [IntPtr]::Zero)
-  return $script:winList
+  } catch { }
+  return $list
 }
 Add-Type -TypeDefinition @"
 using System;
@@ -111,7 +113,7 @@ function Take-Snapshot {
   $cond = [System.Windows.Automation.Condition]::TrueCondition
   $all = $el.FindAll([System.Windows.Automation.TreeScope]::Descendants, $cond)
   $out = @()
-  $screen = [System.Windows.SystemParameters]::PrimaryScreenWidth * [System.Windows.SystemParameters]::PrimaryScreenHeight
+  $screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width * [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Height
   foreach ($c in $all) {
     if ($out.Count -ge $max) { break }
     try {
@@ -276,10 +278,10 @@ switch ($action) {
   'close' {
     $needle = [string]$r.window
     $wins = Get-VisibleWindows | Where-Object { $_.title -like "*$needle*" } | Select-Object -First 1
-    if (-not $wins) { $result = @{ ok = $false; text = "No open window with “$needle” in its title." }; break }
+    if (-not $wins) { $result = @{ ok = $false; text = "No open window with $needle in its title." }; break }
     $res = [IntPtr]::Zero
     [void][W32]::SendMessageTimeoutW($wins.h, 16, [IntPtr]::Zero, [IntPtr]::Zero, 2, 2000, [ref]$res)
-    $result.text = "Closed “$($wins.title)”."
+    $result.text = "Closed $($wins.title)."
     Start-Sleep -Milliseconds 500
     $result.snapshot = @((Take-Snapshot) | ForEach-Object { $_.line })
     break
@@ -287,10 +289,10 @@ switch ($action) {
   'focus' {
     $needle = [string]$r.window
     $wins = Get-VisibleWindows | Where-Object { $_.title -like "*$needle*" } | Select-Object -First 1
-    if (-not $wins) { $result = @{ ok = $false; text = "No open window with “$needle” in its title." }; break }
+    if (-not $wins) { $result = @{ ok = $false; text = "No open window with $needle in its title." }; break }
     [void][W32]::ShowWindow($wins.h, 9)  # SW_RESTORE
     [void][W32]::SetForegroundWindow($wins.h)
-    $result.text = "Focused “$($wins.title)”."
+    $result.text = "Focused $($wins.title)."
     Start-Sleep -Milliseconds 500
     $result.snapshot = @((Take-Snapshot) | ForEach-Object { $_.line })
     break
@@ -352,7 +354,9 @@ switch ($action) {
         if ([string]::IsNullOrWhiteSpace($text) -and -not $r.enter) { $result = @{ ok = $false; text = 'type needs text=' } ; break }
         if ($text) { Send-Text $text }
         if ($r.enter) { Start-Sleep -Milliseconds 80; Send-KeyCombo 'enter' }
-        $result.text = "Typed$(if ($text) { " “$($text.Substring(0, [Math]::Min(60, $text.Length)))”" })$(if ($r.enter) { ' and pressed Enter' }) into the focused field."
+        $snippet = ''
+        if ($text) { $snippet = ' "' + $text.Substring(0, [Math]::Min(60, $text.Length)) + '"' }
+        $result.text = "Typed$snippet$(if ($r.enter) { ' and pressed Enter' }) into the focused field."
       }
       'key' {
         $keys = [string]$r.keys
@@ -392,7 +396,7 @@ switch ($action) {
         $result.text = "Dragged from $sx,$sy to $tx,$ty."
       }
       default {
-        $result = @{ ok = $false; text = "Unknown action “$action”. Actions: open, close, focus, click, double_click, right_click, type, key, scroll, drag, move, wait, look." }
+        $result = @{ ok = $false; text = "Unknown action $action. Actions: open, close, focus, click, double_click, right_click, type, key, scroll, drag, move, wait, look." }
       }
     }
     Start-Sleep -Milliseconds 450
