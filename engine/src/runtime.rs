@@ -712,6 +712,7 @@ pub struct GenParams {
     pub summary: bool,
     pub fold: bool,
     pub plain: bool,
+    pub api: bool,
     pub tools: bool,
     pub name: bool,
     pub real: bool,
@@ -719,12 +720,9 @@ pub struct GenParams {
 }
 
 impl GenParams {
-    pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
-        if effort == Effort::Off {
-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
-        } else {
-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
-        }
+    pub fn for_effort(effort: Effort, max_tokens: usize, lfm: bool) -> GenParams {
+        let (temp, top_k, top_p) = if lfm { (0.2, 80, 1.0) } else if effort == Effort::Off { (0.7, 20, 0.8) } else { (1.0, 20, 0.95) };
+        GenParams { effort, temp, top_k, top_p, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, api: false, tools: false, name: false, real: false, form: None }
     }
 }
 
@@ -895,7 +893,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
         Ok(lg) => {
             let stops: Vec<u32> = ["<｜User｜>", "<｜Assistant｜>", "<｜System｜>", "<｜begin▁of▁sentence｜>"].iter().filter_map(|t| tok.special(t)).chain(Some(tok.eos)).collect();
             let marks: Vec<u32> = out.think_start.into_iter().chain(out.think_end).collect();
-            let ban: Vec<u32> = if params.no_tools { out.dsml.into_iter().collect() } else { Vec::new() };
+            let ban: Vec<u32> = if params.no_tools || params.api { out.dsml.into_iter().collect() } else { Vec::new() };
             let words = d.words.clone();
             let writer = |lg: Vec<f32>| {
                 let mut w = deepseek::Writer::new(ids, lg, ban.clone(), deepseek::Dice::new(seed(&start)), turbo, stops.clone(), words.clone());
@@ -912,7 +910,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
                 tok.encode("I").first().filter(|k| share_of(&open, **k) < 0.5).into_iter().for_each(|k| lg[*k as usize] = -1e9);
             }
             let mut w = writer(lg);
-            let aside = params.summary || about_users(tok, ids);
+            let aside = params.api || params.summary || about_users(tok, ids);
             let mut firm = false;
             let mut leads: Vec<u32> = Vec::new();
             let (mut cut, mut rounds) = (usize::MAX, 0usize);
@@ -940,6 +938,8 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
                 }
                 if let Some(end) = out.think_end.filter(|_| params.think_limit > 0 && out.thinking && out.think_n >= params.think_limit) {
                     w.force(end);
+                } else if params.api {
+                    w.sample(params.temp, params.top_k, params.top_p);
                 }
                 let body = out.call.as_ref().and_then(|c| crate::form::Form::body(c)).filter(|b| b.kind.is_some());
                 w.call(out.call.is_some(), body.as_ref().and_then(|b| b.kind.map(|k| (k, b.text))));
@@ -1665,7 +1665,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
     engine.save_usage();
     out.finish();
     let secs = first.elapsed().as_secs_f64();
-    if !out.thinking && out.call.is_none() {
+    if !params.api && !out.thinking && out.call.is_none() {
         tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
     }
     if let Some(buf) = out.call.take() {
@@ -1852,19 +1852,12 @@ fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: 
 }
 
 fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize, leads: &[u32]) -> Result<Result<Turn, u32>, String> {
-    let own;
-    let params = if engine.tok.lfm_tools {
-        own = GenParams { temp: 0.2, top_k: 80, top_p: 1.0, ..params.clone() };
-        &own
-    } else {
-        params
-    };
     let tok = &engine.tok;
     let cpu = engine.model.as_deref().ok_or("no model is loaded")?;
     let start = Instant::now();
     let mut gpu_guard = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
     let mut max_tokens = params.max_tokens;
-    if let Some(limit) = gpu_guard.as_ref().map(|st| st.model.max_t) {
+    if let Some(limit) = gpu_guard.as_ref().map(|st| st.model.max_t).or_else(|| params.api.then_some(crate::DEFAULT_CONTEXT)) {
         let keep = spare(limit, params);
         if ids.len() + least(limit, params) + keep > limit {
             return if params.fold { Ok(Ok(filled(id, ids.len()))) } else { Err(too_long(ids.len(), limit)) };
@@ -1968,7 +1961,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         logits = logits.map(|l| weary(&l, &heard));
     }
     let mut next = logits.as_ref().map(|lg| pick(lg, &mut rng, true));
-    let watch = leads.len() < 3 && !params.summary && !params.act_first && !about_users(tok, ids);
+    let watch = !params.api && leads.len() < 3 && !params.summary && !params.act_first && !about_users(tok, ids);
     let mut strayed = None;
     if let (true, true, Some(tc)) = (params.act_first, next.is_some(), out.tc.0) {
         let mut lead = vec![tc];
@@ -2110,7 +2103,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     }
     engine.save_usage();
     out.flush();
-    if tok.style == tokenizer::ChatStyle::Qwen4 && !out.thinking && out.call.is_none() {
+    if !params.api && tok.style == tokenizer::ChatStyle::Qwen4 && !out.thinking && out.call.is_none() {
         tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
     }
     if let Some(buf) = out.call.take() {
@@ -2257,11 +2250,11 @@ pub fn settle(engine: &Engine) {
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
     let _perf = crate::os::perf_hold();
-    let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
+    let noted = !params.api && engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
     if noted {
         messages.insert(0, ChatMessage::new("system", &plain_note(&engine, params.effort, params.plain)));
     }
-    if engine.deep.is_none() {
+    if !params.api && engine.deep.is_none() {
         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     }
     let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
@@ -3103,7 +3096,7 @@ impl<'a> Out<'a> {
             said: Vec::new(),
             call: None,
             calls: Vec::new(),
-            tc: if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
+            tc: if params.api { (None, None) } else if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
             lfm: tok.lfm_tools,
             dsml: if tok.style == tokenizer::ChatStyle::DeepSeek { tok.special(tokenizer::DSML) } else { None },
             drafting: false,
@@ -3484,6 +3477,7 @@ impl<'a> Out<'a> {
 }
 pub fn parse_messages(msg: &Json) -> Vec<ChatMessage> {
     if let Some(arr) = msg.get("messages").and_then(|m| m.as_arr()) {
+        let api = msg.bool_of("api").unwrap_or(false);
         let out: Vec<ChatMessage> = arr
             .iter()
             .filter_map(|m| {
@@ -3492,6 +3486,10 @@ pub fn parse_messages(msg: &Json) -> Vec<ChatMessage> {
                     return None;
                 }
                 let mut cm = ChatMessage::new(role, m.str_of("content").unwrap_or(""));
+                if api {
+                    cm.stateless = true;
+                    return Some(cm);
+                }
                 cm.reasoning = m.str_of("reasoning").unwrap_or("").to_string();
                 if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_arr()) {
                     for c in calls {
@@ -3838,4 +3836,17 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
         args = loose_args(rest[e + 1..].split("</function>").next().unwrap_or(""));
     }
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
+}
+
+#[test]
+fn api_messages_are_stateless() {
+    let input = crate::json::parse(r#"{"messages":[{"role":"assistant","content":"Hello","reasoning":"private","tool_calls":[{"name":"read"}]}]}"#).unwrap();
+    let chat = parse_messages(&input);
+    assert!(!chat[0].stateless);
+    assert_eq!(chat[0].reasoning, "private");
+    assert_eq!(chat[0].tool_calls.len(), 1);
+    let api = parse_messages(&input.set("api", true));
+    assert!(api[0].stateless);
+    assert_eq!(api[0].content, "Hello");
+    assert!(api[0].reasoning.is_empty() && api[0].tool_calls.is_empty());
 }

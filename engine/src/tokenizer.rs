@@ -224,6 +224,9 @@ impl Tokenizer {
     }
 
     fn recall(&self, m: &ChatMessage) -> Option<Vec<u32>> {
+        if m.stateless {
+            return None;
+        }
         let said = self.said.lock().ok()?;
         said.get(&said_key(&m.reasoning, &m.content, &m.tool_calls)).or_else(|| said.get(&said_key("", &m.content, &m.tool_calls))).cloned()
     }
@@ -717,6 +720,7 @@ pub struct ChatMessage {
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
+    pub stateless: bool,
 }
 
 #[derive(Clone, Debug)]

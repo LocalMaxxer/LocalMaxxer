@@ -500,6 +500,11 @@ fn handle(msg: Json, state: &Shared) {
                 ipc::send(&error(None, "generate needs an id"));
                 return;
             };
+            let api = msg.bool_of("api").unwrap_or(false);
+            if api && (!lock(state).gens.is_empty() || image::ACTIVE.load(Ordering::SeqCst)) {
+                ipc::send(&error(Some(&gid), "The engine is busy."));
+                return;
+            }
             if image::BUSY.load(Ordering::SeqCst) {
                 ipc::send(&error(Some(&gid), "An image is being made right now. Wait for it to finish, then send your message again."));
                 return;
@@ -549,14 +554,19 @@ fn handle(msg: Json, state: &Shared) {
             let messages = runtime::parse_messages(&msg);
             let on_pc = msg.get("agent").and_then(|a| a.bool_of("pc")).unwrap_or(false);
             let effort = if on_pc { tokenizer::Effort::Off } else { msg.str_of("effort").and_then(tokenizer::Effort::parse).unwrap_or(tokenizer::Effort::Off) };
-            let mut params = runtime::GenParams::for_effort(effort, max_tokens);
+            let mut params = runtime::GenParams::for_effort(effort, max_tokens, engine.tok.lfm_tools);
             params.think_limit = msg.num_of("think_limit").map(|v| v.max(0.0) as usize).unwrap_or(0);
             params.summary = msg.bool_of("summary").unwrap_or(false);
             params.fold = msg.bool_of("fold").unwrap_or(false);
             params.plain = msg.bool_of("plain").unwrap_or(false);
             params.name = msg.bool_of("name").unwrap_or(false);
-            params.real = !turbo_of(&msg);
-            let agent = msg.get("agent").map(|a| {
+            params.real = api || !turbo_of(&msg);
+            if api {
+                params.api = true;
+                params.temp = msg.num_of("temperature").map(|t| t.clamp(0.0, 2.0) as f32).unwrap_or(params.temp);
+                params.top_p = msg.num_of("top_p").map(|p| p.clamp(0.0, 1.0) as f32).unwrap_or(params.top_p);
+            }
+            let agent = msg.get("agent").filter(|_| !api).map(|a| {
                 let mut cfg = tools::AgentCfg::new(a.str_of("workspace").map(std::path::PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(default_workspace));
                 cfg.allow = a.get("allow").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 cfg.bypass = a.bool_of("bypass").unwrap_or(false);
@@ -576,7 +586,7 @@ fn handle(msg: Json, state: &Shared) {
                 cfg
             });
             let asked = &messages[..messages.len() - (params.summary as usize).min(messages.len())];
-            let wanted = tools::wants_tools(asked);
+            let wanted = agent.is_some() && tools::wants_tools(asked);
             let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
             let request = if engine.deep.is_some() { messages.iter().filter(|m| m.role == "user").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n") } else { String::new() };
             let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
