@@ -116,6 +116,7 @@ export function quantVariants(model: string, l: RepoListing): VariantSpec[] {
 }
 export interface GgufProbe {
   arch: string;
+  maxLoops?: number;
   name: string;
   experts: number;
   used: number;
@@ -201,8 +202,12 @@ function parseHeader(b: Buffer): GgufProbe | 'more' {
     }
     const arch = String(kv.get('general.architecture') ?? '');
     const experts = Number(kv.get(`${arch}.expert_count`) ?? 0);
+    const maxLoops = arch === 'dory2' ? Math.min(4, Number(kv.get('dory2.loop_conditioning.max_loops') ?? 4))
+      : arch === 'nanbeige' ? Number(kv.get('nanbeige.num_loops'))
+      : arch === 'inkling2_loop' && kv.get('inkling2_loop.loop.varying') === 1 ? Number(kv.get('inkling2_loop.loop.count')) : 0;
     return {
       arch,
+      maxLoops: Number.isInteger(maxLoops) && maxLoops > 1 && maxLoops <= 64 ? maxLoops : undefined,
       name: String(kv.get('general.name') ?? ''),
       experts,
       used: Number(kv.get(`${arch}.expert_used_count`) ?? 0),
@@ -244,7 +249,8 @@ export async function localGguf(file: string) {
     const { bytesRead } = await f.read(b, 0, b.length, 0);
     const p = parseHeader(b.subarray(0, bytesRead));
     if (bytesRead < 24 || (p !== 'more' && !p.arch)) throw new Error('Could not read the model header.');
-    return { model: 'local-' + suffix(file), file, context: p === 'more' ? 0 : p.context };
+    const loop = p !== 'more' && p.maxLoops ? { arch: p.arch, max: p.maxLoops } : undefined;
+    return { model: 'local-' + suffix(file), file, context: p === 'more' ? 0 : p.context, loop };
   } finally {
     await f.close();
   }
