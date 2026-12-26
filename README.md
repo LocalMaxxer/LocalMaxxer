@@ -427,6 +427,29 @@ Extra models use [llama.cpp](https://github.com/ggml-org/llama.cpp/releases). In
 
 Use a text chat GGUF supported by your version of llama.cpp. The built-in models keep using the LocalMaxxer engine. Tools, PC Maxxer and video generation stay with the built-in models that support them.
 
+## Use LocalMaxxer From Other Apps
+
+Turn on **Settings → Local API → Enable local API server**. The server is off by default. Point an OpenAI-compatible client at `http://127.0.0.1:8317/v1` or change the port before turning it on.
+
+Check the server and list your installed chat models with
+
+```sh
+curl http://127.0.0.1:8317/health
+curl http://127.0.0.1:8317/v1/models
+```
+
+Use an ID from the list in place of `qwen4-35b-a3b` if you have a different model. Set `stream` to `false` for a single JSON response.
+
+```sh
+curl -N http://127.0.0.1:8317/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Hello"}],"stream":true}'
+```
+
+The API shares the app's engine and handles one text chat at a time. If the engine is busy, retry after the current reply finishes. API clients can send system, user and assistant messages and set `temperature`, `top_p`, `max_tokens` and `stop`. They have no access to your saved chats or agent tools. Locking the app stops the server until you unlock it.
+
+For another device on your network, turn on **Allow other devices** before starting the server. Use the computer's IP address in place of `127.0.0.1` and copy the generated key to your client. With a key set, include `-H "Authorization: Bearer $LMX_API_KEY"` on every request. The key is stored in the app's settings. Use a dedicated key and a trusted network. LAN mode uses plain HTTP on all IPv4 interfaces.
+
 ## The Right Model, Picked For You
 
 <p align="center"><img src="assets/screens/onboarding-scan.png" width="100%" alt="LocalMaxxer measuring the processor, memory and graphics card on first launch"></p>
@@ -541,7 +564,7 @@ Yes. The engine runs on **Vulkan**, so it doesn't need CUDA or ROCm. You need a 
 Yes. LocalMaxxer is **free and open source**. There's no account, no subscription and no usage limit.
 
 ### Does LocalMaxxer Send My Data Anywhere?
-No. Chats, files and jobs stay on your computer. LocalMaxxer only goes online in four cases:
+Chats, files and jobs stay on your computer. If you enable the local API, replies go back to the requesting client. LocalMaxxer uses the internet for
 - searching Hugging Face or downloading a model;
 - checking for updates when you click the button;
 - using web tools you've turned on;
