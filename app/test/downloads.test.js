@@ -88,3 +88,17 @@ test('a linked download folder is neither loaded nor removed', async (t) => {
   await d.remove(v.model, v.id);
   assert.equal(fs.readFileSync(path.join(other, file.path), 'utf8'), 'GGUF');
 });
+
+test('changing folders during a scan does not start a download in either folder', async (t) => {
+  const root = fixture(t);
+  let folder = root;
+  const d = new Downloads(() => folder, () => path.join(root, 'catalog.json'), {});
+  d.register(v);
+  const first = d.folder(v.model, v.id);
+  const start = d.start(v.model, v.id);
+  folder = path.join(root, 'other');
+  await start;
+  assert.equal(d.busy(), false);
+  assert.equal(fs.existsSync(first), false);
+  assert.equal(fs.existsSync(d.folder(v.model, v.id)), false);
+});

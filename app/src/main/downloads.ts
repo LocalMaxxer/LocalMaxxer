@@ -310,7 +310,7 @@ export class Downloads extends EventEmitter {
 
   register(v: VariantSpec): void {
     if (!validExtra(v)) throw new Error('Invalid model download.');
-    if (VARIANTS.some((x) => x.model === v.model && x.id === v.id)) return;
+    if (this.live.has(key(v)) || VARIANTS.some((x) => x.model === v.model && x.id === v.id)) return;
     const list = this.extras();
     const i = list.findIndex((x) => x.model === v.model && x.id === v.id);
     if (i >= 0) list[i] = v;
@@ -418,7 +418,7 @@ export class Downloads extends EventEmitter {
       s.error = before.error;
       s.room = before.room;
     }
-    if (state.dir === this.dirOf(v) && !this.live.has(key(v))) this.states.set(key(v), s);
+    if (state.dir === this.dirOf(v) && this.find(v.model, v.id) === v && !this.live.has(key(v))) this.states.set(key(v), s);
     return s;
   }
 
@@ -639,7 +639,7 @@ export class Downloads extends EventEmitter {
     if (!v || this.live.has(key(v))) return;
     this.states.delete(key(v));
     const s = await this.scan(v);
-    if (this.live.has(key(v))) return;
+    if (this.live.has(key(v)) || s.dir !== this.dirOf(v) || this.find(model, variant) !== v) return;
     if (s.status === 'done' && !recheck) {
       this.tell(s);
       return;
