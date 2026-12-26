@@ -77,6 +77,7 @@ struct State {
     bench_running: bool,
     gens: HashMap<String, Arc<AtomicBool>>,
     agents: HashMap<String, std::sync::mpsc::Sender<runtime::AgentMsg>>,
+    gguf: Option<(String, std::sync::mpsc::SyncSender<Json>)>,
     model: Option<LoadedModel>,
     last_activity: Instant,
     idle_unload_secs: u64,
@@ -90,6 +91,7 @@ impl Default for State {
             bench_running: false,
             gens: HashMap::new(),
             agents: HashMap::new(),
+            gguf: None,
             model: None,
             last_activity: Instant::now(),
             idle_unload_secs: 0,
@@ -142,7 +144,17 @@ fn model_state(s: &State, reason: &str) -> Json {
         .set("reason", reason)
 }
 
+fn stop_gguf(s: &mut State) {
+    if let Some((id, _tx)) = s.gguf.take() {
+        if let Some(cancel) = s.gens.remove(&id) {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        s.agents.remove(&id);
+    }
+}
+
 fn unload(s: &mut State) -> bool {
+    stop_gguf(s);
     for flag in s.gens.values() {
         flag.store(true, Ordering::Relaxed);
     }
@@ -213,6 +225,59 @@ fn memory_report(state: &Shared) -> Json {
         .set("vram_mb", vram.map(|v| v as f64 / 1048576.0))
         .set("loaded", s.model.is_some())
         .set("model", s.model.as_ref().map(|m| m.id.clone()))
+}
+
+fn agent_config(a: &Json, gguf: bool) -> Option<tools::AgentCfg> {
+    let workspace = a.str_of("workspace").map(std::path::PathBuf::from).filter(|p| p.is_dir());
+    if gguf && !workspace.as_ref().is_some_and(|p| p.is_absolute()) {
+        return None;
+    }
+    let mut cfg = tools::AgentCfg::new(workspace.unwrap_or_else(default_workspace));
+    cfg.allow = a.get("allow").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    cfg.bypass = a.bool_of("bypass").unwrap_or(false);
+    cfg.video = a.bool_of("video").unwrap_or(false);
+    cfg.pc = a.bool_of("pc").unwrap_or(false);
+    cfg.used = a.bool_of("used").unwrap_or(false);
+    cfg.session = a.str_of("session").unwrap_or("").to_string();
+    cfg.skills = a.get("skills").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(std::path::PathBuf::from)).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+    if cfg.pc {
+        cfg.video = false;
+        cfg.bypass = true;
+    }
+    if let Some(r) = a.get("research") {
+        cfg.web_max = r.num_of("lookups").map(|v| v.clamp(1.0, 100.0) as usize).unwrap_or(cfg.web_max);
+        cfg.web_secs = r.num_of("secs").map(|v| v.clamp(20.0, 7200.0) as u64).unwrap_or(cfg.web_secs);
+    }
+    Some(cfg)
+}
+
+fn gguf_agent(msg: &Json, state: &Shared) -> Result<(), String> {
+    let id = msg.str_of("id").filter(|i| !i.is_empty() && !i.starts_with("chatcmpl-")).ok_or("gguf_agent needs a chat id")?;
+    let agent = msg.get("agent").ok_or("Tools are off.")?;
+    if ["api", "video", "pc"].iter().any(|k| msg.bool_of(k) == Some(true) || agent.bool_of(k) == Some(true)) {
+        return Err("GGUF tools are only available in chat.".into());
+    }
+    let mut cfg = agent_config(agent, true).ok_or("Choose a working folder before using tools.")?;
+    cfg.room = (context_of(msg) * 3 / 5).max(3000);
+    let schema = tools::schema(false).lines().map(json::parse).collect::<Result<Vec<_>, _>>()?;
+    let system = format!("{}\n\n{}{}", tools::STATIC_PROMPT, tools::system_prompt(&cfg), tools::DO_IT);
+    let cancel = Arc::new(AtomicBool::new(false));
+    cfg.cancel = Some(Arc::clone(&cancel));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (calls, queue) = std::sync::mpsc::sync_channel(1);
+    let gid = id.to_string();
+    {
+        let mut s = lock(state);
+        if !s.gens.is_empty() || image::BUSY.load(Ordering::SeqCst) {
+            return Err("The engine is busy.".into());
+        }
+        s.gens.insert(gid.clone(), Arc::clone(&cancel));
+        s.agents.insert(gid.clone(), tx);
+        s.gguf = Some((gid.clone(), calls));
+    }
+    ipc::send(&Json::obj().set("type", "gguf_ready").set("id", id).set("tools", schema.clone()).set("system", system));
+    std::thread::spawn(move || runtime::gguf_agent(gid, cfg, schema, queue, rx, cancel));
+    Ok(())
 }
 
 fn handle(msg: Json, state: &Shared) {
@@ -494,6 +559,23 @@ fn handle(msg: Json, state: &Shared) {
             ipc::send(&Json::obj().set("type", "image_status").set("id", id.as_deref()).set("ready", f.is_some()).set("busy", image::BUSY.load(Ordering::SeqCst)).set("dir", image::dir().to_string_lossy().as_ref()));
         }
 
+        "gguf_agent" => {
+            if let Err(e) = gguf_agent(&msg, state) {
+                ipc::send(&error(id.as_deref(), e));
+            }
+        }
+
+        "gguf_tool" => {
+            let s = lock(state);
+            let Some((_, tx)) = s.gguf.as_ref().filter(|(i, _)| Some(i) == id.as_ref()) else {
+                ipc::send(&error(id.as_deref(), "No GGUF agent is running for this chat."));
+                return;
+            };
+            if tx.try_send(msg).is_err() {
+                ipc::send(&error(id.as_deref(), "Could not start the GGUF tool."));
+            }
+        }
+
         "generate" => {
             runtime::PRIME_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
             let Some(gid) = id.clone() else {
@@ -501,7 +583,11 @@ fn handle(msg: Json, state: &Shared) {
                 return;
             };
             let api = msg.bool_of("api").unwrap_or(false);
-            if api && (!lock(state).gens.is_empty() || image::ACTIVE.load(Ordering::SeqCst)) {
+            let busy = {
+                let s = lock(state);
+                s.gguf.is_some() || api && (!s.gens.is_empty() || image::ACTIVE.load(Ordering::SeqCst))
+            };
+            if busy {
                 ipc::send(&error(Some(&gid), "The engine is busy."));
                 return;
             }
@@ -566,25 +652,7 @@ fn handle(msg: Json, state: &Shared) {
                 params.temp = msg.num_of("temperature").map(|t| t.clamp(0.0, 2.0) as f32).unwrap_or(params.temp);
                 params.top_p = msg.num_of("top_p").map(|p| p.clamp(0.0, 1.0) as f32).unwrap_or(params.top_p);
             }
-            let agent = msg.get("agent").filter(|_| !api).map(|a| {
-                let mut cfg = tools::AgentCfg::new(a.str_of("workspace").map(std::path::PathBuf::from).filter(|p| p.is_dir()).unwrap_or_else(default_workspace));
-                cfg.allow = a.get("allow").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                cfg.bypass = a.bool_of("bypass").unwrap_or(false);
-                cfg.video = a.bool_of("video").unwrap_or(false);
-                cfg.pc = a.bool_of("pc").unwrap_or(false);
-                cfg.used = a.bool_of("used").unwrap_or(false);
-                cfg.session = a.str_of("session").unwrap_or("").to_string();
-                cfg.skills = a.get("skills").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(std::path::PathBuf::from)).filter(|p| p.is_dir()).collect()).unwrap_or_default();
-                if cfg.pc {
-                    cfg.video = false;
-                    cfg.bypass = true;
-                }
-                if let Some(r) = a.get("research") {
-                    cfg.web_max = r.num_of("lookups").map(|v| v.clamp(1.0, 100.0) as usize).unwrap_or(cfg.web_max);
-                    cfg.web_secs = r.num_of("secs").map(|v| v.clamp(20.0, 7200.0) as u64).unwrap_or(cfg.web_secs);
-                }
-                cfg
-            });
+            let agent = msg.get("agent").filter(|_| !api).and_then(|a| agent_config(a, false));
             let asked = &messages[..messages.len() - (params.summary as usize).min(messages.len())];
             let wanted = agent.is_some() && tools::wants_tools(asked);
             let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
@@ -638,7 +706,10 @@ fn handle(msg: Json, state: &Shared) {
         }
 
         "cancel" => {
-            if let Some(flag) = id.as_deref().and_then(|i| lock(state).gens.get(i).cloned()) {
+            let mut s = lock(state);
+            if s.gguf.as_ref().is_some_and(|(i, _)| Some(i) == id.as_ref()) {
+                stop_gguf(&mut s);
+            } else if let Some(flag) = id.as_deref().and_then(|i| s.gens.get(i)) {
                 flag.store(true, Ordering::Relaxed);
             }
         }

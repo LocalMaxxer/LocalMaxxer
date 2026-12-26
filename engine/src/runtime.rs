@@ -2318,6 +2318,71 @@ fn args_json(c: &tokenizer::ToolCall) -> Json {
     j
 }
 
+// GGUF models can only call the tools we advertised, never internal aliases.
+fn gguf_call(msg: &Json, schema: &[Json]) -> Option<tokenizer::ToolCall> {
+    let name = msg.str_of("name")?;
+    let def = schema.iter().filter_map(|t| t.get("function")).find(|f| f.str_of("name") == Some(name))?;
+    let params = def.get("parameters")?;
+    let props = params.get("properties")?;
+    let Json::Obj(args) = msg.get("args")? else { return None };
+    let mut call = tokenizer::ToolCall { name: name.into(), args: Vec::new() };
+    for (key, value) in args {
+        let v = value.as_str()?;
+        if tools::arg(&call, key).is_some() {
+            return None;
+        }
+        match props.get(key)?.str_of("type")? {
+            "string" => {}
+            "integer" if v.parse::<i64>().is_ok() => {}
+            "boolean" if matches!(v, "true" | "false") => {}
+            _ => return None,
+        }
+        call.args.push((key.clone(), v.into()));
+    }
+    for key in params.get("required")?.as_arr()? {
+        tools::arg(&call, key.as_str()?)?;
+    }
+    Some(call)
+}
+
+pub fn gguf_agent(id: String, cfg: tools::AgentCfg, schema: Vec<Json>, queue: std::sync::mpsc::Receiver<Json>, rx: std::sync::mpsc::Receiver<AgentMsg>, cancel: Arc<AtomicBool>) {
+    let mut always = cfg.allow.iter().cloned().collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut web_used = 0;
+    let mut query = String::new();
+    let started = Instant::now();
+    while let Ok(msg) = queue.recv() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Some(cid) = msg.str_of("call").filter(|c| !c.is_empty() && c.len() <= 128 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))) else {
+            ipc::send(&crate::error(Some(&id), "gguf_tool needs a call id"));
+            continue;
+        };
+        let reject = |why: &str| ipc::send(&Json::obj().set("type", "tool_result").set("id", &id).set("call", cid).set("ok", false).set("title", "Tool not run").set("detail", why).set("model", why).set("ms", 0u64));
+        if seen.len() >= 120 || !seen.insert(cid.to_string()) {
+            reject("Duplicate call or tool limit reached.");
+            continue;
+        }
+        let Some(call) = gguf_call(&msg, &schema) else {
+            reject("Unknown tool or invalid arguments.");
+            continue;
+        };
+        if tools::kind(&call.name) == "web" {
+            if web_used >= cfg.web_max || started.elapsed().as_secs() >= cfg.web_secs {
+                skip_tool(&id, cid, &call, "Research limit reached", "Answer the user now with what you found. Do not search or browse again.");
+                continue;
+            }
+            web_used += 1;
+            if let Some(q) = tools::arg(&call, "query") {
+                query = q.chars().take(200).collect();
+            }
+        }
+        while rx.try_recv().is_ok() {}
+        run_tool(&id, cid, cfg.room, &call, &cfg, &mut always, &rx, &cancel, &query);
+    }
+}
+
 fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &tools::AgentCfg, always: &mut std::collections::HashSet<String>, rx: &std::sync::mpsc::Receiver<AgentMsg>, cancel: &AtomicBool, focus: &str) -> tools::ToolOut {
     let base = || Json::obj().set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call));
     ipc::send(&base().set("type", "tool_call"));
@@ -2335,6 +2400,9 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
                 return o;
             }
         }
+    }
+    if cfg.stopped() {
+        return tools::ToolOut::err("Stopped", "The action was stopped.");
     }
     ipc::send(&Json::obj().set("type", "tool_start").set("id", id).set("call", cid));
     let t0 = Instant::now();
@@ -3836,6 +3904,23 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
         args = loose_args(rest[e + 1..].split("</function>").next().unwrap_or(""));
     }
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
+}
+
+#[test]
+fn gguf_tools_match_the_chat_schema() {
+    let schema = tools::schema(false).lines().map(|s| crate::json::parse(s).unwrap()).collect::<Vec<_>>();
+    let valid = |name: &str, args: Json| gguf_call(&Json::obj().set("name", name).set("args", args), &schema).is_some();
+    let file = Json::obj().set("path", "test.txt");
+    assert!(valid("read", file.clone().set("limit", "10")));
+    assert!(valid("write", file.clone().set("content", "")));
+    assert!(!valid("read", file.clone().set("path", "other.txt")));
+    assert!(!valid("read", file.clone().set("limit", "all")));
+    assert!(!valid("read", file.clone().set("bypass", "true")));
+    assert!(!valid("write", file.clone()));
+    assert!(!valid("write", file.clone().set("content", Json::obj())));
+    assert!(!valid("read_file", file.clone()));
+    assert!(!valid("computer", Json::obj().set("action", "look")));
+    assert!(!valid("video", file.set("action", "render")));
 }
 
 #[test]
