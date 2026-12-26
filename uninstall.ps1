@@ -25,7 +25,8 @@ function Read-Manifest([string]$folder) {
   } catch { }
 }
 function Find-Partial([string]$folder) {
-  Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.part\.(sums|sha)$' } | ForEach-Object { $_.Name -replace '\.part\.(sums|sha)$', '' }
+  $pattern = if ((Split-Path -Leaf (Split-Path -Parent $folder)) -like 'hf-*') { '\.gguf\.part\.(sums|sha)$' } else { '\.part\.(sums|sha)$' }
+  Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match $pattern } | ForEach-Object { $_.Name -replace '\.part\.(sums|sha)$', '' }
 }
 function Find-ModelFolder([string]$root) {
   $link = [IO.FileAttributes]::ReparsePoint
@@ -57,11 +58,17 @@ function Remove-Empty([string]$path) {
 }
 function Clear-ModelFolder([string]$folder) {
   if (Get-Item -LiteralPath $folder, (Split-Path -Parent $folder) -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { return }
+  $gguf = (Split-Path -Leaf (Split-Path -Parent $folder)) -like 'hf-*'
   $m = Read-Manifest $folder
-  $names = $m.files.file | Where-Object { $_ -is [string] -and $_ -match '^[^"/\\:*?<>|]+$' -and $_ -notmatch '^\.+$' }
+  $names = $m.files.file | Where-Object { $_ -is [string] -and $_ -match '^[^"/\\:*?<>|]+$' -and $_ -notmatch '^\.+$' -and (-not $gguf -or $_ -like '*.gguf') }
   if ($m) { foreach ($n in 'manifest.json', 'manifest.json.tmp', 'manifest.json.new') { Remove-Own (Join-Path $folder $n) } }
   foreach ($n in $names) { foreach ($e in '', '.sums', '.sha', '.part', '.part.sums', '.part.sha') { Remove-Own (Join-Path $folder "$n$e") } }
   foreach ($n in Find-Partial $folder) { foreach ($e in '.part', '.part.sums', '.part.sha') { Remove-Own (Join-Path $folder "$n$e") } }
+  if ($gguf) {
+    Remove-Empty $folder
+    Remove-Empty (Split-Path -Parent $folder)
+    return
+  }
   $dense = Get-Item -LiteralPath (Join-Path $folder 'dense') -Force -ErrorAction SilentlyContinue
   if ($dense -and -not ($dense.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     if ($names -contains 'drafter.bin') { Get-ChildItem -LiteralPath $dense.FullName -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch '^(output|blk\.\d+\.\w+)\.weight$' } | ForEach-Object { Remove-Own $_.FullName } }

@@ -27,8 +27,15 @@ $share/LocalMaxxer"
 ours() {
   [ -f "$1/manifest.json" ] && [ ! -L "$1/manifest.json" ] && grep -q '"repo"' "$1/manifest.json" && grep -q '"revision"' "$1/manifest.json" && grep -q '"sha256"' "$1/manifest.json"
 }
+model_file() {
+  case "$2" in *.[gG][gG][uU][fF]) return 0 ;; esac
+  case "${1%/*}" in */hf-*) return 1 ;; esac
+  return 0
+}
 unfinished() {
-  for p in "$1"/*.part.sums "$1"/*.part.sha; do [ -f "$p" ] && return 0; done
+  for p in "$1"/*.part.sums "$1"/*.part.sha; do
+    [ -f "$p" ] && model_file "$1" "${p%.part.*}" && return 0
+  done
   return 1
 }
 clear_model() {
@@ -36,6 +43,7 @@ clear_model() {
   if ours "$1"; then
     grep -o '"file": *"[^"/]*"' "$1/manifest.json" | sed 's/^"file": *"//; s/"$//' | while IFS= read -r n; do
       case "$n" in ''|.|..) continue ;; esac
+      model_file "$1" "$n" || continue
       for e in '' .sums .sha .part .part.sums .part.sha; do rm -f "$1/$n$e"; done
       if [ "$n" = drafter.bin ] && [ ! -L "$1/dense" ]; then
         rm -f "$1"/dense/output.weight "$1"/dense/blk.[0-9]*.weight
@@ -44,8 +52,9 @@ clear_model() {
     rm -f "$1/manifest.json" "$1/manifest.json.tmp" "$1/manifest.json.new"
   fi
   for p in "$1"/*.part.sums "$1"/*.part.sha; do
-    [ -f "$p" ] && rm -f "$p" "${p%.*}"
+    [ -f "$p" ] && model_file "$1" "${p%.part.*}" && rm -f "$p" "${p%.*}"
   done
+  case "${1%/*}" in */hf-*) rmdir "$1" "${1%/*}" 2>/dev/null; return 0 ;; esac
   for p in "$1"/start-*.bin "$1"/start-*.new "$1"/start-*.tmp; do
     n="${p##*/start-}"
     case "${n%.*}" in *[!0-9a-f]*|'') ;; *) rm -f "$p" ;; esac
