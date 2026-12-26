@@ -10,25 +10,26 @@ app="${LMX_INSTALL_DIR:-/Applications/LocalMaxxer.app}"
 
 is_app() { [ -d "$1" ] && [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null)" = org.localmaxxer.app ]; }
 ours() {
-  [ -f "$1/manifest.json" ] && grep -q '"repo"' "$1/manifest.json" && grep -q '"revision"' "$1/manifest.json" && grep -q '"sha256"' "$1/manifest.json"
+  [ -f "$1/manifest.json" ] && [ ! -L "$1/manifest.json" ] && grep -q '"repo"' "$1/manifest.json" && grep -q '"revision"' "$1/manifest.json" && grep -q '"sha256"' "$1/manifest.json"
 }
 unfinished() {
   for p in "$1"/*.part.sums "$1"/*.part.sha; do [ -f "$p" ] && return 0; done
   return 1
 }
-names() {
-  ours "$1" && grep -o '"file": *"[^"/]*"' "$1/manifest.json" | sed 's/^"file": *"//; s/"$//'
-  for p in "$1"/*.part.sums "$1"/*.part.sha; do
-    [ -f "$p" ] && basename "${p%.part.*}"
-  done
-}
 clear_model() {
-  list="$(names "$1")"
-  ours "$1" && rm -f "$1/manifest.json" "$1/manifest.json.tmp" "$1/manifest.json.new"
-  printf '%s\n' "$list" | while IFS= read -r n; do
-    case "$n" in ''|.|..) continue ;; esac
-    for e in '' .sums .sha .part .part.sums .part.sha; do rm -f "$1/$n$e"; done
-    [ "$n" = drafter.bin ] && rm -f "$1"/dense/* 2>/dev/null
+  [ ! -L "$1" ] && [ ! -L "${1%/*}" ] || return 0
+  if ours "$1"; then
+    grep -o '"file": *"[^"/]*"' "$1/manifest.json" | sed 's/^"file": *"//; s/"$//' | while IFS= read -r n; do
+      case "$n" in ''|.|..) continue ;; esac
+      for e in '' .sums .sha .part .part.sums .part.sha; do rm -f "$1/$n$e"; done
+      if [ "$n" = drafter.bin ] && [ ! -L "$1/dense" ]; then
+        rm -f "$1"/dense/output.weight "$1"/dense/blk.[0-9]*.weight
+      fi
+    done
+    rm -f "$1/manifest.json" "$1/manifest.json.tmp" "$1/manifest.json.new"
+  fi
+  for p in "$1"/*.part.sums "$1"/*.part.sha; do
+    [ -f "$p" ] && rm -f "$p" "${p%.*}"
   done
   for p in "$1"/start-*.bin "$1"/start-*.new "$1"/start-*.tmp; do
     n="${p##*/start-}"
@@ -40,14 +41,27 @@ clear_model() {
   tidy "$(dirname "$1")"
 }
 tidy() {
-  [ -d "$1" ] || return 0
+  [ -d "$1" ] && [ ! -L "$1" ] || return 0
   [ "$(ls -A "$1" 2>/dev/null)" = .DS_Store ] && rm -f "$1/.DS_Store"
   rmdir "$1" 2>/dev/null
   return 0
 }
+variants() {
+  printf '%s\n' qwen4-35b-a3b/ggml-org-Q4_K_M qwen4-35b-a3b/unsloth-UD-IQ2_XXS qwen4-35b-a3b/unsloth-UD-Q5_K_M qwen4-35b-a3b/ggml-org-Q8_0 qwen4-35b-a3b/turbo \
+    lfm2.5-8b-a1b/LiquidAI-Q4_K_M deepseek-v4.1-flash/unsloth-UD-IQ1_S whisper/base whisper/small whisper/turbo kokoro/v1 \
+    qwen-image-2.1-turbo/dit qwen-image-2.1-turbo/dit-q8 qwen-image-2.1-turbo/te qwen-image-2.1-turbo/vae
+  if [ -f "$data/catalog.json" ]; then
+    grep -Eo '"(model|dir)": *"[^"]*"' "$data/catalog.json" | awk -F'"' '
+      function safe(s) { return s ~ /^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/ }
+      $2 == "model" { m = $4 }
+      $2 == "dir" && safe(m) && safe($4) { print m "/" $4; m = "" }'
+  fi
+}
 model_dirs() {
-  [ -d "$1" ] || return 0
-  find "$1" -mindepth 2 -maxdepth 2 -type d 2>/dev/null | while IFS= read -r f; do
+  [ -d "$1" ] && [ ! -L "$1" ] || return 0
+  variants | while IFS= read -r v; do
+    f="$1/$v"
+    [ -d "$f" ] && [ ! -L "$f" ] && [ ! -L "${f%/*}" ] || continue
     if ours "$f" || unfinished "$f"; then printf '%s\n' "$f"; fi
   done
 }
@@ -55,7 +69,7 @@ model_dirs() {
 custom=""
 if [ -f "$data/settings.json" ]; then
   custom="$(plutil -extract modelsDir raw -o - "$data/settings.json" 2>/dev/null)" || custom=""
-  case "$custom" in /*) ;; *) custom="" ;; esac
+  case "$custom" in *$'\n'*) custom="" ;; /*) ;; *) custom="" ;; esac
 fi
 [ "$custom" = "$models" ] && custom=""
 

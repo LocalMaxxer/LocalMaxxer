@@ -15,23 +15,38 @@ Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LocalMaxx
 $data = Join-Path $env:APPDATA 'LocalMaxxer'
 $models = Join-Path $env:LOCALAPPDATA 'LocalMaxxer'
 $custom = $null
-try { $custom = (Get-Content (Join-Path $data 'settings.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).modelsDir } catch { }
+try { $custom = (Get-Content -LiteralPath (Join-Path $data 'settings.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json).modelsDir } catch { }
 function Read-Manifest([string]$folder) {
   $file = Join-Path $folder 'manifest.json'
-  $text = if (Test-Path -LiteralPath $file) { [string](Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) } else { '' }
-  if ($text -match '"repo"' -and $text -match '"revision"' -and $text -match '"sha256"') { $text } else { '' }
+  try {
+    if ((Get-Item -LiteralPath $file -ErrorAction Stop).Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
+    $m = Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    if ($m.repo -and $m.revision -and $m.files.sha256) { $m }
+  } catch { }
 }
 function Find-Partial([string]$folder) {
   Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '\.part\.(sums|sha)$' } | ForEach-Object { $_.Name -replace '\.part\.(sums|sha)$', '' }
 }
 function Find-ModelFolder([string]$root) {
   $link = [IO.FileAttributes]::ReparsePoint
-  foreach ($model in @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue)) {
-    if ($model.Attributes -band $link) { continue }
-    foreach ($folder in @(Get-ChildItem -LiteralPath $model.FullName -Directory -ErrorAction SilentlyContinue)) {
-      if ($folder.Attributes -band $link) { continue }
-      if ((Read-Manifest $folder.FullName) -or @(Find-Partial $folder.FullName).Count) { $folder.FullName }
+  if ((Get-Item -LiteralPath $root -Force).Attributes -band $link) { return }
+  $variants = @(
+    'qwen4-35b-a3b/ggml-org-Q4_K_M', 'qwen4-35b-a3b/unsloth-UD-IQ2_XXS', 'qwen4-35b-a3b/unsloth-UD-Q5_K_M', 'qwen4-35b-a3b/ggml-org-Q8_0', 'qwen4-35b-a3b/turbo',
+    'lfm2.5-8b-a1b/LiquidAI-Q4_K_M', 'deepseek-v4.1-flash/unsloth-UD-IQ1_S', 'whisper/base', 'whisper/small', 'whisper/turbo', 'kokoro/v1',
+    'qwen-image-2.1-turbo/dit', 'qwen-image-2.1-turbo/dit-q8', 'qwen-image-2.1-turbo/te', 'qwen-image-2.1-turbo/vae'
+  )
+  try {
+    $catalog = Get-Content -LiteralPath (Join-Path $data 'catalog.json') -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    foreach ($v in $catalog) {
+      if ($v.model -is [string] -and $v.dir -is [string] -and $v.model -match '^[a-z0-9_-][a-z0-9._-]*$' -and $v.dir -match '^[a-z0-9_-][a-z0-9._-]*$') { $variants += "$($v.model)/$($v.dir)" }
     }
+  } catch { }
+  foreach ($v in $variants) {
+    $model = Get-Item -LiteralPath (Join-Path $root $v.Split('/')[0]) -Force -ErrorAction SilentlyContinue
+    if (-not $model.PSIsContainer -or ($model.Attributes -band $link)) { continue }
+    $folder = Get-Item -LiteralPath (Join-Path $root $v) -Force -ErrorAction SilentlyContinue
+    if (-not $folder.PSIsContainer -or ($folder.Attributes -band $link)) { continue }
+    if ((Read-Manifest $folder.FullName) -or @(Find-Partial $folder.FullName).Count) { $folder.FullName }
   }
 }
 function Remove-Own([string]$path) {
@@ -41,13 +56,15 @@ function Remove-Empty([string]$path) {
   if ((Test-Path -LiteralPath $path -PathType Container) -and -not (Get-ChildItem -LiteralPath $path -Force)) { Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue }
 }
 function Clear-ModelFolder([string]$folder) {
-  $text = Read-Manifest $folder
-  $names = @([regex]::Matches($text, '"file"\s*:\s*"([^"/\\:*?<>|]+)"') | ForEach-Object { $_.Groups[1].Value }) + @(Find-Partial $folder) | Where-Object { $_ -and $_ -notmatch '^\.+$' } | Select-Object -Unique
-  if ($text) { foreach ($n in 'manifest.json', 'manifest.json.tmp', 'manifest.json.new') { Remove-Own (Join-Path $folder $n) } }
+  if (Get-Item -LiteralPath $folder, (Split-Path -Parent $folder) -Force -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }) { return }
+  $m = Read-Manifest $folder
+  $names = $m.files.file | Where-Object { $_ -is [string] -and $_ -match '^[^"/\\:*?<>|]+$' -and $_ -notmatch '^\.+$' }
+  if ($m) { foreach ($n in 'manifest.json', 'manifest.json.tmp', 'manifest.json.new') { Remove-Own (Join-Path $folder $n) } }
   foreach ($n in $names) { foreach ($e in '', '.sums', '.sha', '.part', '.part.sums', '.part.sha') { Remove-Own (Join-Path $folder "$n$e") } }
+  foreach ($n in Find-Partial $folder) { foreach ($e in '.part', '.part.sums', '.part.sha') { Remove-Own (Join-Path $folder "$n$e") } }
   $dense = Get-Item -LiteralPath (Join-Path $folder 'dense') -Force -ErrorAction SilentlyContinue
   if ($dense -and -not ($dense.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    if ($names -contains 'drafter.bin') { Get-ChildItem -LiteralPath $dense.FullName -File -Force -ErrorAction SilentlyContinue | ForEach-Object { Remove-Own $_.FullName } }
+    if ($names -contains 'drafter.bin') { Get-ChildItem -LiteralPath $dense.FullName -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch '^(output|blk\.\d+\.\w+)\.weight$' } | ForEach-Object { Remove-Own $_.FullName } }
     Remove-Empty $dense.FullName
   }
   Get-ChildItem -LiteralPath $folder -File -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -cmatch '^(start-[0-9a-f]+|expert-usage|opening)\.(bin|new|tmp)$' } | ForEach-Object { Remove-Own $_.FullName }
