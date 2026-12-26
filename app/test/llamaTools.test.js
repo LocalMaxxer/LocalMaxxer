@@ -108,10 +108,14 @@ test('Cancelling a pending GGUF tool releases the chat and ignores late results'
   const tool = once(bus, 'tool');
   const end = run();
   const [{ id, call: cid }] = await tool;
+  const delegated = { type: 'tool_exec', id, call: cid, name: 'read' };
+  assert.equal(llama.engineMessage(delegated), false);
   llama.send({ type: 'cancel', id });
   assert.equal((await end).cancelled, true);
   assert.ok(!llama.busy && sent.some((m) => m.type === 'cancel' && m.id === id));
-  llama.engineMessage({ type: 'tool_result', id, call: cid, ok: true, model: 'Late' });
+  assert.equal(llama.engineMessage(delegated), true);
+  assert.equal(llama.engineMessage({ ...delegated, call: 'native.0.0' }), false);
+  assert.equal(llama.engineMessage({ type: 'tool_result', id, call: cid, ok: true, model: 'Late' }), true);
   assert.equal((await run({ id: 'b' })).type, 'done');
   assert.equal(requests.length, 2);
 });

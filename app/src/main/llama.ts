@@ -124,6 +124,8 @@ export class Llama {
   }
 
   engineMessage(m: Msg): boolean {
+    // A delegated browser or document action can still be in the pipe after Stop.
+    if (typeof m?.call === 'string' && m.call.startsWith('gguf:') && !this.agent?.owns(m)) return true;
     if (this.agent && m?.id === this.agent.id) {
       if (m.type === 'error') {
         this.finish({ type: 'error', message: m.message });
@@ -284,7 +286,7 @@ export class Llama {
       messages.push({ role: 'assistant', content: text, tool_calls: actions.map((a) => a.call) });
       for (const { call, name, args } of actions) {
         if (signal.aborted) return;
-        const result = await runner.run(`${id}.${step}.${count++}`, name, args);
+        const result = await runner.run(`gguf:${id}.${step}.${count++}`, name, args);
         if (signal.aborted) return;
         if (result.denied) {
           this.finish({ type: 'done', cancelled: true });

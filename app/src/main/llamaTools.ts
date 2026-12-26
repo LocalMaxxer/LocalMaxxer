@@ -130,6 +130,10 @@ export class ToolAgent {
     return this.request({ type: 'gguf_tool', name, args }, call);
   }
 
+  owns(m: Msg): boolean {
+    return m.id === this.id && m.call === this.pending?.call;
+  }
+
   message(m: Msg): void {
     const p = this.pending;
     if (!p || m.id !== this.id) return;
