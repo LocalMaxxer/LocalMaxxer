@@ -5,11 +5,45 @@ import { setTimeout as wait } from 'node:timers/promises';
 
 type Msg = Record<string, unknown>;
 
+export interface LoopSettings {
+  arch: string;
+  max: number;
+  count: number;
+  lastLoop: boolean;
+  budget: number;
+}
+
+export function loopSettings(model: { arch: string; max: number }, saved?: Partial<LoopSettings>): LoopSettings {
+  const { arch, max } = model;
+  const dory = arch === 'dory2';
+  const count = saved?.count ?? 0;
+  const budget = saved?.budget ?? 512;
+  return {
+    arch, max,
+    count: Number.isInteger(count) && count >= 1 && count <= max ? count : dory ? 2 : max,
+    lastLoop: dory && saved?.lastLoop === true,
+    budget: !dory ? 0 : [0, 512, 1000, 4000].includes(budget) ? budget : 512,
+  };
+}
+
+function loopArgs(l: LoopSettings): string[] {
+  if (l.arch === 'dory2') return [
+    '-ngl', '999', '--jinja', '--no-context-shift', '--temp', '1', '--top-p', '0.95', '--top-k', '0', '--min-p', '0', '--repeat-penalty', '1',
+    ...(l.budget ? ['--reasoning', 'on', '--reasoning-budget', String(l.budget)] : ['--reasoning', 'off']),
+    '--override-kv', `dory2.num_loops=int:${l.count},dory2.recurrent_kv_cache_mode=str:${l.lastLoop ? 'last_loop' : 'per_loop'}`,
+  ];
+  if (l.count === l.max) return [];
+  if (l.arch === 'inkling2_loop') return ['--override-kv', `inkling2_loop.loop.count=int:${l.count}`];
+  if (l.arch === 'nanbeige') return ['--override-kv', `nanbeige.num_loops=int:${l.count}`];
+  return [];
+}
+
 interface Session {
   child?: ChildProcess;
   model: string;
   variant?: string;
   context: number;
+  loops?: LoopSettings;
   key: string;
   url: string;
 }
@@ -35,6 +69,7 @@ export class Llama {
     private exe: () => string,
     private file: (model: string, variant?: string) => string | null,
     private emit: (m: Msg) => void,
+    private loops?: (file: string, model: string, variant?: string) => Promise<LoopSettings | undefined>,
   ) {}
 
   get active(): boolean {
@@ -103,16 +138,19 @@ export class Llama {
   }
 
   private async start(s: Session, file: string): Promise<void> {
+    s.loops = await this.loops?.(file, s.model, s.variant);
     const port = await freePort();
     if (s !== this.session) return;
     const url = `http://127.0.0.1:${port}`;
     const alias = randomBytes(16).toString('hex');
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^LLAMA_/i.test(k)));
     const args = ['-m', file, '--host', '127.0.0.1', '--port', String(port), '--alias', alias, '-c', String(s.context), '-np', '1', '--no-webui'];
+    if (s.loops) args.push(...loopArgs(s.loops));
     const child = spawn(this.exe(), args, { env: { ...env, LLAMA_API_KEY: s.key }, windowsHide: true, stdio: 'ignore' });
     s.child = child;
     child.on('error', () => this.fail(s, 'Could not start llama-server. Install llama.cpp or select llama-server in Settings.'));
-    child.on('exit', () => this.fail(s, s.url ? 'llama-server stopped unexpectedly.' : 'llama-server could not load this GGUF. Check the model and available memory.'));
+    const failed = s.loops?.arch === 'dory2' ? 'Could not load Dory 2. Choose a llama-server build with Dory 2 support in Settings and check available memory.' : 'llama-server could not load this GGUF. Check the model and available memory.';
+    child.on('exit', () => this.fail(s, s.url ? 'llama-server stopped unexpectedly.' : failed));
     const headers = { Authorization: `Bearer ${s.key}` };
     const end = Date.now() + 300_000;
     while (Date.now() < end) {
@@ -149,7 +187,12 @@ export class Llama {
   private async generate(s: Session, msg: Msg, signal: AbortSignal): Promise<void> {
     const { id, max_tokens, temperature, top_p, stop } = msg;
     const messages = (msg.messages as Msg[]).map(({ role, content }) => ({ role: role === 'tool' ? 'user' : role, content: String(content ?? '') }));
-    const body = { messages, max_tokens, temperature, top_p, stop, stream: true, stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: !!msg.effort && msg.effort !== 'off' } };
+    let thinking = !!msg.effort && msg.effort !== 'off';
+    if (s.loops?.arch === 'dory2') {
+      const room = !max_tokens || Number(max_tokens) > s.loops.budget;
+      thinking = !!s.loops.budget && !msg.summary && room && (!!msg.api || thinking);
+    }
+    const body = { messages, max_tokens, temperature, top_p, stop, stream: true, stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: thinking } };
     this.emit({ type: 'gen_start', id });
     const start = performance.now();
     const res = await fetch(s.url + '/v1/chat/completions', {
