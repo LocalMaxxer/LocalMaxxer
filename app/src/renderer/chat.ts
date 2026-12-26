@@ -2144,14 +2144,26 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (await window.lmx.download(a, s.model, s.variant) && a === 'remove') await refresh();
       };
       const ib = (ic: string, title: string, fn: () => void, cls = '') => h('button', { class: `icon-btn sm2 ${cls}`, type: 'button', title, 'aria-label': title, onclick: fn }, icon(ic, 15));
+      const remove = () => ib('trash', vid === 'local' ? 'Remove from list and keep the file' : armed ? 'Click again to delete these files' : 'Delete files', () => {
+        if (vid !== 'local' && !armed) {
+          armed = true;
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => { armed = false; render(); }, 3000);
+          render();
+          return;
+        }
+        armed = false;
+        void act('remove');
+      }, armed ? 'danger' : '');
       const pct = s.total > 0 ? Math.min(100, (100 * s.done) / s.total) : 0;
       const bar = () => h('div', { class: 'mini-bar', title: s.error ?? `${fmt(pct)}%` }, h('div', { class: 'mini-fill', style: { width: `${pct.toFixed(1)}%` } }));
       if (s.status === 'missing') {
         if (vid === 'local') {
-          el.replaceChildren(h('span', { class: 'set-muted' }, 'File missing'), ib('trash', 'Remove from list', () => void act('remove')));
+          el.replaceChildren(h('span', { class: 'set-muted' }, 'File missing'), remove());
           return;
         }
         el.replaceChildren(h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => act('start') }, icon('download', 14), 'Download'));
+        if (s.custom) el.append(remove());
         return;
       }
       if (running(s)) {
@@ -2161,6 +2173,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (s.status === 'paused' || s.status === 'error') {
         const what = s.status === 'error' && s.room ? h('span', { class: 'v-room', title: s.error ?? '' }, `Needs ${fmt(Math.ceil(s.room.need / 1e9))} GB free, you have ${fmt(Math.floor(s.room.free / 1e9))} GB`) : s.status === 'error' && !s.done ? h('span', { class: 'v-room', title: s.error ?? '' }, 'Download stopped') : bar();
         el.replaceChildren(what, h('button', { class: 'btn btn-sm btn-primary', type: 'button', title: s.error ?? '', onclick: () => act('start') }, s.status === 'error' ? 'Retry' : 'Resume'));
+        if (s.custom) el.append(remove());
         return;
       }
       const sel = model()?.id === m.id && variantOf(m.id) === vid;
@@ -2173,19 +2186,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         sel ? h('span', { class: 'badge accent' }, 'In chat') : h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { pickThis(); renderModels(); } }, 'Use in chat'),
                 h('button', { class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), type: 'button', disabled: loading || !!active, title: on ? 'Turn off and free the memory' : 'Turn on now', onclick: () => { if (on) unloadModel(); else { pickThis(); if (!loading) loadModel(m.id); } } }, h('span', { class: 'knob' })),
         ib('folder', `Show in folder · ${s.dir}`, () => void window.lmx.reveal(s.model, s.variant)),
-        ib('trash', vid === 'local' ? 'Remove from list and keep the file' : armed ? 'Click again to delete these files' : 'Delete files', () => {
-          if (vid === 'local') return void act('remove');
-          if (!armed) {
-            armed = true;
-            window.clearTimeout(timer);
-            timer = window.setTimeout(() => { armed = false; render(); }, 3000);
-            render();
-            return;
-          }
-          armed = false;
-          if (on) unloadModel();
-          act('remove');
-        }, armed ? 'danger' : ''),
+        remove(),
       );
     };
     watch(el, render);
