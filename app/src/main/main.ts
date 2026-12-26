@@ -10,7 +10,7 @@ import { DocResult, readDoc, writeDoc } from './docs';
 import { DlState, Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hfModelId, hubSearch, localGguf, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
-import { Llama, LoopSettings, loopSettings } from './llama';
+import { GpuShare, Llama, LoopSettings, listGpus, loopSettings, validGpus } from './llama';
 import { ApiServer, ServerConfig } from './server';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
@@ -80,6 +80,7 @@ const pcOverlay = new PcOverlay(ORIGIN, (m) => sendModel(m as Record<string, unk
 interface Settings {
   modelsDir?: string;
   llama?: string;
+  llamaGpus?: GpuShare[];
   loops?: Record<string, LoopSettings>;
   server?: ServerConfig;
   local?: { model: string; file: string; context: number }[];
@@ -191,6 +192,7 @@ const llama = new Llama(
   ggufFile,
   (m) => { if (!apiEvent(m)) toUI(m); },
   loopsFor,
+  () => settings.llamaGpus,
 );
 
 const pending = new Set<string>();
@@ -672,6 +674,7 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     settings = loadSettings();
+    if (!validGpus(settings.llamaGpus)) delete settings.llamaGpus;
     agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
     protocol.handle('lmx', serveUI);
     videoMaker.init();
@@ -810,12 +813,40 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return null;
       if (choose === true) {
         const r = await dialog.showOpenDialog(win, { title: 'Choose llama-server from llama.cpp', properties: ['openFile'] });
-        if (!r.canceled && r.filePaths[0]) {
+        if (!r.canceled && r.filePaths[0] && r.filePaths[0] !== settings.llama) {
+          if (llama.busy || llama.loading || api.busy) return null;
+          llama.stop();
           settings.llama = r.filePaths[0];
+          delete settings.llamaGpus;
           saveSettings(settings);
         }
       }
       return settings.llama ?? 'llama-server on PATH';
+    });
+
+    ipcMain.handle('lmx:llamaGpus', async (e, request: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const selected = settings.llamaGpus ?? [];
+      if (request === undefined) return { selected };
+      if (request !== 'scan' && !validGpus(request)) return null;
+      const exe = settings.llama;
+      if (request === 'scan' || request.length) {
+        try {
+          const devices = await listGpus(exe ?? 'llama-server');
+          if (exe !== settings.llama) return null;
+          if (request === 'scan') return { selected, devices };
+          if (request.some((g) => !devices.some((d) => d.id === g.id))) return { selected, error: 'A GPU is no longer available. Choose GPUs again.' };
+        } catch (err) {
+          return { selected, error: (err as Error).message };
+        }
+      }
+      const next = request.map(({ id, share }) => ({ id, share }));
+      if (JSON.stringify(next) === JSON.stringify(settings.llamaGpus ?? [])) return { selected };
+      if (llama.busy || llama.loading || api.busy) return { selected, error: 'Wait for the model to finish before changing GPUs.' };
+      llama.stop();
+      settings.llamaGpus = next;
+      saveSettings(settings);
+      return { selected: next };
     });
 
     ipcMain.handle('lmx:openGguf', async (e) => {

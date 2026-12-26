@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, DlState, HwReport, LoopSettings, ModelRec, Plan, ServerConfig, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, DlState, GpuShare, HwReport, LoopSettings, ModelRec, Plan, ServerConfig, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -1763,6 +1763,43 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return rows;
   }
 
+  const gpuCard = h('div', { class: 'card set-card' });
+  async function showGpus(request?: 'scan' | GpuShare[]): Promise<void> {
+    if (request) gpuCard.replaceChildren(setRow('GPUs for extra models', 'Checking llama-server…', null));
+    const cfg = await window.lmx.llamaGpus(request);
+    if (!cfg) {
+      if (request) void showGpus();
+      return;
+    }
+    const { selected, devices, error } = cfg;
+    if (error) toast(error);
+    if (!devices?.length) {
+      const split = selected.map((g) => `${g.id} × ${g.share}`).join(' · ');
+      const sub = devices ? 'No GPUs found. Choose a llama-server build with GPU support.' : split || 'Automatic. Let llama.cpp choose which GPUs to use.';
+      gpuCard.replaceChildren(setRow('GPUs for extra models', sub, h('div', { class: 'row-acts' },
+        selected.length ? h('button', { class: 'link-btn', type: 'button', onclick: () => void showGpus([]) }, 'Automatic') : null,
+        h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void showGpus('scan') }, 'Choose GPUs'),
+      )));
+      return;
+    }
+    const inputs = devices.map(({ id }) => h('input', { class: 'jb-input', type: 'number', min: 0, max: 100, required: true, style: { width: '80px' },
+      value: selected.find((g) => g.id === id)?.share ?? (devices.length === 1 ? 1 : 0), 'aria-label': `Share for ${id}` }));
+    const apply = () => {
+      if (inputs.some((input) => !input.reportValidity())) return;
+      const shares = devices.map(({ id }, i) => ({ id, share: inputs[i].valueAsNumber })).filter((g) => g.share);
+      if (!shares.length) return toast('Give at least one GPU a share.');
+      void showGpus(shares);
+    };
+    gpuCard.replaceChildren(
+      setRow('GPUs for extra models', 'Enter 1 to 100 for each GPU, or 0 to skip it. Equal numbers split layers evenly. Pick each card only once.', h('div', { class: 'row-acts' },
+        h('button', { class: 'link-btn', type: 'button', onclick: () => void showGpus() }, 'Cancel'),
+        h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: apply }, 'Apply'),
+      )),
+      ...devices.map(({ id, name }, i) => setRow(id, name, inputs[i])),
+    );
+  }
+  void showGpus();
+
   const serverCard = h('div', { class: 'card set-card' });
   function showServer(cfg: ServerConfig | null): void {
     if (!cfg) return;
@@ -1961,9 +1998,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           h('div', { class: 'set-row' },
             h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, 'llama.cpp for extra models'), llamaPath),
             h('button', { class: 'link-btn', type: 'button', onclick: () => void window.lmx.openLink('https://github.com/ggml-org/llama.cpp/releases') }, 'Get llama.cpp'),
-            h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => { llamaPath.textContent = await window.lmx.llamaPath(true); } }, 'Choose llama-server'),
+            h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => {
+              const p = await window.lmx.llamaPath(true);
+              if (!p) return toast('Wait for the model to finish before changing llama-server.');
+              llamaPath.textContent = p;
+              void showGpus();
+            } }, 'Choose llama-server'),
           ),
         ),
+        gpuCard,
         ...ggufModels().flatMap((m) => variantsOf(m.id).map((v) => {
           const row = h('div', { class: v.loops ? 'set-row' : 'card tier-row' },
             h('div', { class: 'tier-main' },

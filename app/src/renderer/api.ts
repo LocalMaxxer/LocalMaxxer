@@ -28,6 +28,8 @@ export interface ServerConfig {
   error?: string;
 }
 
+export type GpuShare = { id: string; share: number };
+
 export interface LoopSettings {
   arch: string;
   max: number;
@@ -65,6 +67,7 @@ export interface LmxBridge {
   server(cfg?: ServerConfig): Promise<ServerConfig | null>;
   downloads(): Promise<{ dir: string; items: DlState[] } | null>;
   llamaPath(choose?: boolean): Promise<string | null>;
+  llamaGpus(request?: 'scan' | GpuShare[]): Promise<{ selected: GpuShare[]; devices?: { id: string; name: string }[]; error?: string } | null>;
   loops(model: string, variant: string, patch: Partial<LoopSettings>): Promise<LoopSettings | null>;
   openGguf(): Promise<{ model?: string; error?: string } | null>;
   download(action: 'start' | 'pause' | 'remove', model: string, variant: string): Promise<boolean>;
