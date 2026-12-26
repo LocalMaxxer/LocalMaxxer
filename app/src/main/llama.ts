@@ -316,6 +316,10 @@ export class Llama {
     let text = '';
     const calls = new ToolCalls();
     const decoder = new TextDecoder();
+    const completed = () => {
+      const secs = Math.max(0.001, (performance.now() - first) / 1000);
+      return { tokens, prompt, reused, reason, text, calls, secs, ttft: first ? first - start : 0 };
+    };
     for await (const chunk of res.body) {
       const lines = (pending + decoder.decode(chunk, { stream: true })).split('\n');
       pending = lines.pop()!;
@@ -323,10 +327,7 @@ export class Llama {
         signal.throwIfAborted();
         if (!line.startsWith('data:')) continue;
         const data = line.slice(5).trim();
-        if (data === '[DONE]') {
-          const secs = Math.max(0.001, (performance.now() - first) / 1000);
-          return { tokens, prompt, reused, reason, text, calls, secs, ttft: first ? first - start : 0 };
-        }
+        if (data === '[DONE]') return completed();
         const part = JSON.parse(data);
         if (part.error) throw new Error(part.error.message || 'llama-server could not answer.');
         const choice = part.choices?.[0];
@@ -342,6 +343,7 @@ export class Llama {
           if (!first) first = performance.now();
           tokens++;
           this.emit({ type: 'tokens', id, text, count: 1, think });
+          signal.throwIfAborted();
         }
         if (part.usage) {
           tokens = part.usage.completion_tokens ?? tokens;
@@ -350,6 +352,7 @@ export class Llama {
         }
       }
     }
+    if (pending.startsWith('data:') && pending.slice(5).trim() === '[DONE]') return completed();
     throw new Error('llama-server stopped before finishing the reply.');
   }
 

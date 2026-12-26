@@ -149,6 +149,49 @@ test('Dory keeps room for an answer when thinking is enabled', async (t) => {
   assert.equal(spawn.mock.callCount(), 1);
 });
 
+test('GGUF streams preserve split UTF-8, usage and cancellation within one delta', { timeout: 5000 }, async (t) => {
+  const events = new EventEmitter();
+  const llama = new Llama(() => 'llama-server', () => 'model.gguf', (m) => events.emit(m.type, m));
+  t.after(() => llama.stop());
+  const spawn = t.mock.method(processApi, 'spawn', () => new EventEmitter());
+  const delta = { reasoning_content: 'why', content: 'café' };
+  const usage = { prompt_tokens: 30, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 12 } };
+  const data = 'data: ' + JSON.stringify({ choices: [{ delta, finish_reason: 'length' }] }) + '\r\n\r\ndata: ' + JSON.stringify({ choices: [], usage }) + '\r\n\r\n';
+  let end = 'data: [DONE]';
+  t.mock.method(global, 'fetch', async (_, opts) => {
+    const args = spawn.mock.calls[0].arguments[1];
+    if (!opts.body) return Response.json({ data: [{ id: args[args.indexOf('--alias') + 1] }] });
+    const bytes = Buffer.from(data + end);
+    const cut = bytes.indexOf('é') + 1;
+    return new Response(new ReadableStream({ start(c) {
+      c.enqueue(bytes.subarray(0, cut));
+      c.enqueue(bytes.subarray(cut));
+      c.close();
+    } }));
+  });
+  const tokens = [];
+  events.on('tokens', (m) => {
+    tokens.push([m.text, m.think]);
+    if (m.id === 'b') llama.send({ type: 'cancel', id: 'b' });
+  });
+  const done = once(events, 'done');
+  llama.send(chat);
+  const [result] = await done;
+  assert.deepEqual(tokens, [['why', true], ['café', false]]);
+  assert.equal(result.finish_reason, 'length');
+  assert.equal(result.stats.prompt_tokens, 30);
+  assert.equal(result.stats.prefilled_tokens, 12);
+  assert.equal(result.stats.tokens, 5);
+  const stopped = once(events, 'done');
+  llama.send({ ...chat, id: 'b' });
+  assert.equal((await stopped)[0].cancelled, true);
+  assert.deepEqual(tokens.slice(2), [['why', true]]);
+  end = '';
+  const failed = once(events, 'error');
+  llama.send({ ...chat, id: 'c' });
+  assert.match((await failed)[0].message, /before finishing/);
+});
+
 const { LMX_TEST_LLAMA, LMX_TEST_GGUF } = process.env;
 test('A local GGUF streams text and reports usage', { skip: !LMX_TEST_LLAMA || !LMX_TEST_GGUF, timeout: 60_000 }, async (t) => {
   const events = new EventEmitter();
