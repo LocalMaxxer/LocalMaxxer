@@ -673,11 +673,15 @@ pub fn begs(question: &str) -> bool {
     asks && !q.contains(" or ") && ["edit", "write", "change", "create", "save", "update", "overwrite", "replace", "fix", "proceed", "go ahead", "approve", "permission"].iter().any(|w| q.contains(w))
 }
 
-pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg) -> bool {
-    if c.name == "browser" && arg(c, "action").map(|a| a.trim().eq_ignore_ascii_case("upload")).unwrap_or(false) {
+pub fn is_upload(c: &ToolCall) -> bool {
+    c.name == "browser" && arg(c, "action").is_some_and(|a| a.trim().eq_ignore_ascii_case("upload"))
+}
+
+pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg, allowed: bool) -> bool {
+    if is_upload(c) {
         return true;
     }
-    if cfg.bypass {
+    if cfg.bypass || allowed {
         return false;
     }
     match kind(&c.name) {
@@ -690,6 +694,16 @@ pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg) -> bool {
         "web" => matches!(arg(c, "action").map(|a| a.trim().to_ascii_lowercase()).as_deref(), Some("click") | Some("type") | Some("key") | Some("select") | Some("rightclick") | Some("download")),
         _ => false,
     }
+}
+
+#[test]
+fn uploads_always_ask() {
+    let mut cfg = AgentCfg::new(PathBuf::new());
+    let browser = |action: &str| ToolCall { name: "browser".into(), args: vec![("action".into(), action.into())] };
+    assert!(!needs_approval(&browser("click"), &cfg, true));
+    assert!(needs_approval(&browser("upload"), &cfg, true));
+    cfg.bypass = true;
+    assert!(needs_approval(&browser("upload"), &cfg, true));
 }
 
 pub fn preview(c: &ToolCall, cfg: &AgentCfg) -> String {

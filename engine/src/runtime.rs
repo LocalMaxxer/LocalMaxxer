@@ -2386,11 +2386,11 @@ pub fn gguf_agent(id: String, cfg: tools::AgentCfg, schema: Vec<Json>, queue: st
 fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &tools::AgentCfg, always: &mut std::collections::HashSet<String>, rx: &std::sync::mpsc::Receiver<AgentMsg>, cancel: &AtomicBool, focus: &str) -> tools::ToolOut {
     let base = || Json::obj().set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call));
     ipc::send(&base().set("type", "tool_call"));
-    if tools::needs_approval(call, cfg) && !always.contains(&call.name) {
+    if tools::needs_approval(call, cfg, always.contains(&call.name)) {
         ipc::send(&base().set("type", "tool_ask").set("preview", tools::preview(call, cfg)));
         match wait_for(rx, cid, cancel) {
             Some(AgentMsg::Decision { allow: true, always: a, .. }) => {
-                if a {
+                if a && !tools::is_upload(call) {
                     always.insert(call.name.clone());
                 }
             }
