@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, HwReport, ModelRec, Plan, ServerConfig, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -1695,6 +1695,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['about', 'info', 'Version & Updates'],
     ['model', 'memory', 'Model & memory'],
     ['models', 'layers', 'Models'],
+    ['server', 'terminal', 'Local API'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
     ['privacy', 'lock', 'Privacy & security'],
@@ -1717,6 +1718,34 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function setRow(title: string, sub: string | null, control: HTMLElement | null): HTMLElement {
     return h('div', { class: 'set-row' }, h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, title), sub ? h('div', { class: 'set-sub' }, sub) : null), control);
   }
+
+  const serverCard = h('div', { class: 'card set-card' });
+  function showServer(cfg: ServerConfig | null): void {
+    if (!cfg) return;
+    const on = cfg.enabled;
+    const url = `http://127.0.0.1:${cfg.port}/v1`;
+    const port = h('input', { class: 'jb-input', type: 'number', min: 1, max: 65535, value: cfg.port, disabled: on, 'aria-label': 'API port' });
+    const key = h('input', { class: 'jb-input', type: 'password', autocomplete: 'off', value: cfg.token, maxlength: 512, disabled: on, placeholder: 'Optional on this device', 'aria-label': 'API key' });
+    const toggle = h('button', {
+      class: `switch ${on ? 'on' : ''}`, type: 'button', role: 'switch', 'aria-label': 'Enable local API server', 'aria-checked': String(on),
+      onclick: async () => {
+        toggle.disabled = true;
+        const r = await window.lmx.server({ enabled: !on, port: Number(port.value), token: key.value });
+        toggle.disabled = false;
+        showServer(r);
+      },
+    }, h('span', { class: 'knob' }));
+    const copy = (name: string, text: () => string) => h('button', { class: 'icon-btn sm2', type: 'button', title: name, 'aria-label': name, onclick: async () => {
+      if (text() && await window.lmx.copy(text())) toast('Copied');
+    } }, icon('copy', 15));
+    serverCard.replaceChildren(
+      setRow('Enable local API server', on ? 'Turn it off to change the settings.' : 'Use your chat models from OpenAI-compatible apps. One request at a time.', toggle),
+      ...(cfg.error ? [h('div', { class: 'dl-line error' }, cfg.error)] : []),
+      setRow(on ? 'Base URL' : 'Port', on ? url : 'List models at /v1/models and send messages to /v1/chat/completions.', on ? copy('Copy base URL', () => url) : port),
+      setRow('API key', 'Optional on this device. Use a separate key for LocalMaxxer.', h('div', { class: 'row-acts' }, key, copy('Copy API key', () => key.value))),
+    );
+  }
+  void window.lmx.server().then(showServer);
 
   const openTiers = new Set<number>();
   function renderModels() {
@@ -1855,7 +1884,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           ),
           setRow('Maximum speed', maxSpeed ? `On for built-in models. Turn it off if your ${PC} gets too loud or hot.` : 'Off: quieter and cooler, but slower, most of all with long prompts.', h('button', {
             class: `switch ${maxSpeed ? 'on' : ''}`, role: 'switch', 'aria-checked': String(maxSpeed), type: 'button', disabled: !!active,
-            onclick: async () => { const p = await window.lmx.perf({ maxSpeed: !maxSpeed }); maxSpeed = !!p?.maxSpeed; toast(maxSpeed ? 'Maximum speed on. The engine restarted.' : 'Maximum speed off. The engine restarted.'); renderModels(); },
+            onclick: async () => {
+              const p = await window.lmx.perf({ maxSpeed: !maxSpeed });
+              if (!p) return toast('Wait for the API request to finish before restarting the engine.');
+              maxSpeed = p.maxSpeed;
+              toast(maxSpeed ? 'Maximum speed on. The engine restarted.' : 'Maximum speed off. The engine restarted.');
+              renderModels();
+            },
           }, h('span', { class: 'knob' }))),
           setRow('Turn the model off when idle', 'Frees all its memory after a quiet period. It reloads on your next message.',
             select([['0', 'Never'], ['5', 'After 5 min'], ['15', 'After 15 min'], ['30', 'After 30 min'], ['60', 'After 1 hour']].map(([value, label]) => ({ value, label })), String(idleMins()), (v) => {
@@ -1889,6 +1924,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         ))),
         ...tiers(),
       ),
+      sec('server', 'terminal', 'Local API', serverCard),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
           setRow('Voice typing', `Talk instead of typing: the mic button in the chat box turns your speech into text, fully on this ${PC}.`, select([

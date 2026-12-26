@@ -20,6 +20,13 @@ export interface LockState {
   max: number;
 }
 
+export interface ServerConfig {
+  enabled: boolean;
+  port: number;
+  token: string;
+  error?: string;
+}
+
 export type UnlockResult = { ok: true; data: Record<string, unknown> } | { ok: false; left: number; wipe: boolean; unsaved?: boolean };
 
 export interface Skill {
@@ -46,6 +53,7 @@ export interface LmxBridge {
   onEvent(cb: (msg: any) => void): () => void;
   setIcon(dataUrl: string): Promise<boolean>;
   status(): Promise<{ running: boolean; error: string | null } | null>;
+  server(cfg?: ServerConfig): Promise<ServerConfig | null>;
   downloads(): Promise<{ dir: string; items: DlState[] } | null>;
   llamaPath(choose?: boolean): Promise<string | null>;
   openGguf(): Promise<{ model?: string; error?: string } | null>;
