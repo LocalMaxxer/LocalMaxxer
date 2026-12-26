@@ -856,7 +856,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         return false;
       }
       if (action === 'remove' && variant === 'local' && typeof model === 'string' && model.startsWith('local-')) {
-        llama.stop();
+        if (llama.uses(model, variant)) llama.stop();
         settings.local = settings.local?.filter((x) => x.model !== model);
         saveSettings(settings);
         return true;
@@ -869,8 +869,10 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       }
       else if (action === 'pause') downloads.pause(model, variant);
       else if (action === 'remove') {
-        sendModel({ type: 'unload' });
-        await new Promise((r) => setTimeout(r, 1500));
+        if (!model.startsWith('hf-') || llama.uses(model, variant)) {
+          sendModel({ type: 'unload' });
+          await new Promise((r) => setTimeout(r, 1500));
+        }
         await downloads.remove(model, variant);
       } else return false;
       return true;

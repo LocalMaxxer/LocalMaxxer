@@ -49,6 +49,10 @@ export class Llama {
     return !!this.session && !this.session.url;
   }
 
+  uses(model: string, variant: string): boolean {
+    return this.session?.model === model && this.session.variant === variant;
+  }
+
   send(msg: Msg): boolean {
     const { type, id } = msg;
     if (type === 'config') {
