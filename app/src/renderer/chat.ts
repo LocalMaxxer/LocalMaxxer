@@ -15,6 +15,7 @@ import { MediaItem, PanelTask, TaskStep, TermEntry, createPanel } from './panel.
 import { IMAGE_VARIANTS, ImageItem, ImageMode, ImageRun, SIZES, chosenImage, createImageView, imageDone, imageParts, imageReady, imageSize, mergePrompt, setImageVariant, startImageDownload, threadOf } from './images.js';
 import { iconPop } from './popover.js';
 import { Recorder, microphones, transcribe } from './voice.js';
+import { openHub } from './versions.js';
 import { PaletteItem, openPalette } from './palette.js';
 import { notify, setNotesRight } from './notes.js';
 import { select } from './select.js';
@@ -1865,12 +1866,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ),
       sec('models', 'layers', 'Models',
         h('div', { class: 'card set-card' },
-          setRow('More chat models', 'Open a GGUF file on this computer. Local files stay where they are.', h('div', { class: 'row-acts' },
+          setRow('More chat models', 'Search Hugging Face or open a GGUF file on this computer. Local files stay where they are.', h('div', { class: 'row-acts' },
             h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => {
               const r = await window.lmx.openGguf();
               if (r?.error) toast(r.error);
               if (r?.model) await refresh();
             } }, icon('folder', 14), 'Open GGUF'),
+            h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: openHub }, icon('search', 14), 'Hugging Face'),
           )),
           h('div', { class: 'set-row' },
             h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, 'llama.cpp for extra models'), llamaPath),
