@@ -3,6 +3,7 @@ import * as http from 'node:http';
 
 export interface ServerConfig {
   enabled: boolean;
+  lan: boolean;
   port: number;
   token: string;
 }
@@ -75,14 +76,16 @@ export class ApiServer {
 
   async configure(cfg: ServerConfig): Promise<void> {
     this.stop();
-    const { enabled, port, token } = cfg;
+    const { enabled, port, lan, token } = cfg;
     if (enabled !== true) return;
+    if (typeof lan !== 'boolean') throw new Error('Choose whether to allow other devices.');
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Choose a port from 1 to 65535.');
+    if (lan && !token) throw new Error('Set an API key to allow other devices.');
     if (typeof token !== 'string' || !/^[!-~]{0,512}$/.test(token)) throw new Error('Use up to 512 ASCII characters without spaces for the API key.');
     const key = Buffer.from(`Bearer ${token}`);
     const server = http.createServer({ requestTimeout: 30_000, headersTimeout: 10_000 }, (req, res) => {
       const host = req.headers.host;
-      if (!host || !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host) || (req.headers.origin && req.headers.origin !== `http://${host}`)) return fail(res, 403, 'Forbidden.');
+      if (!host || (!lan && !/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(host)) || (req.headers.origin && req.headers.origin !== `http://${host}`)) return fail(res, 403, 'Forbidden.');
       if (token) {
         const auth = Buffer.from(req.headers.authorization ?? '');
         if (auth.length !== key.length || !timingSafeEqual(auth, key)) return fail(res, 401, 'Invalid API key.');
@@ -97,7 +100,7 @@ export class ApiServer {
         if (this.server === server) this.stop();
         reject(err);
       });
-      server.listen(port, '127.0.0.1', resolve);
+      server.listen(port, lan ? '0.0.0.0' : '127.0.0.1', resolve);
     });
   }
 

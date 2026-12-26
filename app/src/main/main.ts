@@ -183,7 +183,7 @@ const api = new ApiServer(
   sendModel,
   () => !pending.size && !imageActive && !llama.busy && !llama.loading && !pcOverlay.running(),
 );
-const apiDefaults: ServerConfig = { enabled: false, port: 8317, token: '' };
+const apiDefaults: ServerConfig = { enabled: false, port: 8317, lan: false, token: '' };
 let apiError = '';
 
 function apiEvent(m: Record<string, unknown>): boolean {
@@ -755,9 +755,9 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       const lock = vault.state();
       if (lock.enabled && !lock.unlocked) return null;
       if (patch && typeof patch === 'object') {
-        const { enabled, port, token } = patch as Partial<ServerConfig>;
-        if (typeof enabled !== 'boolean' || typeof port !== 'number' || typeof token !== 'string') return null;
-        await configureApi({ enabled, port, token });
+        const { enabled, lan, port, token } = patch as Partial<ServerConfig>;
+        if (typeof enabled !== 'boolean' || typeof lan !== 'boolean' || typeof port !== 'number' || typeof token !== 'string') return null;
+        await configureApi({ enabled, lan, port, token });
       }
       return { ...(settings.server ?? apiDefaults), error: apiError };
     });

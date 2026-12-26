@@ -20,7 +20,7 @@ async function setup(t, send, token = '') {
     return true;
   }, () => true);
   t.after(() => api.stop());
-  await api.configure({ enabled: true, token, port });
+  await api.configure({ enabled: true, lan: false, token, port });
   const url = `http://127.0.0.1:${port}`;
   const post = (opts = {}) => fetch(url + '/v1/chat/completions', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, messages, ...opts }),
@@ -101,7 +101,7 @@ test('releases the request when the engine exits during a stream', async (t) => 
   assert.equal(data.at(-1), 'data: [DONE]');
 });
 
-test('rejects invalid requests', async (t) => {
+test('rejects invalid requests and requires a key for LAN', async (t) => {
   const { api, url, port, post } = await setup(t, () => assert.fail('unexpected inference'));
   assert.equal((await post({ messages: [] })).status, 400);
   assert.equal((await post({ messages: [{ role: 'user', content: '\ud800' }] })).status, 400);
@@ -111,6 +111,7 @@ test('rejects invalid requests', async (t) => {
   assert.equal(bad.status, 404);
   assert.match((await bad.json()).error.message, /qwen4-35b-a3b/);
   assert.equal((await fetch(url + '/health', { headers: { Origin: 'https://other.example' } })).status, 403);
+  await assert.rejects(api.configure({ enabled: true, port, lan: true, token: '' }), /key/);
 });
 
 test('checks the configured key for all endpoints', async (t) => {

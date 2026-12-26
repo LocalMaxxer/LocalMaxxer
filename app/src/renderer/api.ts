@@ -23,6 +23,7 @@ export interface LockState {
 export interface ServerConfig {
   enabled: boolean;
   port: number;
+  lan: boolean;
   token: string;
   error?: string;
 }

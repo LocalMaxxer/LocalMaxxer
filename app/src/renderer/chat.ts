@@ -1726,11 +1726,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const url = `http://127.0.0.1:${cfg.port}/v1`;
     const port = h('input', { class: 'jb-input', type: 'number', min: 1, max: 65535, value: cfg.port, disabled: on, 'aria-label': 'API port' });
     const key = h('input', { class: 'jb-input', type: 'password', autocomplete: 'off', value: cfg.token, maxlength: 512, disabled: on, placeholder: 'Optional on this device', 'aria-label': 'API key' });
+    const lan = h('input', { type: 'checkbox', checked: cfg.lan, disabled: on, 'aria-label': 'Allow other devices' });
+    lan.onchange = () => {
+      if (lan.checked && !key.value) key.value = crypto.randomUUID();
+    };
     const toggle = h('button', {
       class: `switch ${on ? 'on' : ''}`, type: 'button', role: 'switch', 'aria-label': 'Enable local API server', 'aria-checked': String(on),
       onclick: async () => {
         toggle.disabled = true;
-        const r = await window.lmx.server({ enabled: !on, port: Number(port.value), token: key.value });
+        const r = await window.lmx.server({ enabled: !on, port: Number(port.value), lan: lan.checked, token: key.value });
         toggle.disabled = false;
         showServer(r);
       },
@@ -1742,7 +1746,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       setRow('Enable local API server', on ? 'Turn it off to change the settings.' : 'Use your chat models from OpenAI-compatible apps. One request at a time.', toggle),
       ...(cfg.error ? [h('div', { class: 'dl-line error' }, cfg.error)] : []),
       setRow(on ? 'Base URL' : 'Port', on ? url : 'List models at /v1/models and send messages to /v1/chat/completions.', on ? copy('Copy base URL', () => url) : port),
-      setRow('API key', 'Optional on this device. Use a separate key for LocalMaxxer.', h('div', { class: 'row-acts' }, key, copy('Copy API key', () => key.value))),
+      setRow('Allow other devices', 'Uses HTTP on all network interfaces. Only enable this on a trusted network. Replace 127.0.0.1 with this computer’s IP address.', lan),
+      setRow('API key', 'Required for other devices. Use a separate key for LocalMaxxer.', h('div', { class: 'row-acts' }, key, copy('Copy API key', () => key.value))),
     );
   }
   void window.lmx.server().then(showServer);
