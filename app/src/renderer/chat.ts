@@ -3,7 +3,7 @@ import { tiers as sharedTiers, myTier, withBits, needRam } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { Step, ToolHandlers, agentHistory, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, fitRow } from './dom.js';
-import { chooseFolder, downloadPanel, modelsFolder, variantsOf, watch } from './downloads.js';
+import { chooseFolder, downloadPanel, modelsFolder, variantOf as dlVariantOf, variantsOf, watch } from './downloads.js';
 import { VIDEO_VOICES, voiceControl, voiceReady, voiceSettings } from './voices.js';
 import { copyButton, renderMarkdown } from './markdown.js';
 import { primaryGpu } from './onboarding.js';
@@ -1187,7 +1187,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       openSettingsAt('voice');
       return;
     }
-    const st = variantsOf('whisper').find((x) => x.variant === v);
+    // dlVariantOf() (not variantsOf()) — whisper's "Large v3 Turbo" is id
+    // 'turbo', which variantsOf() filters out as a chat-model variant.
+    const st = dlVariantOf('whisper', v);
     if (st?.status !== 'done') {
       if (!st || st.status === 'missing' || st.status === 'paused' || st.status === 'error') void window.lmx.download('start', 'whisper', v);
       toast('The voice model is still downloading. It only takes a moment.');
@@ -1693,7 +1695,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       h('section', { class: 'set-sec', id: `set-${id}`, 'data-sec': id }, h('h3', { class: 'set-h' }, icon(ic, 16), title), ...body);
 
     function secRemote(): HTMLElement {
-      const cfg = remoteCfg ?? { enabled: false, baseUrl: 'http://localhost:8080/v1', apiKey: 'your-api-key', model: 'Qwen4-35B-A3B' };
+      const cfg = remoteCfg ?? { enabled: false, baseUrl: 'http://localhost:8080/v1', apiKey: 'your-api-key', model: 'Qwen4-35B-A3B', speakEnabled: true };
       const urlIn = h('input', { class: 'set-in', type: 'text', value: cfg.baseUrl, spellcheck: 'false', oninput: async (e: Event) => { remoteCfg = (await window.lmx.remoteConfig({ baseUrl: (e.target as HTMLInputElement).value })) ?? remoteCfg; } }) as HTMLInputElement;
       const keyIn = h('input', { class: 'set-in', type: 'text', value: cfg.apiKey, spellcheck: 'false', oninput: async (e: Event) => { remoteCfg = (await window.lmx.remoteConfig({ apiKey: (e.target as HTMLInputElement).value })) ?? remoteCfg; } }) as HTMLInputElement;
       const modelIn = h('input', { class: 'set-in', type: 'text', value: cfg.model, spellcheck: 'false', oninput: async (e: Event) => { remoteCfg = (await window.lmx.remoteConfig({ model: (e.target as HTMLInputElement).value })) ?? remoteCfg; } }) as HTMLInputElement;
@@ -1726,6 +1728,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             setRow('API key', 'Sent as a Bearer token. Leave as-is for a local server that needs none.', keyIn),
             setRow('Model name', 'The exact model id the server serves.', modelIn),
             h('div', { class: 'set-row' }, setRow('Check the connection', 'Sends a tiny test message to the server.', testBtn), testOut),
+            setRow('Speak PC Maxxer replies aloud', 'On: when PC Maxxer finishes explaining something, it reads its short summary out loud with a voice installed on this PC (Windows SAPI — no download). Mouse and keyboard actions are never blocked.', h('button', {
+              class: `switch ${cfg.speakEnabled !== false ? 'on' : ''}`, role: 'switch', 'aria-checked': String(cfg.speakEnabled !== false), type: 'button',
+              onclick: async () => { remoteCfg = (await window.lmx.remoteConfig({ speakEnabled: cfg.speakEnabled === false })) as RemoteSettings | null; renderModels(); renderControls(); },
+            }, h('span', { class: 'knob' }))),
+            h('div', { class: 'set-row' },
+              h('button', {
+                class: 'btn btn-sm btn-ghost', type: 'button',
+                onclick: () => { void window.lmx.remoteSay('Hello! This is the local Windows voice. From now on, when PC Maxxer finishes explaining something, it will read its summary out loud, just like this.'); },
+              }, 'Test voice'),
+              h('span', { class: 'set-note' }, 'Arabic replies automatically pick an Arabic voice when one is installed on this PC.')),
             h('div', { class: 'set-note' }, icon('info', 14), 'Images attached to a message are sent to the remote model as text only — remote vision depends on the server.'),
           ) : null,
         ),
@@ -1774,7 +1786,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             { value: 'turbo', label: 'Whisper Large v3 Turbo', sub: '574 MB · most accurate' },
           ], store.load<string>('voice', 'off'), (v) => {
             store.save('voice', v);
-            if (v !== 'off' && variantsOf('whisper').find((x) => x.variant === v)?.status !== 'done') void window.lmx.download('start', 'whisper', v);
+            if (v !== 'off' && dlVariantOf('whisper', v)?.status !== 'done') void window.lmx.download('start', 'whisper', v);
             renderModels();
             renderMic();
           }, { cls: 'sel-plain', width: 300 })),
@@ -2101,7 +2113,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       openSettingsAt('voice');
       return;
     }
-    const st = variantsOf('whisper').find((x) => x.variant === v);
+    // dlVariantOf() (not variantsOf()) — see toggleMic(): whisper 'turbo' is
+    // filtered out of variantsOf() but IS the downloaded Large v3 Turbo.
+    const st = dlVariantOf('whisper', v);
     if (st?.status !== 'done') {
       if (!st || st.status === 'missing' || st.status === 'paused' || st.status === 'error') void window.lmx.download('start', 'whisper', v);
       toast('The voice model is still downloading. It only takes a moment.');
@@ -2116,7 +2130,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       toast('Wait for the current answer to finish first.');
       return;
     }
-    const quickest = variantsOf('whisper').find((x) => x.variant === 'small')?.status === 'done' ? 'small' : v;
+    const quickest = dlVariantOf('whisper', 'small')?.status === 'done' ? 'small' : v;
     const ok = await window.lmx.pcVoice({
       whisper: quickest,
       lang: store.load<string>('voiceLang', 'auto'),

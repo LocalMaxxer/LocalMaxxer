@@ -14,6 +14,7 @@ import {
   clip, isDelegated, isDoc, lineDiff, needsApproval, pcContext, preview,
   resolvePath, systemPrompt, toolKind, toolLabel,
 } from './prompts.js';
+import { Tts } from './tts.js';
 import { UiaPc } from './uia.js';
 
 export interface RemoteCfg {
@@ -21,6 +22,7 @@ export interface RemoteCfg {
   baseUrl: string;
   apiKey: string;
   model: string;
+  speakEnabled: boolean;
 }
 
 export const REMOTE_DEFAULTS: RemoteCfg = {
@@ -28,6 +30,7 @@ export const REMOTE_DEFAULTS: RemoteCfg = {
   baseUrl: 'http://localhost:8080/v1',
   apiKey: 'your-api-key',
   model: 'Qwen4-35B-A3B',
+  speakEnabled: true,
 };
 
 export interface RemoteDeps {
@@ -57,6 +60,20 @@ interface ToolOut {
 const err = (title: string, msg: string): ToolOut => ({ ok: false, title, model: `Error: ${msg}`, detail: msg });
 const MODEL_MAX = 8000;
 
+// Turn an agent reply into something worth reading aloud: drop code blocks,
+// strip markdown decoration, collapse whitespace and cap the length (~45 s).
+function speakable(text: string): string {
+  let t = text;
+  t = t.replace(/```[\s\S]*?```/g, ' ');
+  t = t.replace(/`([^`\n]+)`/g, '$1');
+  t = t.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  t = t.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  t = t.replace(/[*_#>|~]+/g, ' ');
+  t = t.replace(/\s+/g, ' ').trim();
+  if (t.length > 700) t = `${t.slice(0, 700)}…`;
+  return t;
+}
+
 interface Pending {
   resolve: (v: ToolOut) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -84,6 +101,7 @@ export class Remote {
   private pcSessions = new Map<string, ChatMsg[]>();
   private pcLastSnapshot: string[] = [];
   private uia = new UiaPc();
+  private tts = new Tts();
   private bgTasks = new Map<string, { command: string; buf: string; exit: number | null }>();
   private bgSeq = 0;
 
@@ -95,6 +113,7 @@ export class Remote {
       if (typeof c.baseUrl === 'string' && c.baseUrl.trim()) this.cfg.baseUrl = c.baseUrl.trim().replace(/\/+$/, '');
       if (typeof c.apiKey === 'string') this.cfg.apiKey = c.apiKey;
       if (typeof c.model === 'string' && c.model.trim()) this.cfg.model = c.model.trim();
+      if (typeof c.speakEnabled === 'boolean') this.cfg.speakEnabled = c.speakEnabled;
     }
     return { ...this.cfg };
   }
@@ -314,6 +333,7 @@ export class Remote {
     const t0 = Date.now();
     let totalTokens = 0;
     let firstTokAt: number | null = null;
+    let lastText = '';
     const maxSteps = 80;
 
     for (let step = 0; step < maxSteps; step += 1) {
@@ -324,6 +344,7 @@ export class Remote {
       if (firstTokAt === null && turn.tokens > 0) firstTokAt = Date.now();
       const assistant: ChatMsg = { role: 'assistant', content: turn.text.trim(), tool_calls: turn.calls.length ? turn.calls : undefined };
       session.push(assistant);
+      if (turn.text.trim()) lastText = turn.text;
       this.deps.emit({ type: 'turn_end', id, step, calls: turn.calls.length, retry: false });
       if (gen.cancelled || turn.calls.length === 0) break;
 
@@ -357,6 +378,24 @@ export class Remote {
       type: 'done', id, cancelled: gen.cancelled,
       stats: { tokens: totalTokens, tok_s: Math.round((totalTokens / secs) * 10) / 10, context_used: 0, prompt_tokens: 0 },
     });
+
+    // Spoken wrap-up (optional, Settings → Remote LLM): read the final
+    // explanation aloud with a local Windows voice. Fire-and-forget — the
+    // mouse/keyboard work is already done and the UI is never blocked.
+    if (!gen.cancelled && this.cfg.speakEnabled) {
+      const say = speakable(lastText);
+      if (say) this.tts.speak(say);
+    }
+  }
+
+  // Speak an arbitrary phrase (Settings → Remote LLM → "Test voice").
+  say(text: string): void {
+    const t = speakable(String(text ?? '').slice(0, 900));
+    if (t) this.tts.speak(t);
+  }
+
+  dispose(): void {
+    this.tts.stop();
   }
 
   // ---- computer tool via the PowerShell UIA helper (v1; v2 swaps in native UIA) ----

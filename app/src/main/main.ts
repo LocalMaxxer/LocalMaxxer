@@ -759,6 +759,13 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       return remote.test();
     });
 
+    ipcMain.handle('lmx:remoteSay', (e, text: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return false;
+      if (typeof text !== 'string' || !text.trim()) return false;
+      remote.say(text.slice(0, 900));
+      return true;
+    });
+
     ipcMain.handle('lmx:agentSettings', (e, patch: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
       if (patch && typeof patch === 'object') {
@@ -1056,6 +1063,6 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     agentBrowser.close();
     engine?.stop();
   });
-  app.on('will-quit', () => engine?.killNow());
+  app.on('will-quit', () => { engine?.killNow(); remote.dispose(); });
   app.on('window-all-closed', () => app.quit());
 }

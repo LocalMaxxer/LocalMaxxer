@@ -39,6 +39,7 @@ export interface LmxBridge {
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
   remoteConfig(patch?: Partial<RemoteSettings> | null): Promise<RemoteSettings | null>;
   remoteTest(): Promise<{ ok: boolean; text: string } | null>;
+  remoteSay(text: string): Promise<boolean>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   showAgentBrowser(): Promise<boolean>;
@@ -91,6 +92,7 @@ export interface RemoteSettings {
   baseUrl: string;
   apiKey: string;
   model: string;
+  speakEnabled?: boolean;
 }
 
 export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'paused' | 'done' | 'error';

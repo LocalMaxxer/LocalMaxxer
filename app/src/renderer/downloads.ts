@@ -46,6 +46,13 @@ export function turboOf(model: string): DlState | null {
   return items.find((x) => x.model === model && x.variant === 'turbo') ?? null;
 }
 
+// Exact-variant lookup INCLUDING 'turbo'. variantsOf() drops 'turbo' because
+// for chat models it means the separate Qwen-turbo variant — but Whisper's
+// "Large v3 Turbo" is literally id 'turbo', so voice gates must use this.
+export function variantOf(model: string, variant: string): DlState | null {
+  return items.find((x) => x.model === model && x.variant === variant) ?? null;
+}
+
 export function modelsFolder(): string {
   return folder;
 }
