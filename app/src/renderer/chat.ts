@@ -1446,6 +1446,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           ? h('p', { class: 'sub' }, `${m ? short(m) : 'The AI'} animates it and saves an MP4 on your ${PC}.`)
           : ready
           ? h('p', { class: 'sub' }, m ? `${short(m)} · running privately on your ${PC}` : 'Pick a model to start')
+          : m.id.startsWith('local-')
+          ? h('p', { class: 'sub' }, 'The GGUF file is missing. Open it again in Settings → Models.')
           : h('div', { class: 'card dl-card' },
               h('div', { class: 'dl-title' }, `Download ${m.name} to ${isVideoChat() ? 'make videos' : 'start chatting'}`),
               h('div', { class: 'dl-sub' }, `It is saved on this ${PC} and checked for integrity before it is used.`),
