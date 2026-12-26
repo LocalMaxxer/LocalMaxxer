@@ -318,7 +318,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   };
   function modelList(close: () => void, loadNow: boolean): HTMLElement[] {
     const ready = ctx.plan.models.filter((m) => m.runs !== false && (downloaded.has(m.id) || variantsOf(m.id).some((v) => v.status === 'done')));
-    if (!ready.length) return [h('div', { class: 'ctl-empty' }, 'No models downloaded yet')];
+    if (!ready.length) return remoteOn
+      ? [h('div', { class: 'ctl-empty' }, `Served remotely: ${remoteCfg?.model ?? 'your remote model'} — nothing to download on this PC.`)]
+      : [h('div', { class: 'ctl-empty' }, 'No models downloaded yet')];
     return ready.flatMap((m) => {
       const vs = variantsOf(m.id).filter((v) => v.status === 'done');
       return (vs.length ? vs : [null]).map((v) => {
@@ -405,7 +407,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const cur = model();
     const curOn = !!cur && loadedId === cur.id;
     pickerMenu.replaceChildren(
-      cur && haveModel()
+      cur && haveModel() && !remoteOn
         ? h('button', { class: 'ctl-item power', type: 'button', disabled: loading || !!active, onclick: () => { closePicker(); if (curOn) unloadModel(); else loadModel(cur.id); } }, icon('power', 14), curOn ? `Unload ${short(cur)}` : `Load ${short(cur)} now`)
         : h('span', null),
       ...modelList(closePicker, false),
@@ -432,8 +434,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const have = haveModel();
     const on = !!m && loadedId === m.id;
     const state = loading ? 'loading' : on ? 'on' : 'off';
-    const modelChip = h('button', { class: `chip ctl-model ${on ? 'live' : ''}`, type: 'button', title: !have ? 'Not downloaded yet' : loading ? 'Loading…' : on ? 'Loaded · click to switch or unload' : 'Not loaded · loads on first message', onclick: () => (pickerMenu.classList.contains('hidden') ? openPicker() : closePicker()) },
-      h('span', { class: `chip-dot ${state}` }), h('span', { class: 'chip-text' }, m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m)), icon('chevron', 13));
+    const modelChip = h('button', { class: `chip ctl-model ${on || remoteOn ? 'live' : ''}`, type: 'button', title: remoteOn ? `Answered by your remote computer${remoteCfg?.model ? ` (${remoteCfg.model})` : ''} · click to switch models` : !have ? 'Not downloaded yet' : loading ? 'Loading…' : on ? 'Loaded · click to switch or unload' : 'Not loaded · loads on first message', onclick: () => (pickerMenu.classList.contains('hidden') ? openPicker() : closePicker()) },
+      h('span', { class: `chip-dot ${remoteOn ? 'on' : state}` }), h('span', { class: 'chip-text' }, remoteOn ? `Remote: ${remoteCfg?.model ?? short(m)}` : m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m)), icon('chevron', 13));
     const tooSmall = (s: number) => isVideoChat() && s < VIDEO_MIN_CTX;
     const ctxSel = select(
       ctxSteps().map((s) => ({ value: String(s), label: `${ctxLabel(s)} context`, disabled: s > ctxMax() || tooSmall(s), sub: s > ctxMax() ? 'Does not fit in this PC’s memory' : tooSmall(s) ? 'Too small for videos: the video guide and script need about 20K' : undefined })),
@@ -2089,7 +2091,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   async function startVoicePc() {
     if (!(await pcAllowed(true))) return;
     const q = pcModel();
-    if (!q || !downloaded.has(q.id)) {
+    if (!remoteOn && (!q || !downloaded.has(q.id))) {
       toast('PC Maxxer (Voice) needs Qwen 4. Download it in Settings → Models first.');
       return;
     }
@@ -2119,7 +2121,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       whisper: quickest,
       lang: store.load<string>('voiceLang', 'auto'),
       mic: store.load<string>('micId', 'default'),
-      gen: { model: q.id, variant: variantOf(q.id) ?? undefined, context: Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())), turbo: turboOf(q.id), think_limit: THINK[thinkLimit()] },
+      gen: { model: q?.id ?? 'remote', variant: q ? variantOf(q.id) ?? undefined : undefined, context: Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())), turbo: q ? turboOf(q.id) : true, think_limit: THINK[thinkLimit()] },
     });
     if (!ok) toast('PC Maxxer (Voice) could not start. Is the engine running?');
   }
@@ -2129,11 +2131,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (v) {
       const q = pcModel();
       if (!(await pcAllowed(false))) return;
-      if (!q || !downloaded.has(q.id)) {
+      if (!remoteOn && (!q || !downloaded.has(q.id))) {
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;
       }
-      if (q.id !== ctx.modelId) {
+      if (q && q.id !== ctx.modelId) {
         ctx.modelId = q.id;
         store.save('model', q.id);
       }
@@ -2250,7 +2252,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         store.save('model', q.id);
       }
     }
-    if (isVideoChat() && m.tools === false) {
+    if (isVideoChat() && m.tools === false && !remoteOn) {
       toast(`${short(m)} cannot make videos. Switch to Qwen 4 in the model picker.`);
       return;
     }
@@ -2734,7 +2736,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function jobModel(): ModelRec | null {
-    const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && downloaded.has(x.id);
+    const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && (remoteOn || downloaded.has(x.id));
     const cur = model();
     if (usable(cur)) return cur;
     const all = ctx.plan.models.filter(usable);
