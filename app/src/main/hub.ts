@@ -1,5 +1,7 @@
 import { net } from 'electron';
 import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
 import type { FileSpec, VariantSpec } from './downloads';
 
 const HUB = 'https://huggingface.co';
@@ -229,6 +231,23 @@ export async function probeGguf(repo: string, revision: string, path: string): P
     if (b.length < n) break;
   }
   throw new Error('The model header is too large to check');
+}
+
+export async function localGguf(file: string) {
+  const name = path.basename(file);
+  if (!/\.gguf$/i.test(name)) throw new Error('Choose a GGUF file.');
+  const split = /-(\d{5})-of-\d{5}\.gguf$/i.exec(name);
+  if (split && split[1] !== '00001') throw new Error('Choose the first part of the model.');
+  const f = await fs.open(file, 'r');
+  try {
+    const b = Buffer.alloc(1 << 20);
+    const { bytesRead } = await f.read(b, 0, b.length, 0);
+    const p = parseHeader(b.subarray(0, bytesRead));
+    if (bytesRead < 24 || (p !== 'more' && !p.arch)) throw new Error('Could not read the model header.');
+    return { model: 'local-' + suffix(file), file, context: p === 'more' ? 0 : p.context };
+  } finally {
+    await f.close();
+  }
 }
 
 export function headerFile(v: VariantSpec): string {

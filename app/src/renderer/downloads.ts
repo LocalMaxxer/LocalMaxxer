@@ -1,4 +1,4 @@
-import { DlState, on } from './api.js';
+import { DlState, ModelRec, on } from './api.js';
 import { fmt, h, icon } from './dom.js';
 
 let items: DlState[] = [];
@@ -42,6 +42,21 @@ export const running = (s: DlState | null | undefined): boolean => !!s && ['down
 
 export function variantsOf(model: string): DlState[] {
   return items.filter((x) => x.model === model && !x.drafter);
+}
+
+export function ggufModels(): ModelRec[] {
+  const models = new Map<string, ModelRec>();
+  for (const v of items) {
+    if (!v.custom || models.has(v.model)) continue;
+    const name = v.custom.replace(/-GGUF$/i, '');
+    const context = v.context || 8192;
+    models.set(v.model, {
+      id: v.model, name, short: name.split('/').pop(), maker: v.custom.split('/')[0], tools: false, vision: false,
+      context: String(context), context_max: context, context_max_model: context, blurb: v.note, released: '', available_in: 'llama.cpp',
+      aa_index: null, fits: true, best: false, fastest: false,
+    });
+  }
+  return [...models.values()];
 }
 
 export const hasQwen4 = (): boolean => items.some((x) => /^qwen4/i.test(x.model) && !x.drafter && x.status === 'done');

@@ -47,6 +47,8 @@ export interface LmxBridge {
   setIcon(dataUrl: string): Promise<boolean>;
   status(): Promise<{ running: boolean; error: string | null } | null>;
   downloads(): Promise<{ dir: string; items: DlState[] } | null>;
+  llamaPath(choose?: boolean): Promise<string | null>;
+  openGguf(): Promise<{ model?: string; error?: string } | null>;
   download(action: 'start' | 'pause' | 'remove', model: string, variant: string): Promise<boolean>;
   chooseModelsDir(): Promise<{ dir: string; error: string | null } | null>;
   reveal(model: string, variant: string): Promise<boolean>;
@@ -109,6 +111,8 @@ export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'p
 
 export interface DlState {
   model: string;
+  custom?: string;
+  context?: number;
   variant: string;
   label: string;
   note: string;

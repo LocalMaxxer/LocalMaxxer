@@ -4,7 +4,7 @@ import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, mi
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
-import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, watch, hasQwen4 } from './downloads.js';
+import { running, chooseFolder, downloadPanel, ggufModels, modelsFolder, refresh, variantsOf, watch, hasQwen4 } from './downloads.js';
 import { VIDEO_VOICES, voiceControl, voiceReady, voiceSettings } from './voices.js';
 import { copyButton, renderMarkdown, linkify } from './markdown.js';
 import { endStream, streamMarkdown } from './stream.js';
@@ -15,7 +15,6 @@ import { MediaItem, PanelTask, TaskStep, TermEntry, createPanel } from './panel.
 import { IMAGE_VARIANTS, ImageItem, ImageMode, ImageRun, SIZES, chosenImage, createImageView, imageDone, imageParts, imageReady, imageSize, mergePrompt, setImageVariant, startImageDownload, threadOf } from './images.js';
 import { iconPop } from './popover.js';
 import { Recorder, microphones, transcribe } from './voice.js';
-import { openVersions } from './versions.js';
 import { PaletteItem, openPalette } from './palette.js';
 import { notify, setNotesRight } from './notes.js';
 import { select } from './select.js';
@@ -278,13 +277,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let gpuOff: string | null = null;
   const hello = greeting();
 
-  const pickedModel = () => ctx.plan.models.find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
+  const models = () => ctx.plan.models.concat(ggufModels());
+  const installed = (id: string) => /^(hf|local)-/.test(id) ? variantsOf(id).some((v) => v.status === 'done') : downloaded.has(id);
+  const pickedModel = () => models().find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
   const canVideo = (m: ModelRec | null | undefined): boolean => !!m && /^qwen/i.test(m.id) && m.tools !== false;
   const videoModel = (): ModelRec | null => (canVideo(pickedModel()) ? pickedModel() : ctx.plan.models.find((m) => canVideo(m) && downloaded.has(m.id)) ?? ctx.plan.models.find(canVideo) ?? null);
   const model = () => (isVideoChat() ? videoModel() ?? pickedModel() : pickedModel());
   const short = (m: ModelRec | null) => m?.short ?? m?.name ?? 'the model';
-  const haveModel = () => !!model() && downloaded.has(model()!.id);
-  const ctxSteps = () => CTX_STEPS.filter((s) => s <= (model()?.context_max_model ?? 32768));
+  const haveModel = () => !!model() && installed(model()!.id);
+  const ctxSteps = () => {
+    const max = model()?.context_max_model ?? 32768;
+    return max < CTX_STEPS[0] ? [max] : CTX_STEPS.filter((s) => s <= max);
+  };
   const ctxMax = () => model()?.context_max ?? 32768;
   const VIDEO_MIN_CTX = 32768;
   const contextLen = () => {
@@ -328,7 +332,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return `Video settings the user picked in the app (follow them unless their message says otherwise): ${parts.join(' ')}`;
   };
 
-  const variantOf = (id: string) => store.load<string | null>(`variant.${id}`, null) ?? ctx.plan.models.find((x) => x.id === id)?.plan?.pack ?? null;
+  const variantOf = (id: string) => {
+    const pick = store.load<string | null>(`variant.${id}`, null);
+    if (!/^(hf|local)-/.test(id)) return pick ?? ctx.plan.models.find((x) => x.id === id)?.plan?.pack ?? null;
+    const ready = variantsOf(id).filter((v) => v.status === 'done');
+    return ready.find((v) => v.variant === pick)?.variant ?? ready[0]?.variant ?? null;
+  };
   const isDeep = (id: string | undefined): boolean => /^deepseek/i.test(id ?? '');
   const deepTurbo = (): boolean => store.load<boolean>('deepTurbo', true);
   const turboOf = (id: string): boolean => !isDeep(id) || deepTurbo();
@@ -378,7 +387,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (!pickerMenu.contains(t) && !t.closest?.('.ctl-model')) closePicker();
   };
   function modelList(close: () => void, loadNow: boolean): HTMLElement[] {
-    const ready = ctx.plan.models.filter((m) => m.runs !== false && (downloaded.has(m.id) || variantsOf(m.id).some((v) => v.status === 'done')) && (loadNow || !isVideoChat() || canVideo(m)));
+    const ready = models().filter((m) => m.runs !== false && (installed(m.id) || variantsOf(m.id).some((v) => v.status === 'done')) && (loadNow || !isVideoChat() || canVideo(m)));
     if (!ready.length) return [h('div', { class: 'ctl-empty' }, !loadNow && isVideoChat() ? 'No Qwen model downloaded yet' : 'No models downloaded yet')];
     return ready.flatMap((m) => {
       const vs = variantsOf(m.id).filter((v) => v.status === 'done');
@@ -416,7 +425,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (e.key === 'Escape') closeTbMenu();
   };
   function renderTbMenu() {
-    const lm = loadedId ? ctx.plan.models.find((x) => x.id === loadedId) ?? null : null;
+    const lm = loadedId ? models().find((x) => x.id === loadedId) ?? null : null;
     const iv = chosenImage();
     const head = imageRun
       ? h('div', { class: 'ctl-empty' }, 'Making an image · stop it in the Image tab to switch models')
@@ -488,7 +497,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       current.model = id;
       if (current.messages.length) persist();
     }
-    if (loadedId && loadedId !== id && downloaded.has(id) && !active) loadModel(id);
+    if (loadedId && loadedId !== id && installed(id) && !active) loadModel(id);
     renderAll();
   }
 
@@ -1721,7 +1730,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     });
     const g = primaryGpu(ctx.hw);
     const b = ctx.plan.budget;
-    const avail = ctx.plan.models.filter((m) => variantsOf(m.id).length > 0 || downloaded.has(m.id));
     const pcRam = ctx.hw.ram.installed_gb ?? ctx.hw.ram.total_gb;
     const tiers = (): HTMLElement[] => {
       const mine = myTier(pcRam);
@@ -1792,7 +1800,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       });
       return row;
     };
-    const lm = ctx.plan.models.find((x) => x.id === loadedId) ?? null;
+    const lm = models().find((x) => x.id === loadedId) ?? null;
     const cm = model();
     const vlabel = (id: string) => variantsOf(id).find((v) => v.variant === variantOf(id))?.label ?? '';
     const clearBtn = h('button', {
@@ -1832,6 +1840,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         },
       }, icon(ic, 15), label)),
     );
+    const llamaPath = h('div', { class: 'set-sub' });
+    void window.lmx.llamaPath().then((p) => (llamaPath.textContent = p));
     const content = h('div', { class: 'set-content' },
       h('h2', { class: 'set-page-title' }, 'Settings'),
       sec('about', 'info', 'Version & Updates', updateRow()),
@@ -1842,7 +1852,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             memBar('RAM', mem.ram_mb, ctx.hw.ram.total_gb, 'Model files and working memory used by the engine'),
             memBar('Graphics memory', mem.vram_mb, g ? g.vram_gb : null, gpuOff ? `Not used: ${gpuOff}` : 'Model layers and the expert cache on the GPU'),
           ),
-          setRow('Maximum speed', maxSpeed ? `On, for every model. Turn it off if your ${PC} gets too loud or hot.` : 'Off: quieter and cooler, but slower, most of all with long prompts.', h('button', {
+          setRow('Maximum speed', maxSpeed ? `On for built-in models. Turn it off if your ${PC} gets too loud or hot.` : 'Off: quieter and cooler, but slower, most of all with long prompts.', h('button', {
             class: `switch ${maxSpeed ? 'on' : ''}`, role: 'switch', 'aria-checked': String(maxSpeed), type: 'button', disabled: !!active,
             onclick: async () => { const p = await window.lmx.perf({ maxSpeed: !maxSpeed }); maxSpeed = !!p?.maxSpeed; toast(maxSpeed ? 'Maximum speed on. The engine restarted.' : 'Maximum speed off. The engine restarted.'); renderModels(); },
           }, h('span', { class: 'knob' }))),
@@ -1854,6 +1864,27 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         ),
       ),
       sec('models', 'layers', 'Models',
+        h('div', { class: 'card set-card' },
+          setRow('More chat models', 'Open a GGUF file on this computer. Local files stay where they are.', h('div', { class: 'row-acts' },
+            h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => {
+              const r = await window.lmx.openGguf();
+              if (r?.error) toast(r.error);
+              if (r?.model) await refresh();
+            } }, icon('folder', 14), 'Open GGUF'),
+          )),
+          h('div', { class: 'set-row' },
+            h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, 'llama.cpp for extra models'), llamaPath),
+            h('button', { class: 'link-btn', type: 'button', onclick: () => void window.lmx.openLink('https://github.com/ggml-org/llama.cpp/releases') }, 'Get llama.cpp'),
+            h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => { llamaPath.textContent = await window.lmx.llamaPath(true); } }, 'Choose llama-server'),
+          ),
+        ),
+        ...ggufModels().flatMap((m) => variantsOf(m.id).map((v) => h('div', { class: 'card tier-row' },
+          h('div', { class: 'tier-main' },
+            h('div', { class: 'tier-name' }, h('span', null, m.name), h('span', { class: 'tier-ver' }, v.label)),
+            h('div', { class: 'tier-sub' }, v.note),
+          ),
+          rowActions(m, v.variant, true),
+        ))),
         ...tiers(),
       ),
       sec('voice', 'mic', 'Voice',
@@ -2064,11 +2095,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         el.replaceChildren(h('span', { class: 'set-muted' }, 'Not available'));
         return;
       }
-      const act = (a: 'start' | 'pause' | 'remove') => void window.lmx.download(a, s.model, s.variant);
+      const act = async (a: 'start' | 'pause' | 'remove') => {
+        if (await window.lmx.download(a, s.model, s.variant) && a === 'remove') await refresh();
+      };
       const ib = (ic: string, title: string, fn: () => void, cls = '') => h('button', { class: `icon-btn sm2 ${cls}`, type: 'button', title, 'aria-label': title, onclick: fn }, icon(ic, 15));
       const pct = s.total > 0 ? Math.min(100, (100 * s.done) / s.total) : 0;
       const bar = () => h('div', { class: 'mini-bar', title: s.error ?? `${fmt(pct)}%` }, h('div', { class: 'mini-fill', style: { width: `${pct.toFixed(1)}%` } }));
       if (s.status === 'missing') {
+        if (vid === 'local') {
+          el.replaceChildren(h('span', { class: 'set-muted' }, 'File missing'), ib('trash', 'Remove from list', () => void act('remove')));
+          return;
+        }
         el.replaceChildren(h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => act('start') }, icon('download', 14), 'Download'));
         return;
       }
@@ -2089,9 +2126,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       };
       el.replaceChildren(
         sel ? h('span', { class: 'badge accent' }, 'In chat') : h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { pickThis(); renderModels(); } }, 'Use in chat'),
-                h('button', { class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), type: 'button', disabled: loading || !!active, title: on ? 'Turn off and free the memory' : 'Turn on now', onclick: () => { if (on) unloadModel(); else { pickThis(); loadModel(m.id); } } }, h('span', { class: 'knob' })),
+                h('button', { class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), type: 'button', disabled: loading || !!active, title: on ? 'Turn off and free the memory' : 'Turn on now', onclick: () => { if (on) unloadModel(); else { pickThis(); if (!loading) loadModel(m.id); } } }, h('span', { class: 'knob' })),
         ib('folder', `Show in folder · ${s.dir}`, () => void window.lmx.reveal(s.model, s.variant)),
-        ib('trash', armed ? 'Click again to delete these files' : 'Delete files', () => {
+        ib('trash', vid === 'local' ? 'Remove from list and keep the file' : armed ? 'Click again to delete these files' : 'Delete files', () => {
+          if (vid === 'local') return void act('remove');
           if (!armed) {
             armed = true;
             window.clearTimeout(timer);
@@ -2147,7 +2185,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       const latest = videos.find((v) => v.chatId === c.id);
       if (latest && panel.video?.path !== latest.path) void mediaUrl(latest.path).then((url) => url && panel.playVideo({ ...latest, url, codec: latest.codec === 'vp9' ? 'VP9' : 'H.264' }, false));
     }
-    if (c.model && c.model !== ctx.modelId && ctx.plan.models.some((m) => m.id === c.model)) {
+    if (c.model && c.model !== ctx.modelId && models().some((m) => m.id === c.model)) {
       ctx.modelId = c.model;
       store.save('model', c.model);
     }
@@ -2475,7 +2513,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   const TOOL_ROOM = 1200;
   const modelFor = (opts: RunOpts, chat?: Chat) => {
-    const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? (chat && !chat.video ? pickedModel() : model());
+    const m = (opts.model ? models().find((x) => x.id === opts.model) : null) ?? (chat && !chat.video ? pickedModel() : model());
     return chat?.video && !canVideo(m) ? videoModel() ?? m : m;
   };
   const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && hasQwen4() && /^qwen4/i.test(m.id);
@@ -2505,7 +2543,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function run(chat: Chat, opts: RunOpts = {}) {
     const m = modelFor(opts, chat);
-    if (!m || !downloaded.has(m.id)) return;
+    if (!m || !installed(m.id)) return;
     if (chat.skills?.length && !opts.skill && !chat.video && !chat.jobId && !(chat.pc ?? pcOn)) {
       void skillMenu.use(chat.skills, (opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false).then((skill) => {
         if (skill.left.length) toast(`${skill.left.join(', ')} ${skill.left.length === 1 ? 'is' : 'are'} too long for this chat's context, so the AI did not get ${skill.left.length === 1 ? 'it' : 'them'}. Turn tools on or pick a bigger context.`);
@@ -3746,6 +3784,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   renderMic();
   renderTasks();
   renderAll();
+  let custom = '';
+  watch(appEl, () => {
+    const key = ggufModels().flatMap((m) => variantsOf(m.id).map((v) => `${m.id}/${v.variant}/${v.status}`)).join(',');
+    if (custom === key) return;
+    custom = key;
+    renderAll();
+  });
   if (sideMode === 'image') showView('image');
   else if (sideMode === 'jobs') {
     currentJob = jobs[0] ?? null;
