@@ -2,7 +2,7 @@ import { net } from 'electron';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import type { FileSpec, VariantSpec } from './downloads';
+import { VARIANTS, type FileSpec, type VariantSpec } from './downloads';
 
 const HUB = 'https://huggingface.co';
 
@@ -110,7 +110,8 @@ export function quantVariants(model: string, l: RepoListing): VariantSpec[] {
       continue;
     }
     const dir = `${author}-${q}`.replace(/[^A-Za-z0-9._-]/g, '_');
-    out.push({ model, id: dir, label: friendly(q), note: `${q} from ${author} · ${(bytes / 1e9).toFixed(1)} GB`, repo: l.repo, revision: l.sha, dir, files: use });
+    const known = VARIANTS.find((v) => v.model === model && v.dir === dir);
+    out.push(known ? { ...known, label: friendly(q) } : { model, id: dir, label: friendly(q), note: `${q} from ${author} · ${(bytes / 1e9).toFixed(1)} GB`, repo: l.repo, revision: l.sha, dir, files: use });
   }
   return out.sort((a, b) => a.files.reduce((s, f) => s + f.bytes, 0) - b.files.reduce((s, f) => s + f.bytes, 0));
 }

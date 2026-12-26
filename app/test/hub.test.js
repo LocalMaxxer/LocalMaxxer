@@ -30,6 +30,15 @@ test('custom models keep files without quant labels and distinct builds of the s
   assert.deepEqual(quantVariants('qwen4-35b-a3b', files).map((v) => v.id), ['maker-Q4_K_M']);
 });
 
+test('the versions list reuses built-in IDs for the same download folder', () => {
+  const repo = 'ggml-org/Qwen4-35B-A3B-GGUF';
+  const files = { ...listing('Qwen4-35B-A3B-Q4_K_M.gguf'), repo };
+  const [v] = quantVariants('qwen4-35b-a3b', files);
+  assert.equal(v.id, 'q4_k_m');
+  assert.equal(v.dir, 'ggml-org-Q4_K_M');
+  assert.notEqual(quantVariants(hfModelId(repo), files)[0].dir, v.dir);
+});
+
 test('split GGUF files must contain each part exactly once', () => {
   const first = 'q4/chat-Q4_K_M-00001-of-00002.GGUF';
   const last = 'q4/chat-Q4_K_M-00002-of-00002.GGUF';
