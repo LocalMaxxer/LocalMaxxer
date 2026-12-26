@@ -2,7 +2,7 @@ import { ChildProcess, execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:net';
 import { setTimeout as wait } from 'node:timers/promises';
-import { ToolAgent, ToolCalls, toolHistory } from './llamaTools';
+import { ToolAgent, ToolCalls, plainHistory, toolHistory } from './llamaTools';
 
 type Msg = Record<string, unknown>;
 
@@ -252,8 +252,7 @@ export class Llama {
     }
     const runner = this.agent;
     this.emit({ type: 'gen_start', id });
-    const messages: Msg[] = runner ? toolHistory(history, await runner.start(agent, s.context))
-      : history.map(({ role, content }) => ({ role: role === 'tool' ? 'user' : role, content: String(content ?? '') }));
+    const messages = runner ? toolHistory(history, await runner.start(agent, s.context)) : plainHistory(history);
     let thinking = !!msg.effort && msg.effort !== 'off';
     if (s.loops?.arch === 'dory2') {
       const room = !max_tokens || Number(max_tokens) > s.loops.budget;

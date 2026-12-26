@@ -15,6 +15,23 @@ function validArg(type: string, value: unknown): boolean {
   return false;
 }
 
+// When tools are off, keep old results in the assistant turn that requested them.
+export function plainHistory(history: Msg[]): Msg[] {
+  const messages: Msg[] = [];
+  let turn: Msg | undefined;
+  for (const { role, content, tool_calls } of history) {
+    const text = String(content ?? '');
+    if (role === 'tool' || (role === 'assistant' && turn)) {
+      if (turn) turn.content = [turn.content, role === 'tool' ? '[Tool result]\n' + text : text].filter(Boolean).join('\n\n');
+      continue;
+    }
+    const m = { role, content: text };
+    messages.push(m);
+    turn = role === 'assistant' && Array.isArray(tool_calls) && tool_calls.length ? m : undefined;
+  }
+  return messages;
+}
+
 // Stored chat history pairs each assistant call with the next tool result, without IDs.
 export function toolHistory(history: Msg[], system: string): Msg[] {
   const messages: Msg[] = [];

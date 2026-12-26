@@ -82,6 +82,17 @@ test('GGUF history pairs tool results without running old calls again', { timeou
   assert.equal(result.content, 'Old result');
 });
 
+test('Turning tools off keeps their results out of user messages', { timeout: 5000 }, async (t) => {
+  const { requests, sent, run } = setup(t, []);
+  const messages = [...chat.messages,
+    { role: 'assistant', content: '', tool_calls: [{ name: 'read', args: { path: 'notes.txt' } }] },
+    { role: 'tool', content: 'Old result' }, { role: 'assistant', content: 'My answer' }, { role: 'user', content: 'Continue' },
+  ];
+  await run({ messages, plain: true });
+  assert.deepEqual(requests[0].messages, [messages[0], { role: 'assistant', content: '[Tool result]\nOld result\n\nMy answer' }, messages[4]]);
+  assert.equal(sent.length, 0);
+});
+
 test('Cancelling a pending GGUF tool releases the chat and ignores late results', { timeout: 5000 }, async (t) => {
   const { llama, bus, sent, requests, run } = setup(t, [call()], true);
   const tool = once(bus, 'tool');
