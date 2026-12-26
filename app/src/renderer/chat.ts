@@ -145,6 +145,17 @@ function iconBtn(name: string, title: string, onclick: () => void, extra = ''): 
 const ctxLabel = (n: number) => (n >= 1048576 ? `${n / 1048576}M` : `${n / 1024}K`);
 const gbOf = (mb: number | null) => (mb === null ? '—' : `${fmt(mb / 1024, 1)} GB`);
 
+// Subtle prefill/decode breakdown shown next to tok/s. Only remote runs
+// report these fields; local engine runs omit them and render nothing.
+function rateSplit(s: Stats): HTMLElement | null {
+  if (s.prefill_ms === undefined || s.decode_ms === undefined) return null;
+  return h(
+    'span',
+    { title: 'Time the model spent reading the prompt (prefill) vs streaming tokens back (decode). tok/s counts decode time only.' },
+    `prefill ${fmt(s.prefill_ms)} ms · decode ${fmt(s.decode_ms)} ms`,
+  );
+}
+
 let tbCleanup: (() => void) | null = null;
 
 export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): void {
@@ -1040,6 +1051,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const chatTitle = h('div', { class: 'chat-title' });
   const hudTtft = h('span', { class: 'hud-val' }, '—');
   const hudRate = h('span', { class: 'hud-val' }, '—');
+  // Subtle prefill/decode breakdown under the Speed readout (remote runs only).
+  const hudSplit = h('span', { class: 'hud-split' }, '');
   const warmFill = h('span', { class: 'hud-warm-fill' });
   const warmPct = h('span', { class: 'hud-warm-pct' }, '0%');
   const hudWarm = h('div', { class: 'hud-item hud-warm hidden', 'data-tip': 'Replies speed up once this finishes' },
@@ -1048,7 +1061,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   );
   const head = h('header', { class: 'chat-head' },
     h('div', { class: 'head-left' }, expandBtn, chatTitle),
-    h('div', { class: 'head-right' }, h('div', { class: 'hud' }, hudWarm, hudItem('First token', hudTtft), hudItem('Speed', hudRate)), tasksBtn),
+    h('div', { class: 'head-right' }, h('div', { class: 'hud' }, hudWarm, hudItem('First token', hudTtft), h('div', { class: 'hud-item' }, h('span', { class: 'hud-label' }, 'Speed'), hudRate, hudSplit)), tasksBtn),
   );
   let warmT0 = 0;
   let warmStale: number | undefined;
@@ -1551,6 +1564,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           s.actions ? h('span', { class: 'meta-agent' }, `${s.actions} action${s.actions === 1 ? '' : 's'}${s.files_changed ? ` · ${s.files_changed} file${s.files_changed === 1 ? '' : 's'} changed` : ''}`) : null,
           s.actions && (s.lines_added || s.lines_removed) ? h('span', { class: 'tool-delta' }, h('span', { class: 'plus' }, `+${s.lines_added ?? 0}`), h('span', { class: 'minus' }, `−${s.lines_removed ?? 0}`)) : null,
           h('span', null, `${fmt(s.tok_s, 1)} tok/s`),
+          rateSplit(s),
           h('span', null, `first token ${fmt(s.ttft_ms)} ms`),
           reuse ? h('span', { title: 'How much of the conversation was already in memory, so it did not have to be read again' }, reuse) : null,
           m.cancelled ? h('span', null, 'stopped') : null,
@@ -2061,6 +2075,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const last = current ? [...current.messages].reverse().find((m) => m.role === 'assistant' && m.stats) : undefined;
     hudTtft.textContent = last?.stats ? `${fmt(last.stats.ttft_ms)} ms` : '—';
     hudRate.textContent = last?.stats ? `${fmt(last.stats.tok_s, 1)} tok/s` : '—';
+    const ls = last?.stats;
+    hudSplit.textContent = ls && ls.prefill_ms !== undefined && ls.decode_ms !== undefined
+      ? `prefill ${fmt(ls.prefill_ms)} ms · decode ${fmt(ls.decode_ms)} ms`
+      : '';
   }
 
   async function pcAllowed(voice: boolean): Promise<boolean> {
@@ -2375,6 +2393,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (chat.video && sideMode === 'video') renderChatList();
     hudTtft.textContent = '…';
     hudRate.textContent = '…';
+    hudSplit.textContent = '';
     setBusy(true);
     send({
       type: 'generate', id, chat: chat.id, messages: history, effort: opts.thinking !== undefined ? (think ? 'high' : 'off') : effort, model: m.id, context: chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : usePc ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : contextLen(), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
@@ -3259,6 +3278,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       active.msg.cancelled = !!m.cancelled;
       active.msg.cutoff = !!m.stats?.context_full;
       hudRate.textContent = `${fmt(m.stats?.tok_s, 1)} tok/s`;
+      hudSplit.textContent = m.stats && m.stats.prefill_ms !== undefined && m.stats.decode_ms !== undefined
+        ? `prefill ${fmt(m.stats.prefill_ms)} ms · decode ${fmt(m.stats.decode_ms)} ms`
+        : '';
       settleSkills(active.msg);
       if (active.msg.steps) active.msg.steps = active.msg.steps.filter((s) => s.status !== 'prep').map((s) => (s.t === 'tool' && (s.status === 'ask' || s.status === 'question' || s.status === 'running' || s.status === 'pending') ? { ...s, status: 'error', title: s.title ?? `${s.label ?? s.name} was stopped` } : s));
       if (active.msg.at) active.msg.ms = Date.now() - active.msg.at;

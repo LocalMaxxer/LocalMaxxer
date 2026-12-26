@@ -246,6 +246,8 @@ button { cursor: pointer; }
 .hud-item { display: flex; flex-direction: column; justify-content: center; }
 .hud-label { color: var(--muted); font-size: 11px; white-space: nowrap; }
 .hud-val { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text); font-size: 13px; }
+.hud-split { color: var(--muted); font-size: 10px; font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.hud-split:empty { display: none; }
 .hud-warm { position: relative; animation: hud-warm-in 0.3s var(--ease) both; }
 .hud-warm-val { display: flex; align-items: center; gap: 7px; height: 20px; }
 .hud-warm-bar { position: relative; top: 3px; width: 72px; height: 6px; border-radius: 3px; background: var(--line-2); overflow: hidden; }
