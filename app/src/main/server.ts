@@ -153,6 +153,9 @@ export class ApiServer {
     let stopped = false;
     let prompt_tokens = 0;
     let completion_tokens = 0;
+    const cancel = () => {
+      if (!this.send({ type: 'cancel', id })) this.engineStopped();
+    };
     const chunk = (delta: Message, finish_reason: string | null = null, usage?: Message) => {
       const body = { ...base, object: 'chat.completion.chunk', choices: usage ? [] : [{ index: 0, delta, finish_reason }], usage };
       res.write(`data: ${JSON.stringify(body)}\n\n`);
@@ -187,7 +190,7 @@ export class ApiServer {
           stopped = true;
           write(pending.slice(0, end));
           pending = '';
-          this.send({ type: 'cancel', id });
+          cancel();
           return;
         }
         for (const s of stop) {
@@ -220,7 +223,7 @@ export class ApiServer {
     };
     this.active = { id, receive };
     res.once('close', () => {
-      if (this.active?.id === id && !stopped) this.send({ type: 'cancel', id });
+      if (this.active?.id === id && !stopped) cancel();
     });
     if (!this.send({ type: 'generate', id, model, variant: choice.variant, messages, temperature, top_p, max_tokens, stop: stop.length ? stop : undefined, api: true, plain: true, effort: 'off' })) {
       this.active = null;

@@ -15,10 +15,7 @@ async function setup(t, send, token = '') {
   socket.close();
   await once(socket, 'close');
   const list = async () => [{ model, variant: 'a' }, { model, variant: 'b' }, { model: 'hf-test', variant: 'c' }];
-  const api = new ApiServer(list, (m) => {
-    send(m, (data) => api.message({ id: m.id, ...data }));
-    return true;
-  }, () => true);
+  const api = new ApiServer(list, (m) => send(m, (data) => api.message({ id: m.id, ...data })) !== false, () => true);
   t.after(() => api.stop());
   await api.configure({ enabled: true, lan: false, token, port });
   const url = `http://127.0.0.1:${port}`;
@@ -97,6 +94,16 @@ test('keeps a model stop at the token limit', async (t) => {
   });
   const chat = await (await post({ max_tokens: 1 })).json();
   assert.equal(chat.choices[0].finish_reason, 'stop');
+});
+
+test('finishes a stop even if the engine cannot accept cancel', { timeout: 5000 }, async (t) => {
+  const { api, post } = await setup(t, (m, emit) => {
+    if (m.type === 'cancel') return false;
+    emit({ type: 'tokens', text: 'Hi! More text' });
+  });
+  const chat = await (await post({ stop: '!' })).json();
+  assert.equal(chat.choices[0].message.content, 'Hi');
+  assert.equal(api.busy, false);
 });
 
 test('can stop while starting and listen again on the same port', { timeout: 5000 }, async (t) => {
