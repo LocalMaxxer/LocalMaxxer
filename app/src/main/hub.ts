@@ -1,7 +1,16 @@
 import { net } from 'electron';
+import { createHash } from 'node:crypto';
 import type { FileSpec, VariantSpec } from './downloads';
 
 const HUB = 'https://huggingface.co';
+
+const suffix = (s: string) => createHash('sha256').update(s).digest('hex').slice(0, 12);
+
+export function hfModelId(repo: string): string {
+  if (!/^[\w-][\w.-]*\/[\w-][\w.-]*$/.test(repo) || repo.length > 193 || repo.includes('..')) throw new Error('Enter a Hugging Face repository like owner/model.');
+  const name = repo.toLowerCase();
+  return 'hf-' + name.replace('/', '-').slice(0, 60) + '-' + suffix(name);
+}
 
 async function getJson<T>(url: string): Promise<T> {
   const r = await net.fetch(url, { headers: { 'User-Agent': 'LocalMaxxer', Accept: 'application/json' }, credentials: 'omit' });
@@ -37,7 +46,7 @@ export interface RepoListing {
 
 export async function repoListing(repo: string): Promise<RepoListing> {
   const info = await getJson<{ sha?: string }>(`${HUB}/api/models/${repo}`);
-  if (!info.sha) throw new Error(`Could not read ${repo}`);
+  if (!info.sha || !/^[0-9a-f]{40}$/.test(info.sha)) throw new Error(`Could not read ${repo}`);
   const tree = await getJson<TreeEntry[]>(`${HUB}/api/models/${repo}/tree/${info.sha}?recursive=true`);
   const files = tree.filter((t) => t.type === 'file' && t.lfs?.oid && /^[0-9a-f]{64}$/.test(t.lfs.oid)).map((t) => ({ path: t.path, bytes: t.lfs!.size, sha256: t.lfs!.oid }));
   return { repo, sha: info.sha, files };
@@ -67,25 +76,37 @@ const HELPER = /(^|\/)(mtp|dflash|draft|eagle|mmproj|imatrix)[-_/.]|(^|[-_/])(mt
 
 export function quantVariants(model: string, l: RepoListing): VariantSpec[] {
   const author = l.repo.split('/')[0];
+  const custom = model.startsWith('hf-');
   const groups = new Map<string, { q: string; files: FileSpec[] }>();
   for (const f of l.files) {
     const name = f.path.split('/').pop() ?? f.path;
-    if (!/\.gguf$/i.test(name) || HELPER.test(f.path)) continue;
-    const stem = f.path.replace(/-\d{5}-of-\d{5}\.gguf$/i, '').replace(/\.gguf$/i, '');
+    if (!/\.gguf$/i.test(name) || HELPER.test(f.path) || !Number.isSafeInteger(f.bytes) || f.bytes <= 0) continue;
+    if (/[\\:*?"<>|\x00-\x1f]/.test(f.path) || f.path.split('/').some((s) => !s || s === '.' || s === '..')) continue;
+    if (/^(con|prn|aux|nul|com\d|lpt\d)\./i.test(name)) continue;
+    const stem = f.path.replace(/-\d{5}-of-(\d{5})\.gguf$/i, '-of-$1').replace(/\.gguf$/i, '');
     const m = QUANT.exec(stem.split('/').pop() ?? stem);
-    if (!m) continue;
-    const q = `${m[1] ?? ''}${m[2]}`.toUpperCase();
+    if (!m && !custom) continue;
+    const q = m ? m[0].toUpperCase() : 'GGUF';
     const g = groups.get(stem) ?? { q, files: [] };
     g.files.push(f);
     groups.set(stem, g);
   }
   const seen = new Set<string>();
   const out: VariantSpec[] = [];
-  for (const { q, files } of groups.values()) {
-    if (seen.has(q)) continue;
-    seen.add(q);
+  for (const [stem, { q, files }] of groups) {
+    if (!custom && seen.has(q)) continue;
     const use = files.sort((a, b) => a.path.localeCompare(b.path));
+    const split = /-\d{5}-of-(\d{5})\.gguf$/i.exec(use[0].path);
+    if (!split && use.length !== 1) continue;
+    if (split && (use.length !== Number(split[1]) || use.some((f, i) => !f.path.toLowerCase().endsWith('-' + String(i + 1).padStart(5, '0') + '-of-' + split[1] + '.gguf')))) continue;
+    seen.add(q);
     const bytes = use.reduce((s, f) => s + f.bytes, 0);
+    if (custom) {
+      const dir = q + '-' + suffix(stem);
+      const label = q === 'GGUF' ? 'GGUF' : friendly(q);
+      out.push({ model, id: dir, label, note: use[0].path, repo: l.repo, revision: l.sha, dir, files: use });
+      continue;
+    }
     const dir = `${author}-${q}`.replace(/[^A-Za-z0-9._-]/g, '_');
     out.push({ model, id: dir, label: friendly(q), note: `${q} from ${author} · ${(bytes / 1e9).toFixed(1)} GB`, repo: l.repo, revision: l.sha, dir, files: use });
   }
@@ -102,7 +123,7 @@ export interface GgufProbe {
   runs: boolean;
 }
 
-const RUNNABLE = new Set(['qwen4exp']);
+const RUNNABLE = new Set(['qwen4exp', 'lfm2moe']);
 
 class Reader {
   o = 0;
@@ -198,7 +219,10 @@ export async function probeGguf(repo: string, revision: string, path: string): P
   const url = `${HUB}/${repo}/resolve/${revision}/${path.split('/').map(encodeURIComponent).join('/')}`;
   for (const n of [1 << 20, 4 << 20, 16 << 20]) {
     const r = await net.fetch(url, { headers: { 'User-Agent': 'LocalMaxxer', Range: `bytes=0-${n - 1}` }, credentials: 'omit' });
-    if (!r.ok && r.status !== 206) throw new Error(`Could not read the model header (${r.status})`);
+    if (r.status !== 206 || Number(r.headers.get('content-length')) > n) {
+      await r.body?.cancel();
+      throw new Error('Could not read the model header separately.');
+    }
     const b = Buffer.from(await r.arrayBuffer());
     const p = parseHeader(b);
     if (p !== 'more') return p;

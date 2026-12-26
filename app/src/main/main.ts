@@ -8,7 +8,7 @@ import * as path from 'node:path';
 import { AgentBrowser, SearchEngine } from './agentBrowser';
 import { DocResult, readDoc, writeDoc } from './docs';
 import { Downloads, VariantSpec } from './downloads';
-import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
+import { GgufProbe, headerFile, hfModelId, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
@@ -126,11 +126,8 @@ const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
 const TRUSTED = ['unsloth', 'ggml-org', 'bartowski', 'lmstudio-community', 'Qwen', 'google', 'openai', 'mradermacher'];
 const repoCache = new Map<string, { at: number; model: string; sha: string; variants: VariantSpec[]; probe: GgufProbe | null; error?: string }>();
 
-function hfModelId(repo: string): string {
-  return `hf-${repo.toLowerCase().replace(/[^a-z0-9._-]+/g, '-')}`.slice(0, 80);
-}
-
 async function repoInfo(repo: string, model: string) {
+  if (model !== hfModelId(repo) && !MODEL_REPOS[model]?.repos?.includes(repo)) throw new Error('Unknown model repository.');
   const hit = repoCache.get(repo);
   if (hit && hit.model === model && Date.now() - hit.at < 10 * 60_000) return hit;
   const listing = await repoListing(repo);
@@ -692,8 +689,9 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     ipcMain.handle('lmx:hubRepo', async (e, repo: unknown, model: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
-      const id = typeof model === 'string' && model ? model : hfModelId(repo);
+      let id = '';
       try {
+        id = typeof model === 'string' && model ? model : hfModelId(repo);
         const info = await repoInfo(repo, id);
         const states = await downloads.list();
         return {
@@ -707,13 +705,13 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     ipcMain.handle('lmx:hubAdd', async (e, repo: unknown, variant: unknown, model: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof repo !== 'string' || typeof variant !== 'string') return { ok: false, error: 'bad request' };
-      const id = typeof model === 'string' && model ? model : hfModelId(repo);
       try {
+        const id = typeof model === 'string' && model ? model : hfModelId(repo);
         const info = await repoInfo(repo, id);
-        if (!info.probe?.moe) return { ok: false, error: 'LocalMaxxer only runs mixture-of-experts (MoE) models, and this one is not MoE.' };
+        if (!id.startsWith('hf-') && !info.probe?.moe) return { ok: false, error: 'This version needs a mixture-of-experts model.' };
         const v = info.variants.find((x) => x.id === variant);
         if (!v) return { ok: false, error: 'That version is no longer in the repository.' };
-        downloads.register(v);
+        downloads.register({ ...v, context: info.probe?.context });
         void downloads.start(id, v.id);
         return { ok: true, model: id };
       } catch (err) {

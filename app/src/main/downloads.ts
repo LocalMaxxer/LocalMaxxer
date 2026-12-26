@@ -23,6 +23,7 @@ export interface VariantSpec {
   after?: string;
   spare?: number;
   drafter?: boolean;
+  context?: number;
 }
 
 export const VARIANTS: VariantSpec[] = [
@@ -152,6 +153,8 @@ export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'p
 
 export interface DlState {
   model: string;
+  custom?: string;
+  context?: number;
   variant: string;
   label: string;
   note: string;
@@ -341,6 +344,12 @@ export class Downloads extends EventEmitter {
     return v ? this.dirOf(v) : null;
   }
 
+  gguf(model: string, variant?: string): string | null {
+    const v = this.extras().find((x) => x.model === model && (!variant || x.id === variant) && this.states.get(key(x))?.status === 'done');
+    if (!v || !v.files.length || !model.startsWith('hf-')) return null;
+    return path.join(this.dirOf(v), nameOf(v.files[0]));
+  }
+
   find(model: string, variant: string): VariantSpec | undefined {
     return this.all().find((v) => v.model === model && v.id === variant);
   }
@@ -369,7 +378,8 @@ export class Downloads extends EventEmitter {
   }
 
   private base(v: VariantSpec): DlState {
-    return { model: v.model, variant: v.id, label: v.label, note: v.note, status: 'missing', done: 0, total: total(v), speed: 0, error: null, wait: null, room: null, dir: this.dirOf(v), drafter: !!v.drafter };
+    const extra = v.model.startsWith('hf-') ? { custom: v.repo, context: v.context } : {};
+    return { model: v.model, variant: v.id, label: v.label, note: v.note, status: 'missing', done: 0, total: total(v), speed: 0, error: null, wait: null, room: null, dir: this.dirOf(v), drafter: !!v.drafter, ...extra };
   }
 
   async scan(v: VariantSpec): Promise<DlState> {

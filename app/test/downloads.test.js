@@ -21,7 +21,9 @@ test('cleanup only touches managed files in a shared model folder', async (t) =>
   }
   downloads().register(v);
   const d = downloads();
+  assert.equal(d.gguf(v.model, v.id), null);
   await d.list();
+  assert.equal(d.gguf(v.model, v.id), path.join(owned, file.path));
   const job = await d.ownFiles();
   assert.ok(job.files.includes(path.join(owned, file.path)));
   assert.ok(job.files.every((f) => path.dirname(f) === owned));
