@@ -533,11 +533,17 @@ Yes. The engine runs on **Vulkan**, so it doesn't need CUDA or ROCm. You need a 
 Yes. LocalMaxxer is **free and open source**. There's no account, no subscription and no usage limit.
 
 ### Does LocalMaxxer Send My Data Anywhere?
-No. Chats, files and jobs stay on your computer. LocalMaxxer only goes online in four cases:
+No. Chats, files and jobs stay on your computer. LocalMaxxer only goes online in five cases:
 - downloading a model;
 - checking for updates when you click the button;
 - using web tools you've turned on;
-- loading anything a page you build pulls from the web.
+- loading anything a page you build pulls from the web;
+- sending chats to a model server, if you set one up in **Settings > Model server**.
+
+### Can LocalMaxxer Use A Model Running On Another Computer?
+Yes. If another computer on your network serves a model through an OpenAI-compatible API (llama.cpp server, vLLM, LM Studio, Ollama and others), open **Settings > Model server**, enter its address (for example `http://192.168.1.20:8080/v1`), click *Test* to list its models, and switch it on. Chats then run on that server, so nothing has to be downloaded or loaded on this computer. The agent's tools, files, the browser, PC Maxxer, voice typing and images still run here.
+
+LocalMaxxer shows whether the model is loaded. On a llama.cpp server in router mode you can load and unload the model from the app; LocalMaxxer never does that by itself. Only `http://` addresses work for now, so use it on a network you trust. For tool calls and thinking, start the server with them turned on (for example `--jinja` on llama.cpp, or a tool call parser and a reasoning parser on vLLM).
 
 ### How Much Context Can I Use?
 From 4K up to 1M tokens, as far as your memory allows. On an 8 GB GPU, Qwen 4 holds its pace at 256K tokens.

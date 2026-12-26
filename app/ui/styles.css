@@ -1571,3 +1571,6 @@ body:has(.modal-back, .pal-back) .titlebar > * { pointer-events: none; }
 .nv.hit .nv-btns { animation-delay: 0.14s; }
 @keyframes nv-show { from { opacity: 0; } }
 @media (prefers-reduced-motion: reduce) { .nv, .nv.hit .nv-title, .nv.hit .nv-from, .nv.hit .nv-btns { animation: none; } }
+
+.remote-input { max-width: 100%; }
+.remote-input::placeholder { color: var(--muted); }

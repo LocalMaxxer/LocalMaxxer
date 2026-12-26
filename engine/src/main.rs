@@ -23,6 +23,7 @@ mod neon;
 mod pool;
 mod quant;
 mod leash;
+mod remote;
 mod runtime;
 mod simd;
 mod tokenizer;
@@ -80,6 +81,11 @@ struct State {
     model: Option<LoadedModel>,
     last_activity: Instant,
     idle_unload_secs: u64,
+    remote: Option<Arc<remote::Remote>>,
+    remote_alias: Option<String>,
+    remote_status: Option<remote::Status>,
+    remote_gen: u64,
+    remote_kick: bool,
 }
 
 impl Default for State {
@@ -93,6 +99,11 @@ impl Default for State {
             model: None,
             last_activity: Instant::now(),
             idle_unload_secs: 0,
+            remote: None,
+            remote_alias: None,
+            remote_status: None,
+            remote_gen: 0,
+            remote_kick: false,
         }
     }
 }
@@ -127,6 +138,28 @@ fn ensure_hw(state: &Shared) -> hw::HwReport {
 }
 
 fn model_state(s: &State, reason: &str) -> Json {
+    if let Some(r) = &s.remote {
+        // The chat model is on a model server: it is always "loaded", under the id the
+        // app asked for, so every screen that waits for a loaded model just works.
+        let usable = s.remote_status.as_ref().map(|st| st.usable()).unwrap_or(true);
+        let mut info = r.to_json();
+        if let (Json::Obj(a), Some(Json::Obj(b))) = (&mut info, s.remote_status.as_ref().map(|st| st.to_json())) {
+            a.extend(b);
+        }
+        return Json::obj()
+            .set("type", "model_state")
+            .set("loaded", s.remote_alias.is_some() && usable)
+            .set("model", s.remote_alias.clone())
+            .set("loaded_secs", 0u64)
+            .set("context", None::<usize>)
+            .set("variant", None::<String>)
+            .set("turbo", false)
+            .set("idle_unload_secs", s.idle_unload_secs)
+            .set("image", image::ACTIVE.load(Ordering::SeqCst))
+            .set("image_busy", image::BUSY.load(Ordering::SeqCst))
+            .set("remote", info)
+            .set("reason", reason);
+    }
     Json::obj()
         .set("type", "model_state")
         .set("loaded", s.model.is_some())
@@ -283,7 +316,44 @@ fn handle(msg: Json, state: &Shared) {
             if let Some(secs) = msg.num_of("idle_unload_secs") {
                 s.idle_unload_secs = secs.max(0.0) as u64;
             }
+            if msg.get("remote").is_some() {
+                match remote::Remote::from_json(msg.get("remote")) {
+                    Ok(r) => {
+                        let changed = s.remote.as_deref() != r.as_ref();
+                        if changed && r.is_some() && s.model.is_some() {
+                            // Free the local model's memory: chats now run on the server.
+                            unload(&mut s);
+                        }
+                        if r.is_none() {
+                            s.remote_alias = None;
+                        } else if s.remote_alias.is_none() {
+                            s.remote_alias = msg.str_of("model").map(str::to_string);
+                        }
+                        if changed {
+                            s.remote_status = None;
+                            s.remote_gen += 1;
+                            if let Some(r) = &r {
+                                spawn_remote_watch(Arc::clone(state), Arc::new(r.clone()), s.remote_gen);
+                            }
+                        }
+                        s.remote = r.map(Arc::new);
+                    }
+                    Err(e) => ipc::send(&error(id.as_deref(), e)),
+                }
+            }
             ipc::send(&model_state(&s, "config"));
+        }
+
+        "remote_models" => {
+            let url = msg.str_of("url").unwrap_or("").to_string();
+            let key = msg.str_of("key").unwrap_or("").to_string();
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                match remote::list_models(&url, &key) {
+                    Ok(models) => ipc::send(&Json::obj().set("type", "remote_models").set("id", id.as_deref()).set("models", models.into_iter().map(Json::from).collect::<Vec<_>>()).set("ms", t.elapsed().as_millis() as u64)),
+                    Err(e) => ipc::send(&error(id.as_deref(), e)),
+                }
+            });
         }
 
         "load" => {
@@ -291,6 +361,22 @@ fn handle(msg: Json, state: &Shared) {
                 ipc::send(&error(id.as_deref(), "load needs a model id"));
                 return;
             };
+            {
+                let mut s = lock(state);
+                if s.remote.is_some() {
+                    s.remote_alias = Some(model.to_string());
+                    // Only a load the user asks for by hand reaches the server: a load the
+                    // app makes on its own (while typing, for example) must not take cards
+                    // on a machine other people may be using.
+                    let by_hand = msg.bool_of("remote").unwrap_or(false);
+                    ipc::send(&model_state(&s, "user").set("id", if by_hand { None } else { id.as_deref() }));
+                    if by_hand {
+                        drop(s);
+                        remote_switch(state, id, true);
+                    }
+                    return;
+                }
+            }
             if let Err(e) = load(state, model, context_of(&msg), msg.str_of("variant"), turbo_of(&msg)) {
                 ipc::send(&error(id.as_deref(), e));
             }
@@ -343,7 +429,7 @@ fn handle(msg: Json, state: &Shared) {
         "prime" => {
             let effort = tokenizer::Effort::parse(msg.str_of("effort").unwrap_or("off")).unwrap_or(tokenizer::Effort::Off);
             let video = msg.bool_of("video").unwrap_or(false);
-            let engine = lock(state).model.as_ref().map(|m| Arc::clone(&m.engine));
+            let engine = { let s = lock(state); if s.remote.is_some() { None } else { s.model.as_ref().map(|m| Arc::clone(&m.engine)) } };
             if let Some(engine) = engine {
                 let shared = Arc::clone(state);
                 std::thread::spawn(move || {
@@ -382,7 +468,7 @@ fn handle(msg: Json, state: &Shared) {
             let engine = {
                 let mut s = lock(state);
                 s.last_activity = Instant::now();
-                s.model.as_ref().map(|m| Arc::clone(&m.engine))
+                if s.remote.is_some() { None } else { s.model.as_ref().map(|m| Arc::clone(&m.engine)) }
             };
             let shared = Arc::clone(state);
             std::thread::spawn(move || {
@@ -405,6 +491,8 @@ fn handle(msg: Json, state: &Shared) {
                 ipc::send(&Json::obj().set("type", "pc_primed").set("id", id.as_deref()).set("ok", ok).set("ms", t.elapsed().as_millis() as u64));
             });
         }
+
+        "unload" if msg.bool_of("remote").unwrap_or(false) && lock(state).remote.is_some() => remote_switch(state, id, false),
 
         "unload" => {
             if image::BUSY.load(Ordering::SeqCst) {
@@ -516,7 +604,19 @@ fn handle(msg: Json, state: &Shared) {
                 return;
             }
             let resolved = wanted.as_deref().zip(want_variant.as_deref()).map(|(m, v)| runtime::variant_for(m, v));
-            let mismatch = {
+            let remote = {
+                let mut s = lock(state);
+                let r = s.remote.clone().map(|r| (r, s.remote_status.as_ref().and_then(|st| st.context).unwrap_or(DEFAULT_CONTEXT as u64) as usize));
+                if r.is_some() {
+                    let alias = wanted.clone().or_else(|| s.remote_alias.clone()).unwrap_or_else(|| "qwen4-35b-a3b".to_string());
+                    if s.remote_alias.as_deref() != Some(alias.as_str()) {
+                        s.remote_alias = Some(alias);
+                        ipc::send(&model_state(&s, "auto"));
+                    }
+                }
+                r
+            };
+            let mismatch = remote.is_none() && {
                 let s = lock(state);
                 match (&s.model, &wanted) {
                     (None, _) => true,
@@ -536,13 +636,19 @@ fn handle(msg: Json, state: &Shared) {
             let engine = {
                 let mut s = lock(state);
                 s.last_activity = Instant::now();
-                let Some(engine) = s.model.as_ref().map(|m| Arc::clone(&m.engine)) else {
-                    drop(s);
-                    ipc::send(&error(Some(&gid), "The model is off."));
-                    return;
+                let backend = match remote {
+                    Some((r, context)) => runtime::Backend::Remote(r, context),
+                    None => match s.model.as_ref().map(|m| Arc::clone(&m.engine)) {
+                        Some(e) => runtime::Backend::Local(e),
+                        None => {
+                            drop(s);
+                            ipc::send(&error(Some(&gid), "The model is off."));
+                            return;
+                        }
+                    },
                 };
                 s.gens.insert(gid.clone(), Arc::clone(&cancel));
-                engine
+                backend
             };
             let max_tokens = msg.num_of("max_tokens").map(|v| v as usize).unwrap_or(usize::MAX);
             let state = Arc::clone(state);
@@ -577,15 +683,17 @@ fn handle(msg: Json, state: &Shared) {
             });
             let asked = &messages[..messages.len() - (params.summary as usize).min(messages.len())];
             let wanted = tools::wants_tools(asked);
-            let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
-            let request = if engine.deep.is_some() { messages.iter().filter(|m| m.role == "user").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n") } else { String::new() };
+            let always = engine.always_tools();
+            let request = if engine.deep() { messages.iter().filter(|m| m.role == "user").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n") } else { String::new() };
             let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
             match agent {
                 Some(cfg) => {
                     let (tx, rx) = std::sync::mpsc::channel();
                     lock(&state).agents.insert(gid.clone(), tx);
                     std::thread::spawn(move || {
-                        runtime::await_warm(&cancel);
+                        if engine.local().is_some() {
+                            runtime::await_warm(&cancel);
+                        }
                         runtime::generate_agent(engine, gid.clone(), messages, params, cancel, cfg, rx);
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
@@ -595,7 +703,9 @@ fn handle(msg: Json, state: &Shared) {
                 }
                 None => {
                     std::thread::spawn(move || {
-                        runtime::await_warm(&cancel);
+                        if engine.local().is_some() {
+                            runtime::await_warm(&cancel);
+                        }
                         runtime::generate(engine, gid.clone(), messages, params, cancel);
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
@@ -648,6 +758,68 @@ fn default_workspace() -> std::path::PathBuf {
     let ws = if docs.is_dir() { docs.join("LocalMaxxer") } else { home.join("LocalMaxxer") };
     let _ = std::fs::create_dir_all(&ws);
     ws
+}
+
+/// Keeps the remote model's status current: every few seconds, every second while it loads.
+fn spawn_remote_watch(state: Shared, r: Arc<remote::Remote>, gen: u64) {
+    std::thread::spawn(move || {
+        loop {
+            if lock(&state).remote_gen != gen {
+                return;
+            }
+            let st = remote::status(&r);
+            let fast = st.state == "loading";
+            {
+                let mut s = lock(&state);
+                if s.remote_gen != gen {
+                    return;
+                }
+                if s.remote_status.as_ref() != Some(&st) {
+                    s.remote_status = Some(st);
+                    ipc::send(&model_state(&s, "remote"));
+                }
+            }
+            for _ in 0..(if fast { 4 } else { 16 }) {
+                std::thread::sleep(Duration::from_millis(250));
+                let mut s = lock(&state);
+                if s.remote_gen != gen {
+                    return;
+                }
+                if std::mem::take(&mut s.remote_kick) {
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// Loads or unloads the remote model by hand, through the server's own API.
+fn remote_switch(state: &Shared, id: Option<String>, load: bool) {
+    let (r, st) = {
+        let s = lock(state);
+        (s.remote.clone(), s.remote_status.clone())
+    };
+    let Some(r) = r else { return };
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        let st = st.unwrap_or_else(|| remote::status(&r));
+        let res = remote::set_loaded(&r, &st, load);
+        let mut s = lock(&state);
+        if res.is_ok() {
+            if let Some(cur) = s.remote_status.as_mut() {
+                cur.state = "loading".into();
+                cur.error.clear();
+            }
+        }
+        s.remote_kick = true;
+        match res {
+            Ok(()) => ipc::send(&model_state(&s, "user").set("id", id.as_deref())),
+            Err(e) => {
+                ipc::send(&model_state(&s, "user"));
+                ipc::send(&error(id.as_deref(), e));
+            }
+        }
+    });
 }
 
 fn spawn_idle_watch(state: Shared) {
