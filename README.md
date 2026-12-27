@@ -21,6 +21,11 @@
 </p>
 
 <p align="center">
+  <b>🚀 This fork adds Remote LLM mode</b> — chat, PC Maxxer and Video Skill run on any OpenAI-compatible GPU server (llama.cpp, vLLM, LM Studio), while Whisper and the UI stay local.<br>
+  <a href="REMOTE_LLM.md"><b>Read REMOTE_LLM.md →</b></a>
+</p>
+
+<p align="center">
   <img src="assets/screens/home.png" width="100%" alt="LocalMaxxer, ready for a new chat">
 </p>
 
