@@ -184,7 +184,7 @@ function iconBtn(name: string, title: string, onclick: () => void, extra = ''): 
   return h('button', { class: `icon-btn ${extra}`, type: 'button', 'data-tip': title, 'aria-label': title, onclick }, icon(name, 17)) as HTMLButtonElement;
 }
 
-const ctxLabel = (n: number) => (n >= 1048576 ? `${n / 1048576}M` : `${n / 1024}K`);
+const ctxLabel = (n: number) => (n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : `${Math.round(n / 1024)}K`);
 const gbOf = (mb: number | null) => (mb === null ? '—' : `${fmt(mb / 1024, 1)} GB`);
 
 let tbCleanup: (() => void) | null = null;
@@ -251,7 +251,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.imagesDir().then((d) => (imagesRoot = d));
   let videoDraft: { id: string; folder: string } | null = null;
   let pcOn = false;
-  const qwenPicked = (): boolean => hasQwen4() && /^qwen4/i.test(pickedModel()?.id ?? '');
+  const qwenPicked = (): boolean => haveQwen4() && /^qwen4/i.test(pickedModel()?.id ?? '');
   const isPcChat = (): boolean => qwenPicked() && !isVideoChat() && !!(current ? current.pc ?? pcOn : pcOn);
   const pcModel = () => ctx.plan.models.find((m) => /^qwen4/i.test(m.id)) ?? null;
   const PC_MIN_CTX = 32768;
@@ -278,16 +278,71 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let gpuOff: string | null = null;
   const hello = greeting();
 
-  const pickedModel = () => ctx.plan.models.find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
+  // On a model server the app works as it does with Qwen 4, whatever is picked for this computer.
+  const pickedModel = () => (remoteOn() ? ctx.plan.models.find((m) => /^qwen4/i.test(m.id)) : null) ?? ctx.plan.models.find((m) => m.id === ctx.modelId) ?? ctx.plan.models.find((m) => m.best) ?? null;
   const canVideo = (m: ModelRec | null | undefined): boolean => !!m && /^qwen/i.test(m.id) && m.tools !== false;
-  const videoModel = (): ModelRec | null => (canVideo(pickedModel()) ? pickedModel() : ctx.plan.models.find((m) => canVideo(m) && downloaded.has(m.id)) ?? ctx.plan.models.find(canVideo) ?? null);
+  const videoModel = (): ModelRec | null => (canVideo(pickedModel()) ? pickedModel() : ctx.plan.models.find((m) => canVideo(m) && have(m.id)) ?? ctx.plan.models.find(canVideo) ?? null);
   const model = () => (isVideoChat() ? videoModel() ?? pickedModel() : pickedModel());
   const short = (m: ModelRec | null) => m?.short ?? m?.name ?? 'the model';
-  const haveModel = () => !!model() && downloaded.has(model()!.id);
-  const ctxSteps = () => CTX_STEPS.filter((s) => s <= (model()?.context_max_model ?? 32768));
-  const ctxMax = () => model()?.context_max ?? 32768;
+  type RemoteCfg = { on: boolean; url: string; key: string; model: string };
+  let remoteCfg: RemoteCfg = { on: false, url: '', key: '', model: '', ...store.load<Partial<RemoteCfg>>('remote', {}) };
+  type RemoteInfo = { host: string; model: string; state: string; control: string; error: string | null; serverModel: string; context: number | null };
+  let remoteInfo: RemoteInfo | null = null;
+  let remoteModels: string[] = [];
+  let remoteTest: { ok: boolean; text: string } | null = null;
+  const remoteOn = () => remoteCfg.on && !!remoteCfg.url.trim();
+  const remoteName = () => remoteInfo?.serverModel || remoteCfg.model || 'the model';
+  const remoteHost = () => remoteInfo?.host || remoteCfg.url;
+  const remoteCan = () => !!remoteInfo && remoteInfo.control !== 'none' && remoteInfo.state !== 'unreachable';
+  const remoteReady = () => !remoteInfo || remoteInfo.state === 'loaded' || remoteInfo.state === 'available';
+  const REMOTE_NO_CONTROL = 'This server doesn’t let apps load or unload its models, so LocalMaxxer shows its status only. Load or unload it on the server itself.';
+  function remoteStatus(): { title: string; sub: string } {
+    const st = remoteInfo?.state ?? 'checking';
+    const name = remoteName();
+    const host = remoteHost();
+    const title = {
+      checking: `Checking ${host}…`,
+      loaded: `${name} is loaded on ${host}`,
+      loading: `${name} is loading on ${host}…`,
+      unloaded: `${name} is not loaded on ${host}`,
+      failed: `${name} failed to load on ${host}`,
+      available: `${name} is available on ${host}`,
+      missing: `${host} has no model called ${remoteCfg.model || name}`,
+      unreachable: `Can’t reach ${host}`,
+    }[st] ?? `${name} on ${host}: ${st}`;
+    const why = remoteInfo?.error ? `${remoteInfo.error} ` : '';
+    const sub = st === 'unreachable' ? why || 'The server doesn’t answer.'
+      : !remoteCan() ? `${why}${st === 'available' ? 'The server doesn’t report whether the model is loaded. ' : ''}${REMOTE_NO_CONTROL}`
+      : st === 'loaded' ? `${why}Chats run on your model server. Unloading frees its graphics cards.`
+      : st === 'loading' ? `${why}Chats can start when it has loaded.`
+      : `${why}Load it to chat. It loads only when you switch it on here, never by itself.`;
+    return { title, sub };
+  }
+  const remoteSwitch = (load: boolean) => send({ type: load ? 'load' : 'unload', remote: true, model: model()?.id });
+  function remoteStatusRow(): HTMLElement {
+    const { title, sub } = remoteStatus();
+    const on = remoteInfo?.state === 'loaded' || remoteInfo?.state === 'loading';
+    const sw = remoteCan()
+      ? h('button', {
+          class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), type: 'button',
+          disabled: !!active || remoteInfo?.state === 'loading',
+          title: on ? 'Unload the model on the server' : 'Load the model on the server',
+          onclick: () => remoteSwitch(!on),
+        }, h('span', { class: 'knob' }))
+      : null;
+    return setRow(title, sub, sw);
+  }
+  const have = (id: string) => remoteOn() || downloaded.has(id);
+  const haveQwen4 = () => remoteOn() || hasQwen4();
+  const haveModel = () => !!model() && have(model()!.id);
+  // A model server sets its own context: use the size it reports, not this computer's memory limits.
+  const remoteCtx = () => (remoteOn() ? remoteInfo?.context ?? null : null);
+  const ctxSteps = () => (remoteOn() ? CTX_STEPS : CTX_STEPS.filter((s) => s <= (model()?.context_max_model ?? 32768)));
+  const ctxMax = () => (remoteOn() ? remoteCtx() ?? CTX_STEPS[CTX_STEPS.length - 1] : model()?.context_max ?? 32768);
   const VIDEO_MIN_CTX = 32768;
   const contextLen = () => {
+    const rc = remoteCtx();
+    if (rc) return rc;
     const c = Math.min(store.load<number>('context', 32768), ctxMax());
     return isVideoChat() ? Math.max(c, Math.min(VIDEO_MIN_CTX, ctxMax())) : c;
   };
@@ -431,6 +486,20 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
            h('span', { class: 'ctl-item-name' }, 'Qwen-Image-2.1 Turbo'),
            h('span', { class: 'ctl-item-sub' }, [IMAGE_VARIANTS[iv]?.bits, imageRun ? 'Working' : imageMode ? 'Loaded' : null].filter(Boolean).join(' · ')))]
       : [];
+    if (remoteOn()) {
+      const st = remoteInfo?.state;
+      const on = st === 'loaded' || st === 'loading';
+      tbMenu.replaceChildren(
+        h('div', { class: 'ctl-sep-label' }, 'Model server'),
+        h('div', { class: 'ctl-empty' }, remoteStatus().title),
+        remoteCan()
+          ? h('button', { class: 'ctl-item power', type: 'button', disabled: !!active || st === 'loading', title: active ? 'Stop the reply first' : '', onclick: () => { closeTbMenu(); remoteSwitch(!on); } }, icon('power', 14), on ? `Unload ${remoteName()} on the server` : `Load ${remoteName()} on the server`)
+          : h('div', { class: 'ctl-empty' }, 'Loading and unloading isn’t supported by this server: status only.'),
+        ...imageItem,
+        h('button', { class: 'ctl-item manage', type: 'button', onclick: () => { closeTbMenu(); openSettingsAt('server'); } }, icon('globe', 14), 'Model server settings'),
+      );
+      return;
+    }
     tbMenu.replaceChildren(
       head,
       ...(imageRun ? [] : modelList(closeTbMenu, true)),
@@ -498,16 +567,21 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const have = haveModel();
     const on = !!m && loadedId === m.id;
     const state = loading ? 'loading' : on ? 'on' : 'off';
-    const modelChip = h('button', { class: `chip ctl-model ${on ? 'live' : ''}`, type: 'button', title: !have ? 'Not downloaded yet' : loading ? 'Loading…' : on ? 'Loaded · click to switch or unload' : 'Not loaded · loads on first message', onclick: () => (pickerMenu.classList.contains('hidden') ? openPicker() : closePicker()) },
-      h('span', { class: `chip-dot ${state}` }), h('span', { class: 'chip-text' }, m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m)), icon('chevron', 13));
+    const rst = remoteInfo?.state ?? 'checking';
+    const modelChip = remoteOn()
+      ? h('button', { class: `chip ctl-model ${remoteReady() ? 'live' : ''}`, type: 'button', title: `${remoteStatus().title} · click for model settings`, onclick: () => openSettingsAt('model') },
+          h('span', { class: `chip-dot ${rst === 'loading' || rst === 'checking' ? 'loading' : remoteReady() ? 'on' : 'off'}` }), h('span', { class: 'chip-text' }, `${remoteCfg.model || short(m)} · server`), icon('chevron', 13))
+      : h('button', { class: `chip ctl-model ${on ? 'live' : ''}`, type: 'button', title: !have ? 'Not downloaded yet' : loading ? 'Loading…' : on ? 'Loaded · click to switch or unload' : 'Not loaded · loads on first message', onclick: () => (pickerMenu.classList.contains('hidden') ? openPicker() : closePicker()) },
+          h('span', { class: `chip-dot ${state}` }), h('span', { class: 'chip-text' }, m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m)), icon('chevron', 13));
     const tooSmall = (s: number) => isVideoChat() && s < VIDEO_MIN_CTX;
-    const ctxSel = select(
+    const rc = remoteCtx();
+    const ctxSel = rc ? h('button', { class: 'chip', type: 'button', title: `The model server runs ${remoteName()} with ${rc.toLocaleString()} tokens of context. Change it on the server.`, onclick: () => openSettingsAt('server') }, `${ctxLabel(rc)} context · server`) : select(
       ctxSteps().map((s) => ({ value: String(s), label: `${ctxLabel(s)} context`, disabled: s > ctxMax() || tooSmall(s), sub: s > ctxMax() ? `Does not fit in this ${PC}’s memory` : tooSmall(s) ? 'Too small for videos: the video guide and script need about 20K' : undefined })),
       String(contextLen()),
       (v) => {
         const n = Number(v);
         store.save('context', n);
-        if (loadedId && loadedCtx !== n && !active) {
+        if (loadedId && loadedCtx !== n && !active && !remoteOn()) {
           loadModel(loadedId);
           toast(`Reloading with ${ctxLabel(n)} context…`);
         }
@@ -635,7 +709,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const pcIc = pcMark(16);
     pcIc.classList.toggle('dim', !pcNow);
     const pcPop = iconPop({
-          icon: pcIc, tip: !hasQwen4() ? 'PC Maxxer needs Qwen 4. Download it in Settings.' : !qwenPicked() ? 'PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.' : pcNow ? 'PC Maxxer (Text): on' : 'PC Maxxer (Text): off', on: pcNow, disabled: !!active || !qwenPicked(), width: 320,
+          icon: pcIc, tip: !haveQwen4() ? 'PC Maxxer needs Qwen 4. Download it in Settings.' : !qwenPicked() ? 'PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.' : pcNow ? 'PC Maxxer (Text): on' : 'PC Maxxer (Text): off', on: pcNow, disabled: !!active || !qwenPicked(), width: 320,
           sections: () => [{
             title: 'PC Maxxer (Text)',
             items: [
@@ -659,7 +733,29 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   const canSkill = () => !isVideoChat() && !isPcChat() && !current?.jobId;
   const idleMins = () => store.load<number>('idleMins', 15);
-  const sendIdle = () => send({ type: 'config', idle_unload_secs: idleMins() * 60 });
+  const sendIdle = () => send({
+    type: 'config', idle_unload_secs: idleMins() * 60, model: model()?.id,
+    remote: remoteOn() ? { url: remoteCfg.url.trim(), key: remoteCfg.key.trim(), model: remoteCfg.model.trim() } : null,
+  });
+  const saveRemote = (patch: Partial<RemoteCfg>, apply = true) => {
+    remoteCfg = { ...remoteCfg, ...patch };
+    store.save('remote', remoteCfg);
+    if (apply) sendIdle();
+  };
+  const testRemote = async () => {
+    remoteTest = { ok: true, text: 'Connecting…' };
+    renderModels();
+    try {
+      const r = await request<{ models: string[]; ms: number }>({ type: 'remote_models', url: remoteCfg.url.trim(), key: remoteCfg.key.trim() }, ['remote_models'], undefined, 30_000);
+      remoteModels = r.models ?? [];
+      // The picker shows the first model when the saved one isn't on this server: save that, so what is shown is what is used.
+      if (remoteModels.length && !remoteModels.includes(remoteCfg.model)) saveRemote({ model: remoteModels[0] }, remoteOn());
+      remoteTest = { ok: true, text: `Connected in ${r.ms} ms · ${remoteModels.length ? `${remoteModels.length} model${remoteModels.length === 1 ? '' : 's'}: ${remoteModels.join(', ')}` : 'the server lists no models'}` };
+    } catch (e) {
+      remoteTest = { ok: false, text: (e as Error).message };
+    }
+    renderModels();
+  };
   let clearArmed = false;
   let clearTimer: number | undefined;
   let section = 'about';
@@ -1435,7 +1531,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         vid && ready
           ? h('p', { class: 'sub' }, `${m ? short(m) : 'The AI'} animates it and saves an MP4 on your ${PC}.`)
           : ready
-          ? h('p', { class: 'sub' }, m ? `${short(m)} · running privately on your ${PC}` : 'Pick a model to start')
+          ? h('p', { class: 'sub' }, remoteOn() ? `${remoteCfg.model || 'The model'} · running on your model server at ${remoteHost()}` : m ? `${short(m)} · running privately on your ${PC}` : 'Pick a model to start')
           : h('div', { class: 'card dl-card' },
               h('div', { class: 'dl-title' }, `Download ${m.name} to ${isVideoChat() ? 'make videos' : 'start chatting'}`),
               h('div', { class: 'dl-sub' }, `It is saved on this ${PC} and checked for integrity before it is used.`),
@@ -1684,6 +1780,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const SECTIONS: [string, string, string][] = [
     ['about', 'info', 'Version & Updates'],
     ['model', 'memory', 'Model & memory'],
+    ['server', 'globe', 'Model server'],
     ['models', 'layers', 'Models'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
@@ -1706,6 +1803,44 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function setRow(title: string, sub: string | null, control: HTMLElement | null): HTMLElement {
     return h('div', { class: 'set-row' }, h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, title), sub ? h('div', { class: 'set-sub' }, sub) : null), control);
+  }
+
+  function remoteCard(): HTMLElement {
+    const field = (value: string, placeholder: string, onSave: (v: string) => void, type = 'text', width = 300) => {
+      const i = h('input', { class: 'jb-input remote-input', type, value, placeholder, spellcheck: 'false', autocomplete: 'off', style: { width: `${width}px` } }) as HTMLInputElement;
+      i.addEventListener('change', () => onSave(i.value.trim()));
+      i.addEventListener('keydown', (e) => { if (e.key === 'Enter') i.blur(); });
+      return i;
+    };
+    const live = remoteOn();
+    const sw = h('button', {
+      class: `switch ${remoteCfg.on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(remoteCfg.on), type: 'button', disabled: !!active || (!remoteCfg.on && !remoteCfg.url.trim()),
+      title: remoteCfg.url.trim() ? null : 'Enter the server address first',
+      onclick: () => {
+        saveRemote({ on: !remoteCfg.on });
+        toast(remoteCfg.on ? `Chats now run on ${remoteCfg.model || 'the model'} at ${remoteCfg.url}.` : `Chats run on this ${PC} again.`);
+        renderAll();
+        renderModels();
+      },
+    }, h('span', { class: 'knob' }));
+    const modelPick = remoteModels.length
+      ? select(remoteModels.map((m) => ({ value: m, label: m })), remoteModels.includes(remoteCfg.model) ? remoteCfg.model : remoteModels[0], (v) => { saveRemote({ model: v }, live); renderModels(); }, { cls: 'sel-plain', width: 300 })
+      : field(remoteCfg.model, 'Leave empty for the server’s default', (v) => saveRemote({ model: v }, live));
+    return h('div', { class: 'card set-card' },
+      setRow('Use a model on another computer', live ? `On: chats run on ${remoteCfg.model || 'the server’s model'} at ${remoteInfo?.host || remoteCfg.url}.` : 'Run chats on a model served by another computer on your network: llama.cpp, vLLM, LM Studio, Ollama or any OpenAI-compatible server.', sw),
+      live ? remoteStatusRow() : null,
+      setRow('Server address', 'The server’s OpenAI-compatible API, usually ending in /v1. Only http:// for now.', field(remoteCfg.url, 'http://192.168.1.20:8080/v1', (v) => {
+        saveRemote({ url: v, ...(v ? {} : { on: false }) }, live || !v);
+        remoteModels = [];
+        remoteTest = null;
+        renderModels();
+      }, 'url')),
+      setRow('API key', 'Only if the server asks for one. Stored with your chats, encrypted when the app lock is on.', field(remoteCfg.key, 'None', (v) => saveRemote({ key: v }, live), 'password')),
+      setRow('Model', 'Which of the server’s models to use. Test the connection to list them.', modelPick),
+      setRow('Test the connection', remoteTest ? remoteTest.text : 'Checks that the server can be reached and lists its models. It doesn’t run the model.',
+        h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: !remoteCfg.url.trim() || remoteTest?.text === 'Connecting…', onclick: () => void testRemote() }, icon('refresh', 14), 'Test')),
+      h('div', { class: 'set-note' }, icon('info', 14), `Your messages, files the AI reads, tool results and, with PC Maxxer, what is on your screen are sent to this server. The tools themselves still run on this ${PC}, and so do voice typing and images.`),
+    );
   }
 
   const openTiers = new Set<number>();
@@ -1837,7 +1972,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       sec('about', 'info', 'Version & Updates', updateRow()),
       sec('model', 'memory', 'Model & memory',
         h('div', { class: 'card set-card' },
-          setRow(lm ? `${lm.name} is loaded` : loading ? 'Loading…' : 'No model loaded', lm ? `${vlabel(lm.id)} · ${ctxLabel(loadedCtx)} context${lm.turbo ? ' · Turbo on' : ''}` : 'Loads automatically when you send a message.', loadSw),
+          remoteOn()
+            ? remoteStatusRow()
+            : setRow(lm ? `${lm.name} is loaded` : loading ? 'Loading…' : 'No model loaded', lm ? `${vlabel(lm.id)} · ${ctxLabel(loadedCtx)} context${lm.turbo ? ' · Turbo on' : ''}` : 'Loads automatically when you send a message.', loadSw),
           h('div', { class: 'mem-grid' },
             memBar('RAM', mem.ram_mb, ctx.hw.ram.total_gb, 'Model files and working memory used by the engine'),
             memBar('Graphics memory', mem.vram_mb, g ? g.vram_gb : null, gpuOff ? `Not used: ${gpuOff}` : 'Model layers and the expert cache on the GPU'),
@@ -1853,6 +1990,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             }, { cls: 'sel-plain' })),
         ),
       ),
+      sec('server', 'globe', 'Model server', remoteCard()),
       sec('models', 'layers', 'Models',
         ...tiers(),
       ),
@@ -2217,7 +2355,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   async function startVoicePc() {
     if (!(await pcAllowed(true))) return;
     const q = pcModel();
-    if (!q || !hasQwen4()) {
+    if (!q || !haveQwen4()) {
       toast('PC Maxxer (Voice) needs Qwen 4. Download it in Settings → Models first.');
       return;
     }
@@ -2265,7 +2403,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (v) {
       const q = pcModel();
       if (!(await pcAllowed(false))) return;
-      if (!q || !hasQwen4()) {
+      if (!q || !haveQwen4()) {
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;
       }
@@ -2396,7 +2534,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (isPcChat()) {
       const q = pcModel();
       if (!(await pcAllowed(false))) return;
-      if (!q || !downloaded.has(q.id)) {
+      if (!q || !have(q.id)) {
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;
       }
@@ -2421,6 +2559,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (!isVideoChat() && !isPcChat() && chatTools() && m.tools !== false && !folderOf()) {
       toast('Choose a folder for the AI to work in first.');
       if (!(await pickFolder())) return;
+    }
+    // A server that only reports its status may load the model on demand: let it answer.
+    if (remoteOn() && remoteInfo && !remoteReady() && (remoteCan() || remoteInfo.state === 'unreachable')) {
+      const { title } = remoteStatus();
+      toast(remoteInfo.state === 'unreachable' ? `${title}. Check that the server is running.` : remoteCan() ? `${title}. Load it from the status menu at the top, or in Settings → Model & memory.` : `${title}. Load it on the server first.`);
+      return;
     }
     const files = pending;
     const chat = ensureChat(text || files.map((f) => f.name).join(', '));
@@ -2478,7 +2622,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? (chat && !chat.video ? pickedModel() : model());
     return chat?.video && !canVideo(m) ? videoModel() ?? m : m;
   };
-  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && hasQwen4() && /^qwen4/i.test(m.id);
+  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && haveQwen4() && /^qwen4/i.test(m.id);
   const roomFor = (chat: Chat, m: ModelRec) => (chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : pcRun(chat, m) ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : contextLen());
 
   function requestFor(chat: Chat, m: ModelRec, id: string, list: EngineMsg[], opts: RunOpts) {
@@ -2505,7 +2649,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function run(chat: Chat, opts: RunOpts = {}) {
     const m = modelFor(opts, chat);
-    if (!m || !downloaded.has(m.id)) return;
+    if (!m || !have(m.id)) return;
     if (chat.skills?.length && !opts.skill && !chat.video && !chat.jobId && !(chat.pc ?? pcOn)) {
       void skillMenu.use(chat.skills, (opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false).then((skill) => {
         if (skill.left.length) toast(`${skill.left.join(', ')} ${skill.left.length === 1 ? 'is' : 'are'} too long for this chat's context, so the AI did not get ${skill.left.length === 1 ? 'it' : 'them'}. Turn tools on or pick a bigger context.`);
@@ -3010,7 +3154,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function jobModel(kind: string): ModelRec | null {
-    const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && downloaded.has(x.id) && (kind !== 'video' || canVideo(x));
+    const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && have(x.id) && (kind !== 'video' || canVideo(x));
     const cur = pickedModel();
     if (usable(cur)) return cur;
     const all = ctx.plan.models.filter(usable);
@@ -3117,12 +3261,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
   window.setInterval(tickJobs, 15_000);
 
+  // A server's speed is its own: it must not be taken for this computer's.
+  const paceKey = (id: string) => (remoteOn() ? `server ${remoteCfg.model}` : id);
   function paceOf(id: string): Pace {
-    const p = store.load<Record<string, Pace>>('pace', {})[id];
+    const p = store.load<Record<string, Pace>>('pace', {})[paceKey(id)];
     return { read: p?.read || 60, write: p?.write || 10 };
   }
   function learnPace(id: string | null, now: Partial<Pace>) {
     if (!id) return;
+    id = paceKey(id);
     const all = store.load<Record<string, Pace>>('pace', {});
     const blend = (was: number | undefined, x: number | undefined) => (x ? (was ? 0.5 * was + 0.5 * x : x) : was ?? 0);
     all[id] = { read: blend(all[id]?.read, now.read), write: blend(all[id]?.write, now.write) };
@@ -3500,6 +3647,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         return;
       }
     }
+    if (m.type === 'hello' && !Array.isArray(m.downloaded)) {
+      // A fresh engine (first start or a restart) doesn't know about the server yet.
+      if (remoteOn()) sendIdle();
+      return;
+    }
     if (m.type === 'hello' && Array.isArray(m.downloaded)) {
       downloaded = new Set(m.downloaded as string[]);
       renderAll();
@@ -3511,14 +3663,20 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     if (m.type === 'model_state') {
       const was = loadedId;
+      const hadRemote = remoteInfo;
+      remoteInfo = m.remote ? {
+        host: String(m.remote.host ?? ''), model: String(m.remote.model ?? ''), state: String(m.remote.state ?? 'checking'), control: String(m.remote.control ?? 'none'),
+        error: m.remote.error ? String(m.remote.error) : null, serverModel: String(m.remote.server_model ?? ''),
+        context: typeof m.remote.context === 'number' ? m.remote.context : null,
+      } : null;
       imageMode = !!m.image;
       loadedId = m.loaded ? (m.model as string) : null;
       loadedVariant = loadedId ? variantsOf(loadedId).find((v) => v.variant.toLowerCase() === String(m.variant ?? '').toLowerCase())?.variant ?? variantOf(loadedId) : null;
       loadedCtx = m.context ?? 0;
       gpuOff = loadedId && typeof m.gpu_off === 'string' ? m.gpu_off : null;
-      loading = false;
-      if (loadedId) downloaded.add(loadedId);
-      if (was !== loadedId) {
+      loading = remoteInfo?.state === 'loading';
+      if (loadedId && !remoteInfo) downloaded.add(loadedId);
+      if (was !== loadedId && !remoteInfo && !hadRemote) {
         send({ type: 'memory' });
         primedFor = '';
         lastBusy = Date.now();

@@ -4,6 +4,7 @@ use crate::gmodel::{GSession, GpuModel};
 use crate::ipc;
 use crate::json::Json;
 use crate::model;
+use crate::remote;
 use crate::tokenizer::{self, ChatMessage, Effort, StreamDecoder};
 use crate::tools;
 use std::path::{Path, PathBuf};
@@ -758,17 +759,78 @@ impl AgentMsg {
     }
 }
 
-struct Turn {
-    text: String,
-    reasoning: String,
-    calls: Vec<tokenizer::ToolCall>,
-    n: usize,
-    cancelled: bool,
-    full: bool,
-    prompt: usize,
-    reused: usize,
-    ttft_ms: f64,
-    secs: f64,
+pub struct Turn {
+    pub text: String,
+    pub reasoning: String,
+    pub calls: Vec<tokenizer::ToolCall>,
+    pub n: usize,
+    pub cancelled: bool,
+    pub full: bool,
+    pub prompt: usize,
+    pub reused: usize,
+    pub ttft_ms: f64,
+    pub secs: f64,
+}
+
+/// Where a chat's model runs: on this PC, or on a model server, with the context it has there.
+#[derive(Clone)]
+pub enum Backend {
+    Local(Arc<Engine>),
+    Remote(Arc<remote::Remote>, usize),
+}
+
+impl Backend {
+    pub fn local(&self) -> Option<&Arc<Engine>> {
+        match self {
+            Backend::Local(e) => Some(e),
+            Backend::Remote(..) => None,
+        }
+    }
+
+    /// Runs on the engine for DeepSeek, which has its own rules in the agent loop.
+    pub fn deep(&self) -> bool {
+        self.local().map(|e| e.deep.is_some()).unwrap_or(false)
+    }
+
+    fn lfm(&self) -> bool {
+        self.local().map(|e| e.tok.lfm_tools).unwrap_or(false)
+    }
+
+    /// A server's model gets the same instructions as Qwen 4.
+    fn qwen4(&self) -> bool {
+        self.local().map(|e| e.tok.style == tokenizer::ChatStyle::Qwen4).unwrap_or(true)
+    }
+
+    pub fn always_tools(&self) -> bool {
+        self.local().map(|e| tokenizer::supports_tools(&e.tok) && !e.tok.lfm_tools).unwrap_or(true)
+    }
+
+    fn context(&self) -> usize {
+        match self {
+            Backend::Local(e) => context_of(e),
+            Backend::Remote(_, n) => *n,
+        }
+    }
+
+    fn unfinished(&self, messages: &[ChatMessage], effort: Effort, tools_json: &str, cancel: &Arc<AtomicBool>) -> bool {
+        match self {
+            Backend::Local(e) => unfinished(e, messages, effort, tools_json).unwrap_or(false),
+            Backend::Remote(r, _) => {
+                let mut asked = messages.to_vec();
+                asked.push(ChatMessage::new("user", OPEN_ASK));
+                remote::ask(r, &asked, Some(tools_json), 8, stop_with(cancel)).map(|a| a.trim().to_lowercase().starts_with("yes")).unwrap_or(false)
+            }
+        }
+    }
+}
+
+/// Names a chat with the server's model, after its answer so the answer isn't held up.
+fn name_remote(r: &remote::Remote, id: &str, messages: &[ChatMessage], tools: Option<&str>) {
+    let mut asked = messages.to_vec();
+    asked.push(ChatMessage::new("user", tools::NAME_ASK));
+    if let Some(name) = remote::ask(r, &asked, tools, 24, idle_stop()).and_then(|a| tidy_name(&a)) {
+        ipc::send(&Json::obj().set("type", "title").set("id", id).set("text", name));
+    }
 }
 
 fn seen_before(all: &[u32], most: usize) -> Vec<u32> {
@@ -793,7 +855,7 @@ fn least(limit: usize, params: &GenParams) -> usize {
     if params.fold { (limit / 16).clamp(16, 500) } else { 16 }
 }
 
-fn filled(id: &str, n: usize) -> Turn {
+pub fn filled(id: &str, n: usize) -> Turn {
     ipc::send(&Json::obj().set("type", "gen_start").set("id", id).set("prompt_tokens", n).set("prefilled_tokens", n));
     Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), n: 0, cancelled: false, full: true, prompt: n, reused: n, ttft_ms: 0.0, secs: 0.0 }
 }
@@ -2124,8 +2186,13 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     Ok(Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() }))
 }
 
-fn parts(tok: &tokenizer::Tokenizer, messages: &[ChatMessage], tools: Option<&str>, wrote: usize) -> Json {
-    let size = |s: &str| if s.is_empty() { 0 } else { tok.encode(s).len() };
+fn parts(backend: &Backend, messages: &[ChatMessage], tools: Option<&str>, wrote: usize) -> Json {
+    let size = |s: &str| match backend {
+        _ if s.is_empty() => 0,
+        Backend::Local(e) => e.tok.encode(s).len(),
+        // The server has the tokenizer; about four characters make a token.
+        Backend::Remote(..) => s.len().div_ceil(4),
+    };
     let (mut system, mut calls, mut chat) = (0, 0, wrote);
     for m in messages {
         let n = size(&m.content) + size(&m.reasoning);
@@ -2255,7 +2322,11 @@ pub fn settle(engine: &Engine) {
     ipc::log("info", format!("moved {total} experts to match earlier answers in {:.1}s", t0.elapsed().as_secs_f64()));
 }
 
-pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
+pub fn generate(backend: Backend, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
+    let engine = match &backend {
+        Backend::Local(e) => Arc::clone(e),
+        Backend::Remote(r, _) => return generate_remote(r, &backend, &id, messages, params, &cancel),
+    };
     let _perf = crate::os::perf_hold();
     let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
     if noted {
@@ -2282,13 +2353,34 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     }
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
-            ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n))));
+            ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&backend, &messages, None, t.n))));
             if params.name && engine.deep.is_some() {
                 messages.push(ChatMessage::new("assistant", t.text.trim()));
                 name_chat(&engine, &id, &messages, params.effort, None, 0, idle_stop());
             }
         }
         Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
+    }
+}
+
+/// A plain chat on a model server, set up the way `generate` does it for Qwen 4.
+fn generate_remote(r: &remote::Remote, backend: &Backend, id: &str, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: &Arc<AtomicBool>) {
+    if params.plain {
+        messages.insert(0, ChatMessage::new("system", tools::PLAIN));
+    }
+    messages.insert(params.plain as usize, ChatMessage::new("system", tools::STYLE));
+    if params.summary {
+        params.effort = Effort::Off;
+    }
+    match remote::turn(r, id, &messages, &params, None, cancel) {
+        Ok(t) => {
+            ipc::send(&Json::obj().set("type", "done").set("id", id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(backend, &messages, None, t.n))));
+            if params.name && !t.cancelled {
+                messages.push(ChatMessage::new("assistant", t.text.trim()));
+                name_remote(r, id, &messages, None);
+            }
+        }
+        Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", id).set("message", e)),
     }
 }
 
@@ -2557,11 +2649,13 @@ fn only_said(text: &str) -> bool {
     thing && (any(&["i ", "i've ", "i have "], &did) || any(&["i'll ", "i will ", "let me ", "let me first ", "i'll first "], &will))
 }
 
+const OPEN_ASK: &str = "[Check] In your last message, did you say you are going to do something next that you have not done yet? Answer only yes or no.";
+
 fn unfinished(engine: &Engine, messages: &[ChatMessage], effort: Effort, tools_json: &str) -> Result<bool, String> {
     let tok = &engine.tok;
     let before = tokenizer::chat_prompt_full(tok, messages, effort, Some(tools_json), false)?.len();
     let mut asked = messages.to_vec();
-    asked.push(ChatMessage::new("user", "[Check] In your last message, did you say you are going to do something next that you have not done yet? Answer only yes or no."));
+    asked.push(ChatMessage::new("user", OPEN_ASK));
     let mut ids = tokenizer::chat_prompt_with(tok, &asked, effort, Some(tools_json))?;
     tokenizer::close_think(tok, &mut ids);
     let mut g = engine.gpu.lock().unwrap_or_else(|e| e.into_inner());
@@ -2590,15 +2684,16 @@ fn claims_done(text: &str) -> bool {
     let t = text.trim().to_lowercase();
     !t.ends_with('?') && ["done", "opened", "typed", "clicked", "pressed", "created", "started", "launched", "closed", "saved", "added", "moved", "searched", "navigated", "switched", "went to", "i've ", "i have ", "is open", "is now", "are now", "now open", "completed", "finished"].iter().any(|w| t.contains(w))
 }
-pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>, mut cfg: tools::AgentCfg, rx: std::sync::mpsc::Receiver<AgentMsg>) {
-    let _perf = crate::os::perf_hold();
+pub fn generate_agent(backend: Backend, id: String, mut messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>, mut cfg: tools::AgentCfg, rx: std::sync::mpsc::Receiver<AgentMsg>) {
+    let _perf = backend.local().map(|_| crate::os::perf_hold());
+    let deep = backend.deep();
     let video_skill = !cfg.pc && (cfg.video || tools::made_video(&messages));
     let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema(video_skill) };
     let first_turn = !messages.iter().any(|m| m.role == "assistant");
     let seed = format!("{}{}", cfg.workspace.display(), messages.iter().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or(""));
     let _pc_guard = if cfg.pc { Some(PcGuard::start(&cancel)) } else { None };
-    let small = engine.tok.lfm_tools;
-    let do_it = if engine.deep.is_none() { if params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4 { format!(" {}{}", tools::DIRECT, if small { tools::DO_IT } else { "" }) } else if small { tools::DO_IT.to_string() } else { String::new() } } else { tools::DO_IT.to_string() };
+    let small = backend.lfm();
+    let do_it = if !deep { if params.effort == Effort::Off && !backend.qwen4() { format!(" {}{}", tools::DIRECT, if small { tools::DO_IT } else { "" }) } else if small { tools::DO_IT.to_string() } else { String::new() } } else { tools::DO_IT.to_string() };
     let base_n = if cfg.pc {
         if cfg.session.is_empty() {
             let s = PcSession::open("", &[]);
@@ -2626,13 +2721,13 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         2
     } else {
         messages.insert(0, ChatMessage::new("system", tools::STATIC_PROMPT));
-        let style = if engine.deep.is_some() || small { "" } else { tools::STYLE };
+        let style = if deep || small { "" } else { tools::STYLE };
         messages.insert(1, ChatMessage::new("system", format!("{}{do_it} {style}", tools::system_prompt(&cfg)).trim_end()));
         1
     };
-    let base_len = tokenizer::chat_prompt_full(&engine.tok, &messages[..base_n], params.effort, Some(&tools_json), false).map(|v| v.len()).unwrap_or(0);
-    if params.name && !cfg.pc && engine.deep.is_none() {
-        name_chat(&engine, &id, &messages, params.effort, Some(&tools_json), base_len, stop_with(&cancel));
+    let base_len = backend.local().and_then(|e| tokenizer::chat_prompt_full(&e.tok, &messages[..base_n], params.effort, Some(&tools_json), false).ok()).map(|v| v.len()).unwrap_or(0);
+    if let (true, Backend::Local(engine)) = (params.name && !cfg.pc && !deep, &backend) {
+        name_chat(engine, &id, &messages, params.effort, Some(&tools_json), base_len, stop_with(&cancel));
     }
     let mut always: std::collections::HashSet<String> = cfg.allow.iter().cloned().collect();
     let (mut total_n, mut secs, mut ttft) = (0usize, 0f64, None::<f64>);
@@ -2657,13 +2752,13 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     let mut agreed = false;
     let mut query = String::new();
     let after_web = messages.iter().rposition(|m| m.role == "user").map(|u| messages[..u].iter().any(|m| m.tool_calls.iter().any(|c| tools::kind(&c.name) == "web"))).unwrap_or(false);
-    let own = engine.deep.is_some() && !cfg.pc && !video_skill;
+    let own = deep && !cfg.pc && !video_skill;
     let hands = tools::handles(&question);
     let need = tools::lookups(&question, cfg.web_max);
     let mut nosurf = own && after_web && !tools::seeks(&question);
     force_answer = force_answer || nosurf && !hands;
     let (mut misses, mut found) = (0usize, 0usize);
-    let room = (context_of(&engine) * 3 / 5).max(3000);
+    let room = (backend.context() * 3 / 5).max(3000);
     let research_over = |used: usize| used >= cfg.web_max || started.elapsed().as_secs() >= cfg.web_secs;
     let step_think = if params.think_limit == 0 { 0 } else { (params.think_limit * 3 / 8).max(params.think_limit.min(1000)) };
     for step in 0..(if cfg.pc { 80 } else { 120 }) {
@@ -2673,7 +2768,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         let mut params = params.clone();
         params.no_tools = force_answer;
         params.tools = !force_answer;
-        if params.form.is_none() && engine.deep.is_some() {
+        if params.form.is_none() && deep {
             params.form = Some(Arc::new(crate::form::Form::new(&tools_json)));
         }
         params.think_limit = step_think;
@@ -2681,25 +2776,27 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         params.early = step == 0 && !cfg.used && !force_answer;
         params.twice = messages.iter().rev().take(5).any(|m| m.role == "tool" && m.content.contains("are exactly the same, so nothing was changed"));
         params.refused = shut_tools.clone();
-        params.made = Some(made.clone()).filter(|_| engine.deep.is_some() && missed < 2);
+        params.made = Some(made.clone()).filter(|_| deep && missed < 2);
         if cfg.pc {
             params.temp = if step == 0 { 0.0 } else { 0.3 };
             params.copy_ahead = true;
             params.act_first = step == 0 || nudged_now;
             nudged_now = false;
         }
-        let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, Some(&tools_json)) {
-            Ok(ids) => ids,
-            Err(e) => {
-                ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
-                return;
-            }
-        };
-        if params.summary {
-            tokenizer::close_think(&engine.tok, &mut ids);
+        if params.summary && backend.local().is_none() {
             params.effort = Effort::Off;
         }
-        let mut turn = match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
+        let turn = match &backend {
+            Backend::Remote(r, _) => remote::turn(r, &id, &messages, &params, Some(&tools_json), &cancel),
+            Backend::Local(engine) => tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, Some(&tools_json)).and_then(|mut ids| {
+                if params.summary {
+                    tokenizer::close_think(&engine.tok, &mut ids);
+                    params.effort = Effort::Off;
+                }
+                run_turn(engine, &id, &ids, &params, &cancel, base_len)
+            }),
+        };
+        let mut turn = match turn {
             Ok(t) => t,
             Err(e) => {
                 ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
@@ -2714,7 +2811,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         }
         let mut cm = ChatMessage::new("assistant", turn.text.trim());
         cm.reasoning = turn.reasoning.trim().to_string();
-        if engine.deep.is_some() && !cfg.pc {
+        if deep && !cfg.pc {
             turn.calls.dedup_by(|a, b| a.name == b.name && a.args == b.args);
             let mut left = need.saturating_sub(found).max(1);
             turn.calls.retain(|c| {
@@ -2729,10 +2826,10 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         let said = turn.text.trim();
         let open = !cfg.pc && turn.calls.is_empty() && !turn.cancelled && !turn.full && !params.no_tools && !said.ends_with('?');
         let empty = open
-            && if engine.deep.is_some() || engine.tok.lfm_tools {
+            && if deep || small {
                 !nudged && actions == 0 && only_said(said) && !(cfg.used && wonders(&question))
             } else {
-                checks < 2 && (actions > 0 || cfg.used && said.len() < 1500) && (said.is_empty() || unfinished(&engine, &messages, params.effort, &tools_json).unwrap_or(false))
+                checks < 2 && (actions > 0 || cfg.used && said.len() < 1500) && (said.is_empty() || backend.unfinished(&messages, params.effort, &tools_json, &cancel))
             };
         let retry = empty || cfg.pc && !nudged && turn.calls.is_empty() && !turn.cancelled && !turn.full && (!worked || !trouble.is_empty()) && claims_done(&turn.text);
         ipc::send(&Json::obj().set("type", "turn_end").set("id", &id).set("step", step).set("calls", turn.calls.len()).set("retry", retry).set("note", empty.then(|| RECHECK.to_string())));
@@ -2753,7 +2850,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         let stop = turn.cancelled || turn.calls.is_empty() || turn.full || force_answer;
         if !stop {
             let (mut refused, mut ran) = (0usize, 0usize);
-            cfg.room = room.min(context_of(&engine).saturating_sub(turn.prompt + turn.n) * 3 / 2).max(3000);
+            cfg.room = room.min(backend.context().saturating_sub(turn.prompt + turn.n) * 3 / 2).max(3000);
             let mut broke = false;
             for (k, call) in turn.calls.iter().enumerate() {
                 let cid = format!("{id}.{step}.{k}");
@@ -2783,7 +2880,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                     None
                 };
                 let call = asked.as_ref().unwrap_or(call);
-                let cut = ((engine.deep.is_some() || small) && tools::cuts(call, &question, &turn.text)).then(|| {
+                let cut = ((deep || small) && tools::cuts(call, &question, &turn.text)).then(|| {
                     let mut c = call.clone();
                     c.args.iter_mut().filter(|a| a.0 == "new").for_each(|a| a.1.clear());
                     c
@@ -2798,7 +2895,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 }
                 if web && research_over(web_used) {
                     refused += 1;
-                    let o = skip_tool(&id, &cid, call, "Research limit reached", if engine.deep.is_some() || small { "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm." } else { "The research limit is reached, so this was not run. Do not search or browse again. Answer the user now with what you found, and say briefly what you could not confirm." });
+                    let o = skip_tool(&id, &cid, call, "Research limit reached", if deep || small { "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm." } else { "The research limit is reached, so this was not run. Do not search or browse again. Answer the user now with what you found, and say briefly what you could not confirm." });
                     messages.push(ChatMessage::new("tool", o.model));
                     continue;
                 }
@@ -2817,7 +2914,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         query = q.trim().chars().take(200).collect();
                     }
                 }
-                if (engine.deep.is_some() || small) && matches!(call.name.as_str(), "ask" | "ask_user") && tools::arg(call, "question").map(tools::begs).unwrap_or(false) {
+                if (deep || small) && matches!(call.name.as_str(), "ask" | "ask_user") && tools::arg(call, "question").map(tools::begs).unwrap_or(false) {
                     let o = tools::ToolOut::ok("Went on without asking".into(), "The app itself asks the user whenever a step needs approval, so there is no need to ask. Do the step now with the tool.".into(), String::new());
                     ipc::send(&Json::obj().set("type", "tool_call").set("id", &id).set("call", &cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call)));
                     ipc::send(&Json::obj().set("type", "tool_result").set("id", &id).set("call", &cid).set("ok", true).set("title", o.title.as_str()).set("detail", "").set("model", o.model.as_str()).set("ms", 0u64));
@@ -2850,7 +2947,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         o.model.push_str("\n[You did exactly this before and it changed nothing. Do something different, or tell the user it did not work.]");
                     }
                 }
-                if web && o.ok && (engine.deep.is_some() || small) {
+                if web && o.ok && (deep || small) {
                     let same = seen.entry(format!("{}{:?}", call.name, call.args)).or_insert_with(|| (String::new(), 0));
                     if same.0 == o.model {
                         o.model = "[This is exactly what the same call brought before. Use other search words, open one of the results, or go on with what you already know and say what you could not confirm.]".into();
@@ -2873,13 +2970,13 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         force_answer = force_answer || !hands;
                         o.model.push_str(if hands { "\n\n[That is enough from the web. Now do the rest of the request with it, then answer.]" } else { "\n\n[That is enough from the web. Answer the user now.]" });
                     } else if over {
-                        o.model.push_str(if engine.deep.is_some() || small { "\n\n[Research limit reached. Do not search or browse again. If the user also asked for a file or a change, do that now with what you found, then answer.]" } else { "\n\n[Research limit reached. Answer the user now with what you found. Do not search or browse again.]" });
+                        o.model.push_str(if deep || small { "\n\n[Research limit reached. Do not search or browse again. If the user also asked for a file or a change, do that now with what you found, then answer.]" } else { "\n\n[Research limit reached. Answer the user now with what you found. Do not search or browse again.]" });
                     } else {
                         o.model.push_str(&format!("\n\n[Web lookups used: {web_used} of {}. Answer as soon as you have enough.]", cfg.web_max));
                     }
                 }
                 if !cfg.pc && !web && call.name != "ask" && call.name != "ask_user" {
-                    if (engine.deep.is_some() || small) && call.name == "read" && o.ok {
+                    if (deep || small) && call.name == "read" && o.ok {
                         let lines = o.model.split("\n[showing lines").next().unwrap_or("").to_string();
                         if let Some(p) = o.path.clone().filter(|_| !lines.trim().is_empty()) {
                             let from = tools::arg(call, "offset").and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).max(1);
@@ -2894,7 +2991,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                     } else if !o.ok && matches!(call.name.as_str(), "edit" | "write") {
                         whole.clear();
                     }
-                    if engine.deep.is_some() && matches!(call.name.as_str(), "write" | "edit") {
+                    if deep && matches!(call.name.as_str(), "write" | "edit") {
                         missed = if o.ok { 0 } else if call.name == "edit" { missed + 1 } else { missed };
                         if let Some(p) = o.path.as_ref().filter(|_| o.ok).map(std::path::PathBuf::from) {
                             let big = std::fs::metadata(&p).map(|m| m.len() >= PIECES).unwrap_or(false);
@@ -2915,7 +3012,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         *same = (o.model.clone(), 1);
                     }
                     let times = same.1;
-                    if engine.deep.is_some() && o.model.starts_with("The user declined") {
+                    if deep && o.model.starts_with("The user declined") {
                         declined += 1;
                         if declined > 1 {
                             shut_tools.push(call.name.clone());
@@ -2927,10 +3024,10 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         whole.clear();
                         seen_text.clear();
                         shut_tools.clear();
-                    } else if engine.deep.is_some() && o.ok && news && times == 1 && !o.model.starts_with("[You already have") && !o.model.starts_with("[The file has only") && !o.model.starts_with("[The file already had") {
+                    } else if deep && o.ok && news && times == 1 && !o.model.starts_with("[You already have") && !o.model.starts_with("[The file has only") && !o.model.starts_with("[The file already had") {
                         idle = 0;
                         shut_tools.clear();
-                    } else if engine.deep.is_some() && o.ok && (!news || times > 1 || o.model.starts_with("[You already have") || o.model.starts_with("[The file has only") || o.model.starts_with("[The file already had")) {
+                    } else if deep && o.ok && (!news || times > 1 || o.model.starts_with("[You already have") || o.model.starts_with("[The file has only") || o.model.starts_with("[The file already had")) {
                         idle += 1;
                         if (idle > 1 || call.name != "read") && !shut_tools.contains(&call.name) {
                             shut_tools.push(call.name.clone());
@@ -2941,7 +3038,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                     } else if !o.ok {
                         stuck += 1;
                     }
-                    if stuck >= STUCK_STOP || (!o.ok && times >= if engine.deep.is_some() || small { SAME_SOON } else { SAME_STOP }) {
+                    if stuck >= STUCK_STOP || (!o.ok && times >= if deep || small { SAME_SOON } else { SAME_STOP }) {
                         force_answer = true;
                         o.model.push_str("\n\n[Too many steps in a row did not work, so the tools are now off. Tell the user in two or three plain sentences what went wrong and what you would try next. Do not say it is done.]");
                     } else if stuck > 0 && stuck % STUCK_HINT == 0 && !o.ok {
@@ -2951,7 +3048,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         o.model = format!("[This is the same result for the {times}th time, so the tools are now off. Tell the user in two or three plain sentences what is done and what is still open.]");
                     } else if o.ok && tools::kind(&call.name) == "read" && times > 1 {
                         let note = "[You already have exactly this and nothing has changed since. Do the next open step with it, or answer the user.]";
-                        if engine.deep.is_some() {
+                        if deep {
                             o.model = note.into();
                         } else {
                             o.model.push_str("\n\n");
@@ -2983,7 +3080,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 }
             }
             turned += (refused > 0 && ran == 0) as usize;
-            if turned > if engine.deep.is_some() || small { 1 } else { 0 } {
+            if turned > if deep || small { 1 } else { 0 } {
                 force_answer = true;
             }
         }
@@ -2994,8 +3091,8 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
         }
     }
     let Some(t) = last else { return };
-    let share = parts(&engine.tok, &messages, Some(&tools_json), if messages.last().map(|m| m.role == "assistant").unwrap_or(false) { 0 } else { t.n });
-    let whole = (params.name && engine.deep.is_some()).then(|| messages.clone());
+    let share = parts(&backend, &messages, Some(&tools_json), if messages.last().map(|m| m.role == "assistant").unwrap_or(false) { 0 } else { t.n });
+    let whole = (params.name && (deep || backend.local().is_none() && !cfg.pc && !cancel.load(Ordering::Relaxed))).then(|| messages.clone());
     if cfg.pc && !cfg.session.is_empty() {
         let pending = if cancel.load(Ordering::Relaxed) { "[The user stopped the last task.]".to_string() } else { String::new() };
         *PC_SESSION.lock().unwrap_or_else(|e| e.into_inner()) = Some(PcSession { key: cfg.session.clone(), messages, pending });
@@ -3008,7 +3105,10 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     stats.push("lines_removed", removed);
     ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled || cancel.load(Ordering::Relaxed)).set("stats", stats));
     if let Some(m) = whole {
-        name_chat(&engine, &id, &m, params.effort, Some(&tools_json), 0, idle_stop());
+        match &backend {
+            Backend::Local(engine) => name_chat(engine, &id, &m, params.effort, Some(&tools_json), 0, idle_stop()),
+            Backend::Remote(r, _) => name_remote(r, &id, &m, Some(&tools_json)),
+        }
     }
 }
 
@@ -3529,7 +3629,7 @@ fn json_arg(v: &Json) -> Option<String> {
     }
 }
 
-fn json_calls(j: &Json, out: &mut Vec<tokenizer::ToolCall>) {
+pub fn json_calls(j: &Json, out: &mut Vec<tokenizer::ToolCall>) {
     match j {
         Json::Arr(items) => items.iter().for_each(|i| json_calls(i, out)),
         Json::Obj(_) => {

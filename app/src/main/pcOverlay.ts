@@ -97,7 +97,7 @@ export class PcOverlay {
   private state: OrbState = { phase: 'start' };
 
   private voiceShown: '' | 'load' | 'ready' = '';
-  private model: { id: string | null; context: number | null; variant: string | null } = { id: null, context: null, variant: null };
+  private model: { id: string | null; context: number | null; variant: string | null; remote: boolean } = { id: null, context: null, variant: null, remote: false };
   private loading: { t0: number; floor: number; timer: NodeJS.Timeout } | null = null;
   private lastLoadMs = 100_000;
   private primes = 0;
@@ -284,6 +284,8 @@ export class PcOverlay {
 
   private needsLoad(cfg: VoiceCfg): boolean {
     const m = this.model;
+    // A model server has no local variant to compare.
+    if (m.remote) return m.id !== cfg.gen.model;
     return m.id !== cfg.gen.model || (!!cfg.gen.variant && m.variant !== cfg.gen.variant);
   }
 
@@ -326,10 +328,10 @@ export class PcOverlay {
     if (m.type === 'pc_primed') {
       if (this.readying && m.id === this.readying.id) this.ready();
     } else if (m.type === 'model_state') {
-      this.model = { id: m.loaded ? String(m.model ?? '') : null, context: typeof m.context === 'number' ? m.context : null, variant: typeof m.variant === 'string' ? m.variant : null };
+      this.model = { id: m.loaded ? String(m.model ?? '') : null, context: typeof m.context === 'number' ? m.context : null, variant: typeof m.variant === 'string' ? m.variant : null, remote: !!m.remote };
       if (this.loading && this.voice) {
         if (!this.needsLoad(this.voice)) this.finishLoad();
-        else if (m.id === 'pcv-load') this.loadFailed('Qwen 4 could not load. Try again.');
+        else if (m.id === 'pcv-load') this.loadFailed(this.model.remote ? 'Load the model on your server first.' : 'Qwen 4 could not load. Try again.');
       }
     } else if (m.type === 'error' && m.id === 'pcv-load') {
       this.loadFailed(String(m.message ?? 'Qwen 4 could not load.'));
