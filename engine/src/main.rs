@@ -568,6 +568,8 @@ fn handle(msg: Json, state: &Shared) {
                 if cfg.pc {
                     cfg.video = false;
                     cfg.bypass = true;
+                } else {
+                    cfg.mcp = a.get("mcp").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(tools::McpTool::parse).collect()).unwrap_or_default();
                 }
                 if let Some(r) = a.get("research") {
                     cfg.web_max = r.num_of("lookups").map(|v| v.clamp(1.0, 100.0) as usize).unwrap_or(cfg.web_max);
@@ -579,7 +581,7 @@ fn handle(msg: Json, state: &Shared) {
             let wanted = tools::wants_tools(asked);
             let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
             let request = if engine.deep.is_some() { messages.iter().filter(|m| m.role == "user").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n") } else { String::new() };
-            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
+            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty() || !c.mcp.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
             match agent {
                 Some(cfg) => {
                     let (tx, rx) = std::sync::mpsc::channel();

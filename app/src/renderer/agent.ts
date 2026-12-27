@@ -43,7 +43,7 @@ export interface ToolHandlers {
   thumbUrl?(path: string): Promise<string | null>;
 }
 
-const KIND_ICON: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', other: 'agent' };
+const KIND_ICON: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', mcp: 'link', other: 'agent' };
 const kindIcon = (k: string): Element | null => (k === 'pc' ? pcMark(15) : k === 'skill' ? null : icon(KIND_ICON[k] ?? 'agent', 15));
 
 function videoCard(s: Step, on: ToolHandlers): HTMLElement | null {
@@ -71,6 +71,7 @@ export function summary(s: Step): string {
     const obj = a.query ?? a.url ?? (a.action === 'key' ? a.text : a.ref ?? a.index) ?? '';
     return `${verb[a.action ?? ''] ?? 'Browsing'}${obj ? ` ${obj}` : ''}`;
   }
+  if (s.kind === 'mcp') return s.label ?? s.name ?? 'Tool';
   const pick = a.path ?? a.command ?? a.query ?? a.text ?? a.name ?? a.url ?? a.pattern ?? a.task ?? a.task_id ?? a.question ?? '';
   const short = pick.split('\n')[0];
   return `${s.label ?? s.name ?? 'Tool'}${short ? ` · ${short.length > 90 ? short.slice(0, 90) + '…' : short}` : ''}`;
@@ -165,7 +166,7 @@ export function toolRow(s: Step, on: ToolHandlers): HTMLElement {
 function finishRow(row: HTMLElement, s: Step, on: ToolHandlers): HTMLElement {
   if (s.status === 'ask') {
     const act = s.args?.action;
-    const what = s.kind === 'exec' ? 'run this command' : s.kind === 'edit' ? (s.name === 'write' || s.name === 'write_file' ? 'write this file' : 'make this edit') : s.kind === 'web' ? (act === 'type' ? 'type this into the page' : act === 'click' ? 'click this on the page' : 'press this key on the page') : 'do this';
+    const what = s.kind === 'exec' ? 'run this command' : s.kind === 'edit' ? (s.name === 'write' || s.name === 'write_file' ? 'write this file' : 'make this edit') : s.kind === 'web' ? (act === 'type' ? 'type this into the page' : act === 'click' ? 'click this on the page' : 'press this key on the page') : s.kind === 'mcp' ? `use ${s.label ?? 'this tool'}` : 'do this';
     row.append(
       h('div', { class: 'tool-ask' },
         h('span', { class: 'ask-text' }, `Allow the AI to ${what}?`),
@@ -232,6 +233,8 @@ export function groupTitle(ss: Step[]): string {
     if (opened.length) parts.push(`opened ${opened.slice(0, 2).join(' and ')}`);
     parts.push(`took ${pc.length} action${pc.length === 1 ? '' : 's'} on your ${PC}`);
   }
+  const mcp = [...new Set(ss.filter((s) => s.kind === 'mcp').map((s) => (s.label ?? '').split(':')[0]).filter(Boolean))];
+  if (mcp.length) parts.push(`used ${mcp.slice(0, 2).join(' and ')}`);
   const skills = ss.filter((s) => s.kind === 'skill');
   if (skills.length) parts.push(skills.length === 1 ? `loaded the skill ${skills[0].label ?? ''}` : `loaded ${skills.length} skills`);
   const ask = ss.filter((s) => s.kind === 'ask');
@@ -255,7 +258,7 @@ function groupLook(ss: Step[]): GroupLook {
   const bad = ss.some((s) => s.status === 'error' || s.status === 'denied');
   const last = ss[ss.length - 1];
   const kinds = ss.map((s) => s.kind ?? 'other');
-  const main = ['video', 'pc', 'edit', 'exec', 'web', 'read', 'ask', 'skill'].find((k) => kinds.includes(k)) ?? 'other';
+  const main = ['video', 'pc', 'edit', 'exec', 'web', 'mcp', 'read', 'ask', 'skill'].find((k) => kinds.includes(k)) ?? 'other';
   const added = ss.reduce((n, s) => n + (s.kind === 'edit' ? s.added ?? 0 : 0), 0);
   const removed = ss.reduce((n, s) => n + (s.kind === 'edit' ? s.removed ?? 0 : 0), 0);
   const lastVid = [...ss].reverse().find((s) => s.kind === 'video' && s.status === 'done');

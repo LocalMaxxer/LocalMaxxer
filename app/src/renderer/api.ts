@@ -54,6 +54,7 @@ export interface LmxBridge {
   copy(text: string): Promise<boolean>;
   openLink(url: string): Promise<boolean>;
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
+  mcp(req: { action: 'list' | 'add' | 'remove' | 'set' | 'restart' | 'config'; name?: string; text?: string; enabled?: boolean; trust?: boolean; tool?: string; on?: boolean }): Promise<{ ok: boolean; servers?: McpServer[]; names?: string[]; config?: string | null; error?: string } | null>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   showAgentBrowser(): Promise<boolean>;
@@ -97,6 +98,16 @@ export interface LmxBridge {
   blobPut(id: string, data: string): Promise<boolean>;
   blobGet(id: string): Promise<string | null>;
   blobDrop(ids: string[]): Promise<boolean>;
+}
+
+export interface McpServer {
+  name: string;
+  command: string;
+  status: 'off' | 'starting' | 'ready' | 'error';
+  error: string | null;
+  enabled: boolean;
+  trust: boolean;
+  tools: { name: string; description: string; on: boolean; tokens: number }[];
 }
 
 export interface AgentSettings {

@@ -10,6 +10,7 @@ import { copyButton, renderMarkdown, linkify } from './markdown.js';
 import { endStream, streamMarkdown } from './stream.js';
 import { primaryGpu } from './onboarding.js';
 import { Job, JobRun, VIDEO_FORMATS, describe, jobPage, newJob, nextRun, whenText } from './jobs.js';
+import { mcpSettings } from './mcp.js';
 import { askPin, confirmPanic, lockOrSetup, setupPin } from './lock.js';
 import { MediaItem, PanelTask, TaskStep, TermEntry, createPanel } from './panel.js';
 import { IMAGE_VARIANTS, ImageItem, ImageMode, ImageRun, SIZES, chosenImage, createImageView, imageDone, imageParts, imageReady, imageSize, mergePrompt, setImageVariant, startImageDownload, threadOf } from './images.js';
@@ -74,6 +75,7 @@ interface RunOpts {
   skill?: SkillUse;
   hops?: number;
   wrap?: boolean;
+  job?: boolean;
 }
 
 interface Fold {
@@ -566,7 +568,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             title: 'Permissions',
             items: [
               { label: 'Ask first', sub: 'The AI asks before editing files, running commands or typing into web pages.', icon: 'shield', checked: permMode === 'ask', onClick: () => { permMode = 'ask'; store.save('permMode', permMode); renderControls(); } },
-              { label: 'Bypass permissions', sub: 'The AI acts without asking. File uploads still ask.', icon: 'unlock', checked: permMode === 'bypass', onClick: () => { permMode = 'bypass'; store.save('permMode', permMode); renderControls(); } },
+              { label: 'Bypass permissions', sub: 'The AI acts without asking. File uploads and MCP servers still ask.', icon: 'unlock', checked: permMode === 'bypass', onClick: () => { permMode = 'bypass'; store.save('permMode', permMode); renderControls(); } },
             ],
           }],
         })
@@ -1901,6 +1903,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             { value: 'none', label: 'No limit' },
           ], thinkLimit(), (v) => store.save('thinkLimit', v), { cls: 'sel-plain', width: 290 })),
         ),
+        mcpSettings(toolsOn),
       ),
       sec('privacy', 'lock', 'Privacy & security',
         h('div', { class: 'card set-card' },
@@ -2491,7 +2494,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return {
       type: 'generate', id, chat: chat.id, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effort, model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
       think_limit: THINK[thinkLimit()], plain: !useTools, ...(opts.wrap ? { summary: true, max_tokens: 500 } : {}),
-      agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: (opts.perm ?? permMode) === 'bypass', research: RESEARCH[research()], video: !!chat.video, skills: opts.skill?.dirs ?? [], used } : undefined,
+      agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: (opts.perm ?? permMode) === 'bypass', research: RESEARCH[research()], video: !!chat.video, skills: opts.skill?.dirs ?? [], used, unattended: !!opts.job } : undefined,
     };
   }
 
@@ -3047,7 +3050,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       chats.unshift(chat);
       persist();
       void window.lmx.keepAwake(true);
-      run(chat, { thinking: j.thinking, perm: kind === 'video' ? 'bypass' : j.perm, tools: true, model: m.id });
+      run(chat, { thinking: j.thinking, perm: kind === 'video' ? 'bypass' : j.perm, tools: true, model: m.id, job: true });
       renderChatList();
       if (view === 'job') renderJobView();
     };
@@ -3590,6 +3593,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       taskOut.set(m.task, m.text ?? '');
       renderTasks();
       panel.renderIf('terminal');
+      return;
+    }
+    if (m.type === 'mcp_dropped') {
+      toast(`${m.count} MCP tool${m.count === 1 ? ' does' : 's do'} not fit in the context and ${m.count === 1 ? 'is' : 'are'} left out. Turn off tools you do not need in Settings → Tools.`);
       return;
     }
     if (m.type === 'browser_state') {

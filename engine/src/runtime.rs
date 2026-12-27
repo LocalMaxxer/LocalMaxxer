@@ -2311,8 +2311,8 @@ fn wait_until(rx: &std::sync::mpsc::Receiver<AgentMsg>, call: &str, cancel: &Ato
     }
 }
 
-fn skip_tool(id: &str, cid: &str, call: &tokenizer::ToolCall, title: &str, model_text: &str) -> tools::ToolOut {
-    ipc::send(&Json::obj().set("type", "tool_call").set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call)));
+fn skip_tool(id: &str, cid: &str, cfg: &tools::AgentCfg, call: &tokenizer::ToolCall, title: &str, model_text: &str) -> tools::ToolOut {
+    ipc::send(&Json::obj().set("type", "tool_call").set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", cfg.label(&call.name)).set("args", args_json(call)));
     ipc::send(&Json::obj().set("type", "tool_result").set("id", id).set("call", cid).set("ok", false).set("title", title).set("detail", "").set("model", model_text).set("ms", 0u64));
     tools::ToolOut::err(title, model_text)
 }
@@ -2326,7 +2326,7 @@ fn args_json(c: &tokenizer::ToolCall) -> Json {
 }
 
 fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &tools::AgentCfg, always: &mut std::collections::HashSet<String>, rx: &std::sync::mpsc::Receiver<AgentMsg>, cancel: &AtomicBool, focus: &str) -> tools::ToolOut {
-    let base = || Json::obj().set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call));
+    let base = || Json::obj().set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", cfg.label(&call.name)).set("args", args_json(call));
     ipc::send(&base().set("type", "tool_call"));
     if tools::needs_approval(call, cfg) && !always.contains(&call.name) {
         ipc::send(&base().set("type", "tool_ask").set("preview", tools::preview(call, cfg)));
@@ -2337,7 +2337,7 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
                 }
             }
             _ => {
-                let o = tools::ToolOut::denied(tools::label(&call.name));
+                let o = tools::ToolOut::denied(&cfg.label(&call.name));
                 ipc::send(&Json::obj().set("type", "tool_result").set("id", id).set("call", cid).set("ok", false).set("denied", true).set("title", o.title.as_str()).set("detail", "").set("model", o.model.as_str()));
                 return o;
             }
@@ -2351,11 +2351,11 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
             Some(AgentMsg::Answer { text, .. }) => tools::ToolOut { ok: true, model: format!("The user answered: {text}"), title: "You answered".into(), detail: text, path: None, added: 0, removed: 0 },
             _ => tools::ToolOut::err("No answer", "The user did not answer."),
         }
-    } else if tools::is_delegated(call) {
+    } else if tools::is_delegated(call, cfg) {
         let doc_path = if call.name == "browser" { None } else { tools::arg(call, "path").map(|p| tools::resolve(cfg, p).display().to_string()) };
         ipc::send(&base().set("type", "tool_exec").set("workspace", cfg.workspace.display().to_string()).set("resolved", doc_path.as_deref()).set("focus", focus).set("room", cfg.room.saturating_sub(400).max(2000)));
         let slow = tools::arg(call, "action").map(|a| a.trim().eq_ignore_ascii_case("download")).unwrap_or(false);
-        let limit = if call.name == "video" { 1500 } else if slow { 200 } else { 75 };
+        let limit = if call.name == "video" { 1500 } else if tools::is_mcp(&call.name) { 320 } else if slow { 200 } else { 75 };
         match wait_until(rx, cid, cancel, Some(Instant::now() + std::time::Duration::from_secs(limit))) {
             Some(AgentMsg::Output { ok, text, title, model, path, added, removed, .. }) => {
                 let title = title.unwrap_or_else(|| match tools::arg(call, "action").unwrap_or(call.name.as_str()) {
@@ -2367,6 +2367,7 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
                 tools::ToolOut { ok, model: if ok { model_text } else { format!("Error: {text}") }, title, detail: text, path, added, removed }
             }
             _ if cancel.load(Ordering::Relaxed) => tools::ToolOut::err("Stopped", "The action was stopped."),
+            _ if tools::is_mcp(&call.name) => tools::ToolOut::err("No response in time", "The MCP server did not respond in time. Answer with what you have or try another way."),
             _ => tools::ToolOut::err("No response in time", "The browser did not respond in time. Try a different page or answer with what you have."),
         }
     } else {
@@ -2457,7 +2458,8 @@ const ROW_STOP: usize = 12;
 const RECHECK: &str = "[Check] No tool was called in that answer, so nothing on this PC has changed. If a file, an edit, a command or a next step is still open, do it now with a tool call. If not, answer in one short sentence.";
 
 fn outline(c: &tokenizer::ToolCall) -> String {
-    format!("{}{:?}", c.name, c.args).chars().filter(|c| !c.is_ascii_digit()).collect()
+    let all = format!("{}{:?}", c.name, c.args);
+    if tools::is_mcp(&c.name) { all } else { all.chars().filter(|c| !c.is_ascii_digit()).collect() }
 }
 
 impl PcSession {
@@ -2593,7 +2595,7 @@ fn claims_done(text: &str) -> bool {
 pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>, mut cfg: tools::AgentCfg, rx: std::sync::mpsc::Receiver<AgentMsg>) {
     let _perf = crate::os::perf_hold();
     let video_skill = !cfg.pc && (cfg.video || tools::made_video(&messages));
-    let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema(video_skill) };
+    let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema_for(&cfg, video_skill) };
     let first_turn = !messages.iter().any(|m| m.role == "assistant");
     let seed = format!("{}{}", cfg.workspace.display(), messages.iter().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or(""));
     let _pc_guard = if cfg.pc { Some(PcGuard::start(&cancel)) } else { None };
@@ -2792,13 +2794,13 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 let web = tools::kind(&call.name) == "web";
                 if web && nosurf && !research_over(web_used) {
                     refused += 1;
-                    let o = skip_tool(&id, &cid, call, "Answered without searching", "This was not run: what you already have is enough. Answer the user now.");
+                    let o = skip_tool(&id, &cid, &cfg, call, "Answered without searching", "This was not run: what you already have is enough. Answer the user now.");
                     messages.push(ChatMessage::new("tool", o.model));
                     continue;
                 }
                 if web && research_over(web_used) {
                     refused += 1;
-                    let o = skip_tool(&id, &cid, call, "Research limit reached", if engine.deep.is_some() || small { "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm." } else { "The research limit is reached, so this was not run. Do not search or browse again. Answer the user now with what you found, and say briefly what you could not confirm." });
+                    let o = skip_tool(&id, &cid, &cfg, call, "Research limit reached", if engine.deep.is_some() || small { "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm." } else { "The research limit is reached, so this was not run. Do not search or browse again. Answer the user now with what you found, and say briefly what you could not confirm." });
                     messages.push(ChatMessage::new("tool", o.model));
                     continue;
                 }
@@ -2807,7 +2809,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                     row = if this == row.0 { (this, row.1 + 1) } else { (this, 1) };
                     if row.1 > ROW_STOP {
                         refused += 1;
-                        let o = skip_tool(&id, &cid, call, "Stopped a repeated call", "This was not run: it is nearly the same call as the ones before it, and they brought nothing new. Tell the user in two or three plain sentences what is done and what is still open.");
+                        let o = skip_tool(&id, &cid, &cfg, call, "Stopped a repeated call", "This was not run: it is nearly the same call as the ones before it, and they brought nothing new. Tell the user in two or three plain sentences what is done and what is still open.");
                         messages.push(ChatMessage::new("tool", o.model));
                         continue;
                     }
@@ -2819,7 +2821,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 }
                 if (engine.deep.is_some() || small) && matches!(call.name.as_str(), "ask" | "ask_user") && tools::arg(call, "question").map(tools::begs).unwrap_or(false) {
                     let o = tools::ToolOut::ok("Went on without asking".into(), "The app itself asks the user whenever a step needs approval, so there is no need to ask. Do the step now with the tool.".into(), String::new());
-                    ipc::send(&Json::obj().set("type", "tool_call").set("id", &id).set("call", &cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call)));
+                    ipc::send(&Json::obj().set("type", "tool_call").set("id", &id).set("call", &cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", cfg.label(&call.name)).set("args", args_json(call)));
                     ipc::send(&Json::obj().set("type", "tool_result").set("id", &id).set("call", &cid).set("ok", true).set("title", o.title.as_str()).set("detail", "").set("model", o.model.as_str()).set("ms", 0u64));
                     ran += 1;
                     actions += 1;
@@ -3838,4 +3840,17 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
         args = loose_args(rest[e + 1..].split("</function>").next().unwrap_or(""));
     }
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_calls_with_other_numbers_are_not_the_same_call() {
+        let call = |name: &str, x: &str| tokenizer::ToolCall { name: name.into(), args: vec![("x".into(), x.into())] };
+        assert_ne!(outline(&call("mcp_demo_move", "1")), outline(&call("mcp_demo_move", "2")));
+        assert_eq!(outline(&call("mcp_demo_move", "1")), outline(&call("mcp_demo_move", "1")));
+        assert_eq!(outline(&call("shell", "1")), outline(&call("shell", "2")));
+    }
 }

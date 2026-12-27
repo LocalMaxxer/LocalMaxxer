@@ -548,6 +548,9 @@ Yes. Gaming laptops with an 8 GB GPU, like the RTX 4060 Laptop, are exactly what
 ### Can A Local AI Search The Web And Do Research?
 Yes. Turn on Tools and it searches DuckDuckGo, Bing or Brave, opens the best results in a built-in browser, and answers with sources. The searches go straight from your computer to the search engine.
 
+### Does LocalMaxxer Support MCP Servers?
+Yes, servers that run on your PC (stdio). Open Settings > Tools > **Add server** and paste the server's `mcpServers` JSON or its start command. The AI asks before every action of a server until you turn on **Run without asking** for it. Servers behind a web address are not supported yet. A server is a separate program: what it sends over the internet is up to that server.
+
 ### Does PC Maxxer Take Screenshots Of My Screen?
 No. The engine asks the system for the buttons, fields and text of the window you're using and gives Qwen 4 that list as text. Nothing is saved to disk. In voice mode, Whisper turns your speech into text on your computer, and the audio is dropped right after.
 
