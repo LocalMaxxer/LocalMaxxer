@@ -79,10 +79,19 @@ fn can_run() -> bool {
     crate::simd::ready()
 }
 
-fn ram_for_experts() -> usize {
-    let Some(m) = os::memory_status() else { return 2 * GIB as usize };
+fn ram_for_experts(vram: u64) -> (usize, u64) {
+    if cfg!(target_os = "macos") {
+        // Unified memory: GPU VRAM and CPU RAM share one physical pool.
+        // Reserve a bounded RAM/Loft tier for SSD streaming and pinned core experts,
+        // and deduct it from the GPU VRAM budget so total allocations stay within vram.
+        let headroom = vram.saturating_sub(LEAST_VRAM);
+        let max_ram = vram.saturating_sub(5 * GIB + GIB / 2).max(3 * GIB / 2);
+        let ram = (headroom / 4).clamp(3 * GIB / 2, 8 * GIB).min(max_ram);
+        return (ram as usize, vram.saturating_sub(ram));
+    }
+    let Some(m) = os::memory_status() else { return (2 * GIB as usize, vram) };
     let keep = (3 * GIB).max(m.total / 10);
-    m.avail.saturating_sub(keep).clamp(3 * GIB / 2, 120 * GIB) as usize
+    (m.avail.saturating_sub(keep).clamp(3 * GIB / 2, 120 * GIB) as usize, vram)
 }
 
 fn floats(b: &[u8]) -> Vec<f32> {
@@ -100,9 +109,6 @@ fn layered(v: &[f32]) -> Vec<f32> {
 
 impl Deep {
     pub fn open(file: &Path, gpu: usize, vram: u64, context: usize, usage: Option<Vec<f32>>, tok: &crate::tokenizer::Tokenizer, turbo: bool) -> Result<Deep, String> {
-        if cfg!(target_os = "macos") {
-            return Err("DeepSeek does not run on a Mac yet. Pick Qwen 4 or LFM2.5 instead.".into());
-        }
         if !can_run() {
             return Err("DeepSeek needs a processor with AVX2, which almost every PC made since 2014 has.".into());
         }
@@ -115,8 +121,8 @@ impl Deep {
         if turbo && sins.is_none() {
             ipc::log("info", "DeepSeek: standins.bin is missing, so every expert has to be read and answers will be slow");
         }
-        let ram = ram_for_experts();
-        let o = Setup { gpu, cap: context.min(most_context(vram)).next_multiple_of(256), ram, vram, spare: SPARE, readers: 4, drafter: turbo.then(|| dir.join(DRAFTER)) };
+        let (ram, gpu_vram) = ram_for_experts(vram);
+        let o = Setup { gpu, cap: context.min(most_context(gpu_vram)).next_multiple_of(256), ram, vram: gpu_vram, spare: SPARE, readers: 4, drafter: turbo.then(|| dir.join(DRAFTER)) };
         let size = (0..LAYERS).flat_map(|l| st.parts(l, 0)).map(|p| p.len).sum::<usize>() / LAYERS;
         let mut live = Live::new(st, sins, &dir.join(PACK), &o)?;
         live.sense = floats(SENSE);

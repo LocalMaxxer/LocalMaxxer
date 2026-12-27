@@ -29,7 +29,6 @@ export function needRam(id: string, vid: string | null): number {
 }
 
 export function wontFit(id: string, vid: string | null, pc: { ram: number; vram: number }): string | null {
-  if (id === DEEP[0] && window.lmx.platform === 'darwin') return 'DeepSeek does not run on a Mac yet';
   const need = needRam(id, vid);
   if (pc.ram + 1 < need) return `Won't fit this ${PC}: needs ${need} GB of RAM, this ${PC} has ${Math.round(pc.ram)} GB`;
   if (id === DEEP[0] && pc.vram + 0.5 < 8) return `Won't fit this ${PC}: needs a graphics card with 8 GB of memory`;

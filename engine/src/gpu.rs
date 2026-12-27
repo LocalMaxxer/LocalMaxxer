@@ -172,7 +172,7 @@ impl Gpu {
                 q12.subgroup_broadcast_dynamic_id == vk::TRUE,
             )
         };
-        if deep && !dot8 {
+        if deep && !dot8 && !cfg!(target_os = "macos") {
             return Err("DeepSeek needs a newer graphics driver with Vulkan 1.3. Update the driver of your graphics card, then try again.".into());
         }
         let wave = if deep && sizes && loose {
@@ -190,9 +190,9 @@ impl Gpu {
         if relays {
             f12 = f12.timeline_semaphore(true);
         }
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(true).subgroup_size_control(wave > 0).compute_full_subgroups(wave > 0);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(dot8).subgroup_size_control(wave > 0).compute_full_subgroups(wave > 0);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core).push_next(&mut f11).push_next(&mut f12);
-        if dot8 {
+        if dot8 || wave > 0 {
             f2 = f2.push_next(&mut f13);
         }
         if coherent_amd {
@@ -1361,4 +1361,27 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
         .u32(0)
         .f32(1.0);
     g.dispatch2("mm", &push, w.rows.div_ceil(64) as u32, n.div_ceil(64) as u32);
+}
+
+#[cfg(test)]
+mod deepseek_tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_pipelines_moltenvk() {
+        let g = Gpu::open(0, true).expect("Gpu::open(0, true) failed on MoltenVK");
+        println!(
+            "MoltenVK DeepSeek GPU opened: name={}, dot8={}, wave={}, pipes={}, forms={}",
+            g.name,
+            g.dot8,
+            g.wave,
+            g.pipes.len(),
+            g.forms.len()
+        );
+        assert!(g.pipes.contains_key("ds_act"));
+        assert!(g.pipes.contains_key("at_q"));
+        assert!(g.forms.contains_key(&("v4", 1, 0)));
+        assert!(g.forms.contains_key(&("e_gu", 1, 4)));
+        assert!(g.forms.contains_key(&("e_dn", 1, 15)));
+    }
 }

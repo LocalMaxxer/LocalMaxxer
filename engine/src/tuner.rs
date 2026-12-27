@@ -105,11 +105,18 @@ pub fn plan_model(m: &ModelSpec, pack: &Pack, b: &Budget) -> Option<Plan> {
 
 fn deep_plan(v: &catalog::Variant, b: &Budget) -> Option<Plan> {
     let vram = (b.usable_vram_gib * GIB) as u64;
-    if cfg!(target_os = "macos") || b.cpu_only || !crate::deepseek::fits(vram) || b.ram_total_gib < 13.0 {
+    if b.cpu_only || !crate::deepseek::fits(vram) || b.ram_total_gib < 13.0 {
         return None;
     }
-    let ram = (b.ram_total_gib * 0.75 - 4.5).clamp(1.5, 110.0);
-    let cache = (b.usable_vram_gib - 5.9).max(0.0);
+    let (ram, cache) = if cfg!(target_os = "macos") {
+        let r = ((b.usable_vram_gib - 6.5).max(0.0) * 0.25).clamp(1.5, 8.0);
+        let c = (b.usable_vram_gib - r - 5.9).max(0.0);
+        (r, c)
+    } else {
+        let r = (b.ram_total_gib * 0.75 - 4.5).clamp(1.5, 110.0);
+        let c = (b.usable_vram_gib - 5.9).max(0.0);
+        (r, c)
+    };
     let share = ((ram + cache) / 107.0).min(1.0);
     let high = DEEP_TOK_S.iter().rev().find(|t| ram + cache >= t.0).map(|t| t.1).unwrap_or(DEEP_TOK_S[0].1);
     Some(Plan {
