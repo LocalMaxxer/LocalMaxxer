@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 1u;
+#include "fast.glsl"
+#include "tail.glsl"
+
+layout(push_constant) uniform P {
+    U128 gq;
+    U32 gc;
+    U128 uq;
+    U32 uc;
+    U128 x;
+    U32 o;
+    uint cols;
+    uint rows;
+    uint x_stride;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint g = gl_WorkGroupID.x;
+    uint nb = p.cols >> 5;
+    uint gs = g * (64u + nb * 32u);
+    float ag[N];
+    float au[N];
+    [[unroll]] for (uint t = 0u; t < N; t++) {
+        ag[t] = 0.0;
+        au[t] = 0.0;
+    }
+    Span xs[N];
+    for (uint b = 0u; b < nb; b += 2u) {
+        if ((b & (HALF - 1u)) == 0u) {
+            [[unroll]] for (uint t = 0u; t < N; t++) xs[t] = span(p.x, t * p.x_stride, nb, b);
+        }
+        uvec4 qg[2];
+        uvec4 qu[2];
+        uint wg[2];
+        uint wu[2];
+        [[unroll]] for (uint k = 0u; k < 2u; k++) {
+            qg[k] = p.gq.v[(g * nb + b + k) * 64u + lane];
+            qu[k] = p.uq.v[(g * nb + b + k) * 64u + lane];
+            wg[k] = p.gc.v[gs + 64u + (b + k) * 32u + (lane >> 1)] >> ((lane & 1u) << 4);
+            wu[k] = p.uc.v[gs + 64u + (b + k) * 32u + (lane >> 1)] >> ((lane & 1u) << 4);
+        }
+        [[unroll]] for (uint k = 0u; k < 2u; k++) {
+            float sg = exp2(float(wg[k] & 255u) * -0.0625);
+            float zg = float((wg[k] >> 8) & 255u) * 0.0625;
+            float su = exp2(float(wu[k] & 255u) * -0.0625);
+            float zu = float((wu[k] >> 8) & 255u) * 0.0625;
+            uvec4 gl = qg[k] & 0x0F0F0F0Fu;
+            uvec4 gh = (qg[k] >> 4) & 0x0F0F0F0Fu;
+            uvec4 ul = qu[k] & 0x0F0F0F0Fu;
+            uvec4 uh = (qu[k] >> 4) & 0x0F0F0F0Fu;
+            [[unroll]] for (uint t = 0u; t < N; t++) {
+                uvec4 a;
+                uvec4 c;
+                vec2 e;
+                ask(xs[t], p.x, t * p.x_stride, nb, b + k, a, c, e);
+                int d = dot4(gl.x, a.x) + dot4(gh.x, a.y) + dot4(gl.y, a.z) + dot4(gh.y, a.w) + dot4(gl.z, c.x) + dot4(gh.z, c.y) + dot4(gl.w, c.z) + dot4(gh.w, c.w);
+                int f = dot4(ul.x, a.x) + dot4(uh.x, a.y) + dot4(ul.y, a.z) + dot4(uh.y, a.w) + dot4(ul.z, c.x) + dot4(uh.z, c.y) + dot4(ul.w, c.z) + dot4(uh.w, c.w);
+                ag[t] += sg * (e.x * float(d) - zg * e.y);
+                au[t] += su * (e.x * float(f) - zu * e.y);
+            }
+        }
+    }
+    float tg = uintBitsToFloat(p.gc.v[gs + lane]);
+    float tu = uintBitsToFloat(p.uc.v[gs + lane]);
+    [[unroll]] for (uint t = 0u; t < N; t++) {
+        float v = min(ag[t] * tg, 10.0);
+        hs[t * 64u + lane] = v / (1.0 + exp(-v)) * clamp(au[t] * tu, -10.0, 10.0);
+    }
+    barrier();
+    tail(p.o, 0u, p.rows >> 5, g, N);
+}

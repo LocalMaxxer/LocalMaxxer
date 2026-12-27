@@ -130,13 +130,13 @@ function kindIcon(r: FileRef): string {
   return 'file';
 }
 
-export function fileChip(r: FileRef, opts: { onRemove?: () => void; onOpen?: () => void; note?: string } = {}): HTMLElement {
+export function fileChip(r: FileRef, opts: { onRemove?: () => void; onOpen?: () => void; note?: string; sub?: string } = {}): HTMLElement {
   const tip = r.error ? `${r.name}: ${r.error}` : opts.note ? `${r.name} · ${opts.note}` : r.path || r.name;
-  return h('div', { class: `fchip ${r.error || opts.note ? 'warn' : ''} ${r.thumb ? 'has-thumb' : ''}`, 'data-tip': tip },
+  return h('div', { class: `fchip ${r.error || opts.note ? 'warn' : ''} ${r.thumb ? 'has-thumb' : ''}`, [opts.onRemove ? 'title' : 'data-tip']: tip },
     r.thumb ? h('img', { class: 'fchip-thumb', src: r.thumb, alt: '' }) : h('span', { class: 'fchip-ic' }, icon(kindIcon(r), 15)),
     h('span', { class: 'fchip-text', onclick: opts.onOpen ?? null },
       h('span', { class: 'fchip-name' }, r.name),
-      h('span', { class: 'fchip-sub' }, r.error ? 'Could not read' : opts.note ?? (r.kind === 'image' ? 'Image' : sizeLabel(r.size))),
+      h('span', { class: 'fchip-sub' }, r.error ? 'Could not read' : (opts.note && opts.sub) ?? opts.note ?? (r.kind === 'image' ? 'Image' : sizeLabel(r.size))),
     ),
     opts.onRemove ? h('button', { class: 'fchip-x', type: 'button', title: 'Remove', onclick: opts.onRemove }, icon('close', 12)) : null,
   );

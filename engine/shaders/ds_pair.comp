@@ -1,0 +1,68 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 c;
+    F32 g;
+    F32 last;
+    F32 w;
+    F32 o;
+    uint pos0;
+    uint ratio;
+} p;
+
+shared float red[64];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t += red[i];
+    barrier();
+    return t;
+}
+
+void main() {
+    uint j = gl_WorkGroupID.x;
+    uint id = gl_LocalInvocationID.x;
+    float v[2];
+    float s = 0.0;
+    [[unroll]] for (uint k = 0u; k < 2u; k++) {
+        uint i = k * 256u + id;
+        float x;
+        if (p.ratio == 1u) {
+            x = p.c.v[j * 512u + i];
+        } else {
+            uint odd = p.pos0 & 1u;
+            float ca;
+            float ga;
+            uint b;
+            if (odd == 1u && j == 0u) {
+                uint lb = ((p.pos0 - 1u) & 15u) * 512u;
+                ca = p.last.v[lb + i];
+                ga = p.last.v[8192u + lb + i];
+                b = 0u;
+            } else {
+                uint a = 2u * j - odd;
+                ca = p.c.v[a * 512u + i];
+                ga = p.g.v[a * 512u + i];
+                b = a + 1u;
+            }
+            float f = 1.0 / (1.0 + exp(p.g.v[b * 512u + i] - ga));
+            x = ca * f + p.c.v[b * 512u + i] * (1.0 - f);
+        }
+        v[k] = x;
+        s += x * x;
+    }
+    float r = inversesqrt(wg_sum(s) / 512.0 + 1e-20);
+    [[unroll]] for (uint k = 0u; k < 2u; k++) p.o.v[j * 512u + k * 256u + id] = v[k] * r * p.w.v[k * 256u + id];
+}

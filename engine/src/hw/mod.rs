@@ -17,6 +17,10 @@ impl HwReport {
         self.gpus.iter().find(|g| g.discrete).or_else(|| self.gpus.first())
     }
 
+    pub fn compute_gpu(&self) -> Option<&gpu::GpuInfo> {
+        self.primary_gpu().filter(|g| g.discrete || cfg!(target_os = "macos"))
+    }
+
     pub fn to_json(&self) -> Json {
         Json::obj()
             .set("cpu", self.cpu.to_json())

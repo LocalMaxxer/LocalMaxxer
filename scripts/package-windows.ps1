@@ -20,6 +20,7 @@ New-Item -ItemType Directory -Force $work | Out-Null
 $engineExe = Join-Path $Root 'engine\target\release\lmx-engine.exe'
 
 if (-not $SkipBuild) {
+  if (-not $env:LMX_GLSLANG -and $env:VULKAN_SDK) { $env:LMX_GLSLANG = 'glslang.exe', 'glslangValidator.exe' | ForEach-Object { Join-Path $env:VULKAN_SDK "Bin\$_" } | Where-Object { Test-Path $_ } | Select-Object -First 1 }
   $ErrorActionPreference = 'Continue'
   Push-Location (Join-Path $Root 'app')
   npm ci
@@ -35,7 +36,7 @@ if (-not $SkipBuild) {
   $env:CARGO_ENCODED_RUSTFLAGS = $oldFlags
   Pop-Location
   $ErrorActionPreference = 'Stop'
-  if ($code) { throw 'engine build failed (set LMX_GLSLANG to your glslang or glslangValidator)' }
+  if ($code) { throw 'engine build failed (install the Vulkan SDK, or set LMX_GLSLANG to your glslang)' }
   $engineExe = Join-Path $work 'target\release\lmx-engine.exe'
 }
 

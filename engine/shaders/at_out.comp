@@ -1,0 +1,68 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "fast.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U128 win;
+    U128 ckv;
+    V4 sc;
+    F32 o;
+    uint top;
+    uint nw;
+    uint nk;
+    uint ring;
+    uint stride;
+    uint nq;
+    uint pick;
+    U32 sel;
+} p;
+
+#include "keys.glsl"
+
+shared uint ss[32u * 16u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint c0 = gl_WorkGroupID.x * 32u;
+    uint q0 = gl_WorkGroupID.y * 32u;
+    uint lc = (tid & 7u) * 2u;
+    uint lq = (tid >> 3) * 4u;
+    float acc[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+    for (uint r0 = 0u; r0 < p.nk; r0 += 32u) {
+        barrier();
+        load_keys(r0, c0);
+        {
+            uint i0 = tid * 8u;
+            uint row = q0 + (i0 >> 4);
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                uint c = (i0 & 15u) + 2u * j;
+                vec4 v = row < p.nq ? p.sc.v[(row * p.stride + r0 + 2u * c) >> 2] : vec4(0.0);
+                ss[c * 32u + (i0 >> 4)] = packHalf2x16(v.xy);
+                ss[(c + 1u) * 32u + (i0 >> 4)] = packHalf2x16(v.zw);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            vec4 a = vec4(unpackHalf2x16(ks[lc * 32u + 2u * i]), unpackHalf2x16(ks[(lc + 1u) * 32u + 2u * i]));
+            vec4 b = vec4(unpackHalf2x16(ks[lc * 32u + 2u * i + 1u]), unpackHalf2x16(ks[(lc + 1u) * 32u + 2u * i + 1u]));
+            [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                vec2 v = unpackHalf2x16(ss[i * 32u + lq + j]);
+                vec4 r = a * v.x + b * v.y;
+                acc[j * 4u] += r.x;
+                acc[j * 4u + 1u] += r.y;
+                acc[j * 4u + 2u] += r.z;
+                acc[j * 4u + 3u] += r.w;
+            }
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        uint row = q0 + lq + j;
+        if (row < p.nq) {
+            float r = p.sc.v[(row * p.stride + 704u) >> 2].x;
+            [[unroll]] for (uint i = 0u; i < 4u; i++) p.o.v[row * 512u + c0 + 2u * lc + i] = acc[j * 4u + i] * r;
+        }
+    }
+}

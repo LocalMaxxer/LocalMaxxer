@@ -1,5 +1,5 @@
 import { McpServer, on } from './api.js';
-import { fmt, h, icon } from './dom.js';
+import { PC, fmt, h, icon } from './dom.js';
 import { modal } from './lock.js';
 
 let servers: McpServer[] = [];
@@ -34,7 +34,7 @@ function edit(name: string | null, text: string) {
     h('p', null, 'Paste the JSON from the server’s instructions, the same one other AI apps use, or just its start command, like npx -y some-server.'),
     input,
     err,
-    h('p', { class: 'mcp-warn' }, icon('alert', 14), 'A server is a program that runs on this PC with your rights. Only add ones you trust.'),
+    h('p', { class: 'mcp-warn' }, icon('alert', 14), `A server is a program that runs on this ${PC} with your rights. Only add ones you trust.`),
     h('div', { class: 'mcp-foot' }, save),
   ), () => {});
   save.addEventListener('click', async () => {

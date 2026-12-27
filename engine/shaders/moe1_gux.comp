@@ -28,7 +28,11 @@ layout(push_constant) uniform P {
 
 const uint R = 2u;
 const uint G = 4u;
+#ifdef DS
+const uint XMAX = 5120u;
+#else
 const uint XMAX = 3072u;
+#endif
 
 shared vec4 xs[(XMAX / 32u) * 9u];
 shared float red[256u * R * 2u];
@@ -98,7 +102,14 @@ void main() {
                 g += red[q];
                 u += red[q + 1u];
             }
+#ifdef DS
+            if (p.oai == 3u) {
+                g = min(g, 10.0);
+                p.hh.v[e * p.rows + row] = g / (1.0 + exp(-g)) * clamp(u, -10.0, 10.0);
+            } else if (p.oai == 2u) {
+#else
             if (p.oai == 2u) {
+#endif
                 p.hh.v[e * p.rows + row] = gelu_t(g) * u;
             } else if (p.oai != 0u) {
                 uint bb = (p.lne + p.tab.v[tb + 6u]) * (2u * p.rows + p.cols);

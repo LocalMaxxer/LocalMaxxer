@@ -30,6 +30,8 @@ layout(push_constant) uniform P {
     F32 bias;
     uint mode;
     float scale;
+    float share;
+    float cap;
 } p;
 
 shared float pr[256];
@@ -65,13 +67,14 @@ void main() {
     }
     barrier();
     uint lb = p.layer * p.ne;
+    uint prot = (p.prot >> (4u * tk)) & 15u;
     float e = t < p.ne ? (sigm ? sp : exp(x - mx)) : 0.0;
     pr[t] = e;
     bool res = t < p.ne && p.slot_of.v[lb + t] != 0xFFFFFFFFu;
     sc[t] = t < p.ne ? x + (res ? p.lam * (mx - mn) : 0.0) : -3.0e38;
     barrier();
     for (uint k = 0u; k < p.nu; k++) {
-        float v = k < p.prot ? (pr[t] >= 0.0 ? x : -3.0e38) : sc[t];
+        float v = k < prot ? (pr[t] >= 0.0 ? x : -3.0e38) : sc[t];
         float bm = subgroupMax(v);
         uint cand = (v == bm) ? t : 0xFFFFFFFFu;
         uint bi = subgroupMin(cand);
@@ -102,6 +105,18 @@ void main() {
         for (uint k = 0u; k < p.nu; k++) s += selw[k];
         uint nh = 0u;
         uint nm = 0u;
+        uint now = 0u;
+        uint mask = 0u;
+        uint late = 0u;
+        if (p.share > 0.0) {
+            float sum = 0.0;
+            for (uint q = p.nu; q > 0u; q--) {
+                float w = selw[q - 1u] / s;
+                if (p.slot_of.v[lb + sel[q - 1u]] != 0xFFFFFFFFu || w >= p.share || sum + w > p.cap) continue;
+                sum += w;
+                late |= 1u << (q - 1u);
+            }
+        }
         for (uint k = 0u; k < p.nu; k++) {
             uint ex = sel[k];
             float w = ((p.mode & 4u) != 0u ? selw[k] : selw[k] / s) * p.scale * ((p.mode & 16u) != 0u ? p.bias.v[p.layer * p.ne + ex] : 1.0);
@@ -127,12 +142,15 @@ void main() {
             } else {
                 p.mail.v[mb + 2u + nm] = ex;
                 p.mail.v[mb + 10u + nm] = floatBitsToUint(w);
+                if (((late >> k) & 1u) != 0u) mask |= 1u << nm;
+                else now++;
                 nm++;
             }
         }
         p.tab.v[tb0] = nh;
-        p.tab.v[tb0 + 1u] = nm;
+        p.tab.v[tb0 + 1u] = now;
         p.mail.v[mb + 1u] = nm;
+        p.mail.v[mb + 27u] = mask;
         p.mail.v[mb + 26u] = nh;
     }
     memoryBarrierBuffer();

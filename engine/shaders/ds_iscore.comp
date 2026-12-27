@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 q;
+    F32 wt;
+    U32 key;
+    F32 o;
+    uint pos0;
+    uint ratio;
+    uint stride;
+} p;
+
+shared float q[4096];
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint id = gl_LocalInvocationID.x;
+    uint cnt = (p.pos0 + t + 1u) / p.ratio;
+    if (cnt <= 512u) return;
+    for (uint i = id; i < 4096u; i += 256u) q[i] = p.q.v[t * 4096u + i];
+    barrier();
+    uint j = gl_WorkGroupID.x * 256u + id;
+    if (j >= cnt) return;
+    float k[128];
+    for (uint i = 0u; i < 64u; i++) {
+        vec2 v = unpackHalf2x16(p.key.v[j * 64u + i]);
+        k[2u * i] = v.x;
+        k[2u * i + 1u] = v.y;
+    }
+    float s = 0.0;
+    for (uint h = 0u; h < 32u; h++) {
+        float d = 0.0;
+        for (uint i = 0u; i < 128u; i++) d += q[h * 128u + i] * k[i];
+        s += max(d, 0.0) * p.wt.v[t * 32u + h];
+    }
+    p.o.v[t * p.stride + j] = s;
+}

@@ -1,0 +1,139 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer W4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    V4 q;
+    U32 kc;
+    U32 vc;
+    U32 sel;
+    F32 part;
+    uint t_len;
+    uint n_kv;
+    uint group;
+    uint nsel;
+    float scale;
+    uint n_head;
+    uint pt;
+    uint window;
+    uint ns;
+} p;
+
+const uint G = 8u;
+const uint TK = 64u;
+const uint HD = 256u;
+const uint HW = 68u;
+
+shared vec4 qs[G * 64u];
+shared float ps[G * TK];
+shared float mrun[G];
+shared float lrun[G];
+shared uvec2 va[TK];
+shared uint vs[TK * 4u];
+
+uvec2 row_at(U32 tab, uint pos, uint kvh) {
+    uint pg = pos / p.pt;
+    uvec2 a = uvec2(tab.v[2u * pg], tab.v[2u * pg + 1u]);
+    uint lo = a.x + kv_row(pos, p.pt, p.n_kv, kvh, HW) * 4u;
+    return uvec2(lo, a.y + uint(lo < a.x));
+}
+
+void main() {
+    uint tk = gl_WorkGroupID.x / p.n_kv;
+    uint kvh = gl_WorkGroupID.x - tk * p.n_kv;
+    uint sp = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = p.t_len - 1u + tk;
+    uint cb = pos >> 2;
+    bool sparse = cb > p.nsel;
+    uint wk0 = (!sparse && p.window > 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint nk = sparse ? p.nsel * 4u + (pos & 3u) + 1u : pos + 1u - wk0;
+    uint j0 = sp * TK;
+    uint cnt = nk > j0 ? min(TK, nk - j0) : 0u;
+    uint h0 = tk * p.n_head + kvh * p.group;
+    uint stride = p.ns * (HD + 2u);
+    uint pb = h0 * stride + sp * (HD + 2u);
+    if (cnt == 0u) {
+        if (tid < p.group) {
+            p.part.v[pb + tid * stride] = -3.0e38;
+            p.part.v[pb + tid * stride + 1u] = 0.0;
+        }
+        return;
+    }
+    for (uint i = tid; i < p.group * 64u; i += 256u) qs[i] = p.q.v[h0 * 64u + i];
+    uint jj = tid % TK;
+    uint hp = tid / TK;
+    uint jx = j0 + (jj < cnt ? jj : 0u);
+    uint kq = sparse ? (jx < p.nsel * 4u ? p.sel.v[tk * p.nsel + (jx >> 2)] * 4u + (jx & 3u) : cb * 4u + (jx - p.nsel * 4u)) : jx + wk0;
+    if (tid < TK) va[tid] = row_at(p.vc, kq, kvh);
+    barrier();
+    uint vk = tid >> 2;
+    vs[tid] = U32(va[vk]).v[64u + (tid & 3u)];
+    float s0 = -3.0e38;
+    float s1 = -3.0e38;
+    if (jj < cnt) {
+        W4 kr = W4(row_at(p.kc, kq, kvh));
+        uvec4 sw = kr.v[16];
+        uint ha = hp * 128u;
+        float a0 = 0.0;
+        float a1 = 0.0;
+        for (uint b = 0u; b < 8u; b++) {
+            uvec4 wa = kr.v[2u * b];
+            uvec4 wb = kr.v[2u * b + 1u];
+            uint q0 = ha + b * 8u;
+            uint q1 = q0 + 64u;
+            vec4 x0 = kv_q4(wa.x), x1 = kv_q4(wa.y), x2 = kv_q4(wa.z), x3 = kv_q4(wa.w);
+            vec4 x4 = kv_q4(wb.x), x5 = kv_q4(wb.y), x6 = kv_q4(wb.z), x7 = kv_q4(wb.w);
+            float b0 = dot(x0, qs[q0]) + dot(x1, qs[q0 + 1u]) + dot(x2, qs[q0 + 2u]) + dot(x3, qs[q0 + 3u]) + dot(x4, qs[q0 + 4u]) + dot(x5, qs[q0 + 5u]) + dot(x6, qs[q0 + 6u]) + dot(x7, qs[q0 + 7u]);
+            float b1 = dot(x0, qs[q1]) + dot(x1, qs[q1 + 1u]) + dot(x2, qs[q1 + 2u]) + dot(x3, qs[q1 + 3u]) + dot(x4, qs[q1 + 4u]) + dot(x5, qs[q1 + 5u]) + dot(x6, qs[q1 + 6u]) + dot(x7, qs[q1 + 7u]);
+            float sc = unpackHalf2x16(sw[b >> 1] >> (16u * (b & 1u))).x;
+            a0 += sc * b0;
+            a1 += sc * b1;
+        }
+        s0 = a0 * p.scale;
+        s1 = a1 * p.scale;
+    }
+    ps[2u * hp * TK + jj] = s0;
+    ps[(2u * hp + 1u) * TK + jj] = s1;
+    barrier();
+    if (tid < G) {
+        float mx = -3.0e38;
+        for (uint k = 0u; k < cnt; k++) mx = max(mx, ps[tid * TK + k]);
+        mrun[tid] = mx;
+    }
+    barrier();
+    for (uint i = tid; i < G * TK; i += 256u) ps[i] = (i % TK) < cnt ? exp(ps[i] - mrun[i / TK]) : 0.0;
+    barrier();
+    if (tid < p.group) {
+        float s = 0.0;
+        for (uint k = 0u; k < cnt; k++) s += ps[tid * TK + k];
+        p.part.v[pb + tid * stride] = mrun[tid];
+        p.part.v[pb + tid * stride + 1u] = s;
+    }
+    float acc[G];
+    for (uint h = 0u; h < G; h++) acc[h] = 0.0;
+    uint sh = 24u - 8u * (tid & 3u);
+    uint wi = tid >> 2;
+    uint si = tid >> 6;
+    uint sr = 16u * ((tid >> 5) & 1u);
+    for (uint k = 0u; k < cnt; k += 4u) {
+        uvec4 w = uvec4(U32(va[k]).v[wi], U32(va[k + 1u]).v[wi], U32(va[k + 2u]).v[wi], U32(va[k + 3u]).v[wi]);
+        vec4 sc = vec4(unpackHalf2x16(vs[k * 4u + si] >> sr).x, unpackHalf2x16(vs[k * 4u + 4u + si] >> sr).x, unpackHalf2x16(vs[k * 4u + 8u + si] >> sr).x, unpackHalf2x16(vs[k * 4u + 12u + si] >> sr).x);
+        vec4 v = vec4(ivec4(w << sh) >> 24) * sc;
+        for (uint h = 0u; h < G; h++) {
+            uint i = h * TK + k;
+            acc[h] += dot(v, vec4(ps[i], ps[i + 1u], ps[i + 2u], ps[i + 3u]));
+        }
+    }
+    for (uint h = 0u; h < p.group; h++) p.part.v[pb + h * stride + 2u + tid] = acc[h];
+}

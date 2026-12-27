@@ -1,0 +1,35 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint RANKS = 2u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U32 tab;
+    U32 sins;
+    F32 c;
+    V4 o;
+    uint row;
+} p;
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint j = gl_GlobalInvocationID.x;
+    vec4 y = vec4(0.0);
+    for (uint k = 0u; k < 6u; k++) {
+        uint key = p.tab.v[t * p.row + 56u + 2u * k];
+        if (key == 0xFFFFFFFFu) continue;
+        uint rec = key * 11536u + 16u + j;
+        uint c = (t * 6u + k) * 5u;
+        y += p.c.v[c] * unpackSnorm4x8(p.sins.v[rec]);
+        [[unroll]] for (uint r = 0u; r < RANKS; r++) y += p.c.v[c + 1u + r] * unpackSnorm4x8(p.sins.v[rec + (5u + r) * 1280u]);
+    }
+    p.o.v[t * 1280u + j] = y;
+}

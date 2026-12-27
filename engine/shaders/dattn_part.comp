@@ -1,0 +1,106 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 q;
+    V4 rk;
+    F32 rv;
+    F32 part;
+    uint pos0;
+    uint nh;
+    uint nkv;
+    uint group;
+    uint window;
+    uint ring_mask;
+    float scale;
+    uint ns;
+} p;
+
+const uint G = 8u;
+const uint TK = 64u;
+const uint HD = 128u;
+
+shared vec4 qs[G * 32u];
+shared float ps[G * TK];
+shared float mrun[G];
+
+void main() {
+    uint t = gl_WorkGroupID.x / p.nkv;
+    uint kvh = gl_WorkGroupID.x - t * p.nkv;
+    uint sp = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = p.pos0 + t;
+    uint k0 = pos + 1u > p.window ? pos + 1u - p.window : 0u;
+    uint nk = pos + 1u - k0;
+    uint j0 = sp * TK;
+    uint cnt = nk > j0 ? min(TK, nk - j0) : 0u;
+    uint h0 = t * p.nh + kvh * p.group;
+    uint stride = p.ns * (HD + 2u);
+    uint pb = h0 * stride + sp * (HD + 2u);
+    if (cnt == 0u) {
+        if (tid < p.group) {
+            p.part.v[pb + tid * stride] = -3.0e38;
+            p.part.v[pb + tid * stride + 1u] = 0.0;
+        }
+        return;
+    }
+    if (tid < p.group * 32u) qs[tid] = p.q.v[h0 * 32u + tid];
+    barrier();
+    uint jj = tid % TK;
+    uint hp = tid / TK;
+    float s0 = -3.0e38;
+    float s1 = -3.0e38;
+    if (jj < cnt) {
+        uint kb = (((k0 + j0 + jj) & p.ring_mask) * p.nkv + kvh) * 32u;
+        uint ha = hp * 64u;
+        float a0 = 0.0;
+        float a1 = 0.0;
+        for (uint i = 0u; i < 32u; i += 4u) {
+            vec4 x0 = p.rk.v[kb + i];
+            vec4 x1 = p.rk.v[kb + i + 1u];
+            vec4 x2 = p.rk.v[kb + i + 2u];
+            vec4 x3 = p.rk.v[kb + i + 3u];
+            uint a = ha + i;
+            uint b = a + 32u;
+            a0 += dot(x0, qs[a]) + dot(x1, qs[a + 1u]) + dot(x2, qs[a + 2u]) + dot(x3, qs[a + 3u]);
+            a1 += dot(x0, qs[b]) + dot(x1, qs[b + 1u]) + dot(x2, qs[b + 2u]) + dot(x3, qs[b + 3u]);
+        }
+        s0 = a0 * p.scale;
+        s1 = a1 * p.scale;
+    }
+    ps[2u * hp * TK + jj] = s0;
+    ps[(2u * hp + 1u) * TK + jj] = s1;
+    barrier();
+    if (tid < G) {
+        float mx = -3.0e38;
+        for (uint k = 0u; k < cnt; k++) mx = max(mx, ps[tid * TK + k]);
+        mrun[tid] = mx;
+    }
+    barrier();
+    for (uint i = tid; i < G * TK; i += 256u) ps[i] = (i % TK) < cnt ? exp(ps[i] - mrun[i / TK]) : 0.0;
+    barrier();
+    if (tid < p.group) {
+        float s = 0.0;
+        for (uint k = 0u; k < cnt; k++) s += ps[tid * TK + k];
+        p.part.v[pb + tid * stride] = mrun[tid];
+        p.part.v[pb + tid * stride + 1u] = s;
+    }
+    if (tid >= HD) return;
+    float acc[G];
+    for (uint h = 0u; h < G; h++) acc[h] = 0.0;
+    for (uint k = 0u; k < cnt; k += 4u) {
+        uint a = k0 + j0 + k;
+        vec4 v = vec4(p.rv.v[((a & p.ring_mask) * p.nkv + kvh) * HD + tid], p.rv.v[(((a + 1u) & p.ring_mask) * p.nkv + kvh) * HD + tid], p.rv.v[(((a + 2u) & p.ring_mask) * p.nkv + kvh) * HD + tid], p.rv.v[(((a + 3u) & p.ring_mask) * p.nkv + kvh) * HD + tid]);
+        if (k + 4u > cnt) v = mix(vec4(0.0), v, lessThan(uvec4(k, k + 1u, k + 2u, k + 3u), uvec4(cnt)));
+        for (uint h = 0u; h < G; h++) {
+            uint i = h * TK + k;
+            acc[h] += dot(v, vec4(ps[i], ps[i + 1u], ps[i + 2u], ps[i + 3u]));
+        }
+    }
+    for (uint h = 0u; h < p.group; h++) p.part.v[pb + h * stride + 2u + tid] = acc[h];
+}

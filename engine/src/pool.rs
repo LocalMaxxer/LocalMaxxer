@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,12 +13,14 @@ struct Shared {
     completed: AtomicUsize,
     slot: Mutex<Option<(u64, Job, usize)>>,
     wake: Condvar,
+    spin: Duration,
+    quit: AtomicBool,
 }
 
 pub struct Pool {
     shared: Arc<Shared>,
     size: usize,
-    _workers: Vec<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
     gate: Mutex<()>,
 }
 
@@ -44,7 +46,11 @@ fn work(shared: &Shared, gen: u64, job: Job, tasks: usize) {
 
 impl Pool {
     fn new(size: usize) -> Pool {
-        let shared = Arc::new(Shared { gen: AtomicU64::new(0), cursor: AtomicU64::new(0), completed: AtomicUsize::new(0), slot: Mutex::new(None), wake: Condvar::new() });
+        Pool::keen(size, SPIN)
+    }
+
+    pub fn keen(size: usize, spin: Duration) -> Pool {
+        let shared = Arc::new(Shared { gen: AtomicU64::new(0), cursor: AtomicU64::new(0), completed: AtomicUsize::new(0), slot: Mutex::new(None), wake: Condvar::new(), spin, quit: AtomicBool::new(false) });
         let workers = (1..size)
             .map(|_| {
                 let shared = Arc::clone(&shared);
@@ -55,7 +61,7 @@ impl Pool {
                         let mut spins = 0u32;
                         while shared.gen.load(Ordering::Acquire) == seen {
                             spins += 1;
-                            if spins % 64 == 0 && start.elapsed() > SPIN {
+                            if spins % 64 == 0 && start.elapsed() > shared.spin {
                                 let mut slot = shared.slot.lock().unwrap();
                                 while shared.gen.load(Ordering::Acquire) == seen {
                                     slot = shared.wake.wait(slot).unwrap();
@@ -63,6 +69,9 @@ impl Pool {
                                 break;
                             }
                             std::hint::spin_loop();
+                        }
+                        if shared.quit.load(Ordering::Acquire) {
+                            return;
                         }
                         let current = *shared.slot.lock().unwrap();
                         if let Some((gen, job, tasks)) = current {
@@ -75,7 +84,7 @@ impl Pool {
                 })
             })
             .collect();
-        Pool { shared, size, _workers: workers, gate: Mutex::new(()) }
+        Pool { shared, size, workers, gate: Mutex::new(()) }
     }
 
     pub fn size(&self) -> usize {
@@ -116,6 +125,20 @@ impl Pool {
             }
         }
         *sh.slot.lock().unwrap() = None;
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shared.quit.store(true, Ordering::Release);
+        {
+            let _slot = self.shared.slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.shared.gen.fetch_add(1, Ordering::AcqRel);
+        }
+        self.shared.wake.notify_all();
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
     }
 }
 

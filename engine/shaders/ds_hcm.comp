@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+layout(constant_id = 0) const uint N = 1u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 h;
+    F32 o;
+} p;
+
+shared float red[64u * N];
+
+void main() {
+    uint r = gl_WorkGroupID.x >> 2;
+    uint c = gl_WorkGroupID.x & 3u;
+    uint id = gl_LocalInvocationID.x;
+    uint wb = (r * 20480u + c * 5120u) >> 1;
+    float s[N];
+    [[unroll]] for (uint t = 0u; t < N; t++) s[t] = 0.0;
+    [[unroll]] for (uint k = 0u; k < 10u; k++) {
+        uint i = k * 256u + id;
+        uint w = p.w.v[wb + i];
+        float lo = uintBitsToFloat(w << 16);
+        float hi = uintBitsToFloat(w & 0xFFFF0000u);
+        [[unroll]] for (uint t = 0u; t < N; t++) {
+            uint hb = t * 20480u + c * 5120u + 2u * i;
+            s[t] += lo * p.h.v[hb] + hi * p.h.v[hb + 1u];
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < N; t++) {
+        s[t] = subgroupAdd(s[t]);
+        if (subgroupElect()) red[t * 64u + gl_SubgroupID] = s[t];
+    }
+    barrier();
+    if (id >= N) return;
+    float v = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) v += red[id * 64u + i];
+    p.o.v[id * 96u + r * 4u + c] = v;
+}

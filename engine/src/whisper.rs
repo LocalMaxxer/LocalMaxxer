@@ -136,12 +136,12 @@ fn f32_to_f16(v: f32) -> u16 {
 
 fn fast() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
-    *F.get_or_init(|| is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c"))
+    *F.get_or_init(|| crate::simd::ready())
 }
 
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
 unsafe fn cvt_avx(w: &[u16], out: &mut [f32]) {
-    use std::arch::x86_64::*;
+    use crate::simd::*;
     let k = w.len();
     let mut i = 0;
     while i + 8 <= k {
@@ -165,9 +165,9 @@ fn cvt(w: &[u16], out: &mut [f32]) {
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
 unsafe fn dot_avx(a: &[f32], b: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
+    use crate::simd::*;
     let k = a.len().min(b.len());
     let (mut s0, mut s1) = (_mm256_setzero_ps(), _mm256_setzero_ps());
     let mut i = 0;
@@ -195,9 +195,9 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
 unsafe fn dot4x2_avx(w0: &[f32], w1: &[f32], x: &[f32], k: usize) -> [[f32; 4]; 2] {
-    use std::arch::x86_64::*;
+    use crate::simd::*;
     let (p, a, b) = (x.as_ptr(), w0.as_ptr(), w1.as_ptr());
     let mut acc = [_mm256_setzero_ps(); 8];
     let mut i = 0;
@@ -231,9 +231,9 @@ unsafe fn dot4x2_avx(w0: &[f32], w1: &[f32], x: &[f32], k: usize) -> [[f32; 4]; 
     out
 }
 
-#[target_feature(enable = "avx2,fma,f16c")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
 unsafe fn dot_half_avx(w: &[u16], x: &[f32]) -> f32 {
-    use std::arch::x86_64::*;
+    use crate::simd::*;
     let k = w.len().min(x.len());
     let (p, q) = (w.as_ptr(), x.as_ptr());
     let mut acc = [_mm256_setzero_ps(); 4];
@@ -256,9 +256,9 @@ unsafe fn dot_half_avx(w: &[u16], x: &[f32]) -> f32 {
     r
 }
 
-#[target_feature(enable = "avx2,fma")]
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
 unsafe fn add_scaled_avx(o: &mut [f32], v: &[f32], w: f32) {
-    use std::arch::x86_64::*;
+    use crate::simd::*;
     let k = o.len().min(v.len());
     let s = _mm256_set1_ps(w);
     let mut i = 0;

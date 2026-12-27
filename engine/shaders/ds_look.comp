@@ -1,0 +1,78 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 ma;
+    V4 mf;
+    V4 way;
+    Mail count;
+    Mail cells;
+    uint layer;
+    uint trip;
+    uint n;
+    uint last;
+    uint ring;
+    uint step;
+} p;
+
+const uint R = 24u;
+const uint M = 6u;
+const uint W = 40u * M;
+const uint C = 8u * W;
+
+vec4 through(vec4 q, V4 m, uint t) {
+    uint b = t * 6u + 2u;
+    return q.x * m.v[b] + q.y * m.v[b + 1u] + q.z * m.v[b + 2u] + q.w * m.v[b + 3u];
+}
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    if (i < R * M) {
+        uint t = i % M;
+        uint d = i / M + 1u - p.last;
+        if (t < p.n && d <= p.layer) {
+            uint a = (p.layer - d) * M + t;
+            vec4 q = p.way.v[a];
+            if (p.last == 0u) {
+                q = through(q, p.ma, t);
+                p.way.v[W + a] = q;
+                p.way.v[a] = through(q, p.mf, t);
+            } else {
+                p.way.v[W + a] = q;
+            }
+        }
+        return;
+    }
+    if (i < R * M + p.n) {
+        uint t = i - R * M;
+        if (p.last == 0u) p.way.v[p.layer * M + t] = p.mf.v[t * 6u + 1u];
+        return;
+    }
+    if (i != 255u) return;
+    U32 o = U32(p.way);
+    uint c = o.v[C];
+    uint top = p.count.v[0];
+    memoryBarrierBuffer();
+    uint got = 0u;
+    if (top - c > p.ring) c = top - p.ring;
+    for (; c != top && got < 36u; c++) {
+        uint b = (c % p.ring) * p.step;
+        uint from = p.cells.v[b + 1u];
+        if (p.cells.v[b] != p.trip || p.layer - from > R - 1u) continue;
+        o.v[C + 4u + 3u * got] = b;
+        o.v[C + 5u + 3u * got] = from;
+        o.v[C + 6u + 3u * got] = p.cells.v[b + 2u];
+        got++;
+    }
+    o.v[C] = c;
+    o.v[C + 1u] = got;
+}

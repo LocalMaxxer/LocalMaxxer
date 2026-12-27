@@ -1,0 +1,39 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 part;
+    F32 gate;
+    F32 o;
+    uint hd;
+    uint ns;
+    uint gated;
+} p;
+
+shared vec2 m[256];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint stride = p.hd + 2u;
+    uint hb = h * p.ns * stride;
+    if (t < p.ns) m[t] = vec2(p.part.v[hb + t * stride], p.part.v[hb + t * stride + 1u]);
+    barrier();
+    if (t >= p.hd) return;
+    float mx = -3.0e38;
+    for (uint s = 0u; s < p.ns; s++) mx = max(mx, m[s].x);
+    float l = 0.0;
+    float acc = 0.0;
+    for (uint s = 0u; s < p.ns; s++) {
+        if (m[s].y <= 0.0) continue;
+        float e = exp(m[s].x - mx);
+        l += e * m[s].y;
+        acc += e * p.part.v[hb + s * stride + 2u + t];
+    }
+    float g = p.gated != 0u ? 1.0 / (1.0 + exp(-p.gate.v[h * p.hd + t])) : 1.0;
+    p.o.v[h * p.hd + t] = acc / l * g;
+}

@@ -1,4 +1,5 @@
 import { fmt, h, icon } from './dom.js';
+import { codePre, commandLines, outputLines, paint, stepLines } from './code.js';
 import * as store from './store.js';
 
 export type PanelTab = 'tasks' | 'terminal' | 'browser' | 'context' | 'media';
@@ -45,10 +46,12 @@ export interface PanelTask {
 export interface TaskStep {
   title: string;
   kind: string;
+  name?: string;
   status: string;
   added?: number;
   removed?: number;
   path?: string;
+  command?: string;
   detail?: string;
   diff?: boolean;
 }
@@ -61,6 +64,8 @@ export interface TermEntry {
   footer?: string;
   task?: string;
   kind?: string;
+  name?: string;
+  path?: string;
   diff?: boolean;
 }
 
@@ -250,7 +255,7 @@ export function createPanel(deps: PanelDeps) {
 
   const expanded = new Set<string>();
   const openSteps = new Set<string>();
-  const KIND_IC: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', skill: 'spark', other: 'agent' };
+  const KIND_IC: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', other: 'agent' };
   function renderTasks(): HTMLElement {
     const list = deps.tasks().sort((a, b) => b.started - a.started);
     if (!list.length) return empty('layers', 'No tasks yet', 'When the AI works with your files, runs commands or browses, the work shows up here. You can stop anything that is still running.');
@@ -307,11 +312,8 @@ export function createPanel(deps: PanelDeps) {
                   has ? h('span', { class: 'sp-step-chev' }, icon('chevron', 12)) : null,
                 );
                 if (!shown) return [row];
-                const pre = h('pre', { class: 'sp-step-pre', 'data-k': k });
                 const text = (s.detail ?? '').length > 60_000 ? `${(s.detail ?? '').slice(0, 60_000)}\n…` : s.detail ?? '';
-                if (s.diff) for (const line of text.split('\n')) pre.append(h('span', { class: line.startsWith('+') ? 'tl add' : line.startsWith('-') ? 'tl del' : 'tl' }, line || ' '), '\n');
-                else pre.textContent = text;
-                return [row, pre];
+                return [row, codePre(stepLines(s, text, !!s.diff), 'sp-step-pre', { 'data-k': k })];
               }),
             )
           : null,
@@ -332,11 +334,12 @@ export function createPanel(deps: PanelDeps) {
   function renderTerminal(): HTMLElement {
     const list = deps.terminal();
     if (!list.length) return empty('terminal', 'Nothing here yet', 'Everything the AI does in this chat shows up here like a terminal log: commands with their output, files it reads and writes, and pages it opens.');
-    const out = (e: TermEntry) => {
-      if (!e.diff) return h('pre', { class: 'term-out' }, e.output);
-      const pre = h('pre', { class: 'term-out' });
-      for (const line of e.output.split('\n')) pre.append(h('span', { class: line.startsWith('+') ? 'tl add' : line.startsWith('-') ? 'tl del' : 'tl' }, line || ' '), '\n');
-      return pre;
+    const out = (e: TermEntry) => (e.kind === 'exec' ? codePre(outputLines(e.output, e.command), 'term-out') : codePre(stepLines(e, e.output, !!e.diff), 'term-out'));
+    const termText = (e: TermEntry) => {
+      const el = h('span', { class: 'term-text code-lines' });
+      if (e.kind === 'exec') paint(el, commandLines(e.command));
+      else el.append(e.command);
+      return el;
     };
     const changed = swap(termScroll,
       list.map((e) => {
@@ -344,7 +347,7 @@ export function createPanel(deps: PanelDeps) {
         return h('div', { class: `term-entry ${e.status} k-${e.kind ?? 'exec'}` },
           h('div', { class: 'term-cmd' },
             h('span', { class: 'term-prompt' }, e.kind && e.kind !== 'exec' ? '›' : '❯'),
-            h('span', { class: 'term-text' }, e.command),
+            termText(e),
             live ? h('span', { class: 'spinner-sm' }) : null,
             e.task && live ? h('button', { class: 'term-stop', type: 'button', title: 'Stop this command', onclick: () => deps.stopTask({ id: e.task!, title: e.command, kind: 'shell', started: 0, state: 'running' }) }, icon('stop', 11)) : null,
           ),

@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 x;
+    U32 o;
+    uint len;
+    uint row0;
+    uint ring;
+    uint mode;
+    uint half_out;
+} p;
+
+float pow2up(float x) {
+    uint b = floatBitsToUint(x);
+    int e = int((b >> 23) & 255u) - 127 + ((b & 0x7FFFFFu) != 0u ? 1 : 0);
+    return uintBitsToFloat(uint(clamp(e + 127, 1, 254)) << 23);
+}
+
+float e4m3(float v) {
+    float a = min(abs(v), 448.0);
+    if (a == 0.0) return 0.0;
+    int ex = max(int(floatBitsToUint(a) >> 23) - 127, -6);
+    float st = uintBitsToFloat(uint(ex + 124) << 23);
+    return roundEven(a / st) * st * sign(v);
+}
+
+float e2m1(float v) {
+    float a = min(abs(v), 6.0);
+    float r = a < 2.0 ? roundEven(a * 2.0) * 0.5 : a < 4.0 ? roundEven(a) : roundEven(a * 0.5) * 2.0;
+    return r * sign(v);
+}
+
+void main() {
+    uint blk = p.mode == 2u ? 16u : 32u;
+    uint row = gl_WorkGroupID.x;
+    uint id = gl_LocalInvocationID.x;
+    uint nb = p.len / blk;
+    uint drow = (p.row0 + row) % p.ring;
+    for (uint b = id; b < nb; b += 32u) {
+        float v[32];
+        float m = 0.0;
+        for (uint i = 0u; i < blk; i++) {
+            v[i] = p.x.v[row * p.len + b * blk + i];
+            m = max(m, abs(v[i]));
+        }
+        float s = p.mode == 0u ? pow2up(max(m, 1e-4) / 448.0) : p.mode == 1u ? pow2up(max(m, 1e-37) / 6.0) : e4m3(max(m, 6.0 / 512.0) / 6.0);
+        for (uint i = 0u; i < blk; i++) v[i] = (p.mode == 0u ? e4m3(v[i] / s) : e2m1(v[i] / s)) * s;
+        uint d = drow * p.len + b * blk;
+        if (p.half_out != 0u) {
+            for (uint i = 0u; i < blk; i += 2u) p.o.v[(d + i) >> 1] = packHalf2x16(vec2(v[i], v[i + 1u]));
+        } else {
+            for (uint i = 0u; i < blk; i++) p.o.v[d + i] = floatBitsToUint(v[i]);
+        }
+    }
+}

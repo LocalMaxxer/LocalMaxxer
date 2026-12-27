@@ -70,7 +70,15 @@ extern "C" {
     fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, value: Ref) -> i32;
     fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> u8;
     fn AXIsProcessTrustedWithOptions(opts: Ref) -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> Ref;
+    fn AXUIElementGetPid(el: Ref, pid: *mut i32) -> i32;
+    fn AXUIElementSetMessagingTimeout(el: Ref, secs: f32) -> i32;
     static kAXTrustedCheckOptionPrompt: Ref;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -92,6 +100,7 @@ extern "C" {
 
 const MAGIC: i64 = 0x4c4d584d;
 const USER_DATA: u32 = 42;
+const BUSY: i32 = -25204;
 static ARMED: AtomicBool = AtomicBool::new(false);
 static ELEMS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
@@ -209,14 +218,102 @@ fn role_of(r: &str, sub: &str) -> Option<&'static str> {
     })
 }
 
-fn windows_list() -> Vec<(String, String)> {
+struct Win {
+    owner: String,
+    name: String,
+    pid: i32,
+}
+
+fn ours(name: &str) -> bool {
+    name == "LocalMaxxer" || name == "Electron"
+}
+
+fn system() -> Cf {
+    let sys = Cf(unsafe { AXUIElementCreateSystemWide() });
+    unsafe { AXUIElementSetMessagingTimeout(sys.0, 1.5) };
+    sys
+}
+
+fn front_app() -> Cf {
+    let app = attr(system().0, "AXFocusedApplication");
+    if !app.0.is_null() {
+        return app;
+    }
+    match windows_list().into_iter().next() {
+        Some(w) => Cf(unsafe { AXUIElementCreateApplication(w.pid) }),
+        None => app,
+    }
+}
+
+fn front_window(app: &Cf) -> Cf {
+    let win = attr(app.0, "AXFocusedWindow");
+    if win.0.is_null() { attr(app.0, "AXMainWindow") } else { win }
+}
+
+fn title_of(app: &Cf, win: &Cf) -> String {
+    let name = attr_str(app.0, "AXTitle");
+    let t = attr_str(win.0, "AXTitle");
+    if t.is_empty() { name } else if name.is_empty() || t.contains(&name) { t } else { format!("{t} - {name}") }
+}
+
+pub fn front_title() -> String {
+    let app = front_app();
+    let win = front_window(&app);
+    title_of(&app, &win)
+}
+
+pub fn secure() -> bool {
+    unsafe { IsSecureEventInputEnabled() != 0 }
+}
+
+fn set_true(el: Ref, name: &str) -> bool {
+    let k = cfstr(name);
+    unsafe { AXUIElementSetAttributeValue(el, k.0, kCFBooleanTrue) == 0 }
+}
+
+fn act_on(el: Ref, action: &str) -> i32 {
+    let a = cfstr(action);
+    unsafe { AXUIElementPerformAction(el, a.0) }
+}
+
+fn windows_of(app: Ref) -> Vec<Cf> {
+    let v = attr(app, "AXWindows");
+    unsafe {
+        if v.0.is_null() || CFGetTypeID(v.0) != CFArrayGetTypeID() {
+            return Vec::new();
+        }
+        (0..CFArrayGetCount(v.0)).map(|i| Cf(CFRetain(CFArrayGetValueAtIndex(v.0, i)))).collect()
+    }
+}
+
+fn wake(app: &Cf, name: &str) {
+    static LAST: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+    let mut pid = 0;
+    if app.0.is_null() || unsafe { AXUIElementGetPid(app.0, &mut pid) } != 0 {
+        return;
+    }
+    let mut seen = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&pid) {
+        return;
+    }
+    if seen.len() > 64 {
+        seen.clear();
+    }
+    seen.push(pid);
+    let web = ["Chrome", "Chromium", "Edge", "Brave", "Vivaldi", "Opera", "Arc"].iter().any(|w| name.contains(w));
+    if set_true(app.0, "AXManualAccessibility") || web && set_true(app.0, "AXEnhancedUserInterface") {
+        std::thread::sleep(Duration::from_millis(700));
+    }
+}
+
+fn windows_list() -> Vec<Win> {
     let mut out = Vec::new();
     unsafe {
         let list = Cf(CGWindowListCopyWindowInfo(1 | 16, 0));
         if list.0.is_null() {
             return out;
         }
-        let (ko, kn, kl) = (cfstr("kCGWindowOwnerName"), cfstr("kCGWindowName"), cfstr("kCGWindowLayer"));
+        let (ko, kn, kl, kp) = (cfstr("kCGWindowOwnerName"), cfstr("kCGWindowName"), cfstr("kCGWindowLayer"), cfstr("kCGWindowOwnerPID"));
         for i in 0..CFArrayGetCount(list.0) {
             let d = CFArrayGetValueAtIndex(list.0, i);
             let mut layer: i32 = -1;
@@ -229,10 +326,15 @@ fn windows_list() -> Vec<(String, String)> {
             }
             let owner = string_of(CFDictionaryGetValue(d, ko.0)).unwrap_or_default();
             let name = string_of(CFDictionaryGetValue(d, kn.0)).unwrap_or_default();
-            if owner.is_empty() || owner == "LocalMaxxer" || owner == "Electron" {
+            if owner.is_empty() || ours(&owner) {
                 continue;
             }
-            out.push((owner, name));
+            let mut pid: i32 = 0;
+            let p = CFDictionaryGetValue(d, kp.0);
+            if !p.is_null() {
+                CFNumberGetValue(p, 3, &mut pid as *mut i32 as *mut c_void);
+            }
+            out.push(Win { owner, name, pid });
         }
     }
     out
@@ -255,14 +357,22 @@ fn desktop() -> ((i32, i32), (i32, i32)) {
     }
 }
 
+fn bring(pid: i32, title: &str) {
+    let app = Cf(unsafe { AXUIElementCreateApplication(pid) });
+    if !title.is_empty() {
+        if let Some(w) = windows_of(app.0).into_iter().find(|w| attr_str(w.0, "AXTitle").to_lowercase().contains(title)) {
+            act_on(w.0, "AXRaise");
+            set_true(w.0, "AXMain");
+        }
+    }
+    set_true(app.0, "AXFrontmost");
+    std::thread::sleep(Duration::from_millis(250));
+}
+
 pub fn real_foreground() -> isize {
-    let sys = Cf(unsafe { AXUIElementCreateSystemWide() });
-    let app = attr(sys.0, "AXFocusedApplication");
-    let name = attr_str(app.0, "AXTitle");
-    if name == "LocalMaxxer" || name == "Electron" {
-        if let Some((owner, _)) = windows_list().into_iter().next() {
-            let _ = std::process::Command::new("open").arg("-a").arg(&owner).status();
-            std::thread::sleep(Duration::from_millis(250));
+    if ours(&attr_str(front_app().0, "AXTitle")) {
+        if let Some(w) = windows_list().into_iter().next() {
+            bring(w.pid, "");
         }
     }
     0
@@ -272,26 +382,25 @@ pub fn observe() -> Result<View, String> {
     if !trusted(false) && !trusted(true) {
         return Err("PC Maxxer needs Accessibility access on this Mac. Open System Settings → Privacy & Security → Accessibility, turn on LocalMaxxer, then try again.".into());
     }
-    let sys = Cf(unsafe { AXUIElementCreateSystemWide() });
-    let app = attr(sys.0, "AXFocusedApplication");
+    let app = front_app();
     let app_name = attr_str(app.0, "AXTitle");
-    let mut win = attr(app.0, "AXFocusedWindow");
-    if win.0.is_null() {
-        win = attr(app.0, "AXMainWindow");
-    }
-    let title = {
-        let t = attr_str(win.0, "AXTitle");
-        if t.is_empty() { app_name.clone() } else if app_name.is_empty() || t.contains(&app_name) { t } else { format!("{t} - {app_name}") }
-    };
+    wake(&app, &app_name);
+    let win = front_window(&app);
+    let title = title_of(&app, &win);
     let window = frame(win.0).unwrap_or([0, 0, 0, 0]);
     let win_area = ((window[2] - window[0]) * (window[3] - window[1])).max(1);
     let mut items: Vec<Item> = Vec::new();
     let mut keep: Vec<usize> = Vec::new();
     let mut roots: Vec<Ref> = Vec::new();
+    let sheet = if win.0.is_null() { None } else { children(win.0).into_iter().map(Cf).find(|c| attr_str(c.0, "AXRole") == "AXSheet") };
+    let modal = sheet.is_some() || !win.0.is_null() && (attr_str(win.0, "AXRole") == "AXSheet" || attr_str(win.0, "AXSubrole") == "AXSystemDialog" || attr_bool(win.0, "AXModal"));
     let bar = attr(app.0, "AXMenuBar");
-    if !bar.0.is_null() {
+    if !bar.0.is_null() && !modal {
         for c in children(bar.0) {
             let name = attr_str(c, "AXTitle");
+            if attr_bool(c, "AXSelected") {
+                roots.extend(children(c));
+            }
             if let (Some(r), false) = (frame(c), name.is_empty() || name == "Apple") {
                 items.push(Item { role: "menuitem", name, rect: r, focused: false, password: false, key: keep.len().to_string() });
                 keep.push(c as usize);
@@ -300,8 +409,15 @@ pub fn observe() -> Result<View, String> {
             }
         }
     }
-    if !win.0.is_null() {
-        roots.push(unsafe { CFRetain(win.0) });
+    for c in children(app.0) {
+        if attr_str(c, "AXRole") == "AXMenu" {
+            roots.push(c);
+        } else {
+            unsafe { CFRelease(c) };
+        }
+    }
+    if let Some(top) = sheet.as_ref().or(Some(&win)).filter(|t| !t.0.is_null()) {
+        roots.insert(0, unsafe { CFRetain(top.0) });
     }
     let mut seen = 0usize;
     while let Some(el) = roots.pop() {
@@ -357,7 +473,13 @@ pub fn observe() -> Result<View, String> {
         }
         *old = keep;
     }
-    let windows: Vec<String> = windows_list().into_iter().filter(|(o, _)| *o != app_name).map(|(o, n)| if n.is_empty() { o } else { format!("{n} - {o}") }).take(12).collect();
+    let mut windows: Vec<String> = Vec::new();
+    for w in windows_list().into_iter().filter(|w| w.owner != app_name) {
+        let label = if w.name.is_empty() { w.owner } else { format!("{} - {}", w.name, w.owner) };
+        if !windows.contains(&label) && windows.len() < 12 {
+            windows.push(label);
+        }
+    }
     let (screen, origin) = desktop();
     Ok(View { title, items, windows, screen, origin, window, note: String::new() })
 }
@@ -372,14 +494,16 @@ pub fn press(it: &Item) -> bool {
         return false;
     }
     let Some(el) = element(it) else { return false };
-    let act = cfstr("AXPress");
-    unsafe { AXUIElementPerformAction(el, act.0) == 0 }
+    if frame(el) != Some(it.rect) {
+        return false;
+    }
+    let done = act_on(el, "AXPress");
+    done == 0 || done == BUSY && it.role == "menuitem"
 }
 
 pub fn insert(it: &Item, _text: &str) -> bool {
-    if let Some(el) = element(it) {
-        let k = cfstr("AXFocused");
-        unsafe { AXUIElementSetAttributeValue(el, k.0, kCFBooleanTrue) };
+    if let Some(el) = element(it).filter(|el| frame(*el) == Some(it.rect)) {
+        set_true(el, "AXFocused");
     }
     false
 }
@@ -464,6 +588,7 @@ pub fn type_text(s: &str) {
             for down in [true, false] {
                 let ev = CGEventCreateKeyboardEvent(std::ptr::null(), 0, down);
                 if !ev.is_null() {
+                    CGEventSetFlags(ev, 0);
                     CGEventKeyboardSetUnicodeString(ev, chunk.len(), chunk.as_ptr());
                 }
                 post(ev);
@@ -496,17 +621,36 @@ pub fn type_text(s: &str) {
     flush(&mut chunk);
 }
 
-pub fn adapt_keys(spec: &str) -> String {
-    let low = spec.to_lowercase().replace(' ', "");
-    if let Some(rest) = low.strip_prefix("ctrl+").or(low.strip_prefix("control+")) {
-        if rest.chars().count() == 1 && "acvxzsonwfptqyr".contains(rest) {
-            return format!("cmd+{rest}");
-        }
-        if rest.starts_with("shift+") && rest.chars().count() == 7 {
-            return format!("cmd+{rest}");
-        }
+fn adapt_step(step: &str) -> String {
+    let parts: Vec<&str> = step.split('+').filter(|p| !p.is_empty()).collect();
+    let Some((last, mods)) = parts.split_last() else { return step.to_string() };
+    let has = |n: &[&str]| mods.iter().any(|m| n.contains(m));
+    let ctrl = has(&["ctrl", "control"]);
+    let shift = has(&["shift"]);
+    let others = mods.iter().any(|m| !["ctrl", "control", "shift"].contains(m));
+    let with = |m: &str, k: &str| if shift { format!("{m}+shift+{k}") } else { format!("{m}+{k}") };
+    if others {
+        return if step == "alt+tab" { "cmd+tab".into() } else { step.to_string() };
     }
-    spec.to_string()
+    match (ctrl, *last) {
+        (true, "y") => "cmd+shift+z".into(),
+        (true, "home") => with("cmd", "up"),
+        (true, "end") => with("cmd", "down"),
+        (true, "left" | "right" | "backspace") => with("alt", last),
+        (true, "enter" | "return" | "plus" | "minus" | "=" | "-") => with("cmd", last),
+        (true, k) if k.chars().count() == 1 && k.chars().all(|c| c.is_ascii_alphanumeric()) && !(matches!(k, "h" | "m") && !shift) => with("cmd", k),
+        (false, "home") => with("cmd", "left"),
+        (false, "end") => with("cmd", "right"),
+        (false, "f5") if !shift => "cmd+r".into(),
+        _ => step.to_string(),
+    }
+}
+
+pub fn adapt_keys(spec: &str) -> String {
+    if super::in_terminal() {
+        return spec.to_string();
+    }
+    spec.to_lowercase().replace(' ', "").split(',').map(adapt_step).collect::<Vec<_>>().join(", ")
 }
 
 pub fn vk_of(name: &str) -> Option<Key> {
@@ -605,10 +749,16 @@ pub fn open(target: &str) -> Result<(), String> {
 }
 
 pub fn focus(title: &str) -> Result<String, String> {
-    let want = title.to_lowercase();
-    let (owner, name) = windows_list().into_iter().find(|(o, n)| o.to_lowercase().contains(&want) || n.to_lowercase().contains(&want)).ok_or_else(|| format!("no open window matches \"{title}\""))?;
-    std::process::Command::new("open").arg("-a").arg(&owner).status().map_err(|e| e.to_string())?;
-    Ok(if name.is_empty() { owner } else { format!("{name} - {owner}") })
+    let want = title.trim().to_lowercase();
+    let all = windows_list();
+    let named = |w: &Win| {
+        let app = Cf(unsafe { AXUIElementCreateApplication(w.pid) });
+        windows_of(app.0).iter().map(|x| attr_str(x.0, "AXTitle")).find(|t| t.to_lowercase().contains(&want) || want.contains(&t.to_lowercase()) && t.chars().count() > 3)
+    };
+    let hit = all.iter().find(|w| w.name.to_lowercase().contains(&want) || w.owner.to_lowercase() == want).map(|w| (w, w.name.clone())).or_else(|| all.iter().find_map(|w| named(w).map(|t| (w, t)))).or_else(|| all.iter().find(|w| w.owner.to_lowercase().contains(&want) || want.contains(&w.owner.to_lowercase())).map(|w| (w, String::new())));
+    let (w, name) = hit.filter(|_| !want.is_empty()).ok_or_else(|| format!("no open window matches \"{title}\""))?;
+    bring(w.pid, &name.to_lowercase());
+    Ok(if name.is_empty() { w.owner.clone() } else { format!("{name} - {}", w.owner) })
 }
 
 extern "C" fn tap(_proxy: Ref, kind: u32, ev: Ref, info: *mut c_void) -> Ref {
@@ -628,22 +778,45 @@ extern "C" fn tap(_proxy: Ref, kind: u32, ev: Ref, info: *mut c_void) -> Ref {
 }
 
 pub fn close(title: &str) -> Result<(String, bool), String> {
-    let name = if title.is_empty() { observe()?.title } else { focus(title)? };
-    std::thread::sleep(Duration::from_millis(350));
-    let keys: Vec<Key> = ["cmd", "q"].iter().filter_map(|k| vk_of(k)).collect();
-    chord(&keys);
-    std::thread::sleep(Duration::from_millis(900));
-    let open = observe().map(|v| v.title == name || v.windows.contains(&name)).unwrap_or(false);
-    Ok((name, !open))
+    if !title.is_empty() {
+        focus(title)?;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let app = front_app();
+    let owner = attr_str(app.0, "AXTitle");
+    if ours(&owner) {
+        return Err("that is LocalMaxxer itself, so it stays open".into());
+    }
+    let win = front_window(&app);
+    let name = title_of(&app, &win);
+    if win.0.is_null() {
+        return Err(format!("{owner} has no open window to close"));
+    }
+    let before = windows_of(app.0).len();
+    let button = attr(win.0, "AXCloseButton");
+    if button.0.is_null() || act_on(button.0, "AXPress") != 0 {
+        let keys: Vec<Key> = ["cmd", "w"].iter().filter_map(|k| vk_of(k)).collect();
+        chord(&keys);
+    }
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(100));
+        if windows_of(app.0).len() < before {
+            return Ok((name, true));
+        }
+    }
+    Ok((name, false))
 }
 
 pub fn start_hook() {
     std::thread::spawn(|| unsafe {
         let slot = Box::into_raw(Box::new(0usize));
-        let t = CGEventTapCreate(1, 0, 1, 1 << 10, tap, slot as *mut c_void);
-        if t.is_null() {
-            return;
-        }
+        let t = loop {
+            let t = CGEventTapCreate(1, 0, 1, 1 << 10, tap, slot as *mut c_void);
+            if !t.is_null() {
+                break t;
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        };
         *slot = t as usize;
         let src = CFMachPortCreateRunLoopSource(std::ptr::null(), t, 0);
         CFRunLoopAddSource(CFRunLoopGetCurrent(), src, kCFRunLoopCommonModes);

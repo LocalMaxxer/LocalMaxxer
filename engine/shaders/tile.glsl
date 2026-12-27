@@ -42,7 +42,25 @@ float q4k_sub(U32 w, uint row, uint cols, uint j, F32 x, uint xoff) {
 void dec8_q4k(U32 w, uint cols, uint row, uint k0, uint part, out float v[8]);
 
 void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out float v[8]) {
+#ifdef DS
+    if (kind == 16u) {
+        uint nb = cols >> 5;
+        uint b = k0 >> 5;
+        uint lane = row & 63u;
+        uint a = w.v[(((row >> 6) * nb + b) * 64u + lane) * 4u + part];
+        U32 su = U32(sc);
+        uint so = (row >> 6) * (64u + nb * 32u);
+        uint m = su.v[so + 64u + b * 32u + (lane >> 1)] >> (16u * (lane & 1u));
+        float s = uintBitsToFloat(su.v[so + lane]) * exp2(float(m & 0xFFu) * -0.0625);
+        float z = float((m >> 8) & 0xFFu) * 0.0625;
+        for (uint e = 0u; e < 4u; e++) {
+            v[e] = s * (float((a >> (8u * e)) & 15u) - z);
+            v[e + 4u] = s * (float((a >> (8u * e + 4u)) & 15u) - z);
+        }
+    } else if (kind == 0u) {
+#else
     if (kind == 0u) {
+#endif
         uint base = row * (cols >> 2) + (k0 >> 2) + part * 2u;
         float d = sc.v[row * (cols >> 5) + (k0 >> 5)];
         uint a = w.v[base];
@@ -111,6 +129,9 @@ const uint G2S = 1536u;
 const uint G3XXS = 3584u;
 const uint G3S = 3840u;
 const uint GKV = 4352u;
+#ifdef DS
+const uint G1S = 4356u;
+#endif
 
 uint rb(U32 w, uint o) {
     return (w.v[o >> 2] >> (8u * (o & 3u))) & 0xFFu;
@@ -275,11 +296,29 @@ uint ks(uint v) {
 }
 
 uint iq_bsz(uint kind) {
+#ifdef DS
+    return kind == 15u ? 50u : kind == 4u ? 66u : kind == 5u ? 74u : kind == 6u ? 82u : kind == 7u ? 98u : kind == 8u ? 110u : 136u;
+}
+
+uint g1s(U32 grid, uint i) {
+    return (grid.v[G1S + (i >> 1)] >> (16u * (i & 1u))) & 0xFFFFu;
+#else
     return kind == 4u ? 66u : kind == 5u ? 74u : kind == 6u ? 82u : kind == 7u ? 98u : kind == 8u ? 110u : 136u;
+#endif
 }
 
 void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) {
     float d = unpackHalf2x16(rh(w, blk)).x;
+#ifdef DS
+    if (kind == 15u) {
+        uint h = rh(w, blk + 34u + 2u * ib);
+        uint g = g1s(grid, rb(w, blk + 2u + 4u * ib + l) | (((h >> (3u * l)) & 7u) << 8));
+        float dl = d * float(2u * ((h >> 12) & 7u) + 1u);
+        float sh = (h & 0x8000u) != 0u ? -1.125 : -0.875;
+        for (uint e = 0u; e < 8u; e++) v[e] = dl * (float((g >> (2u * e)) & 3u) + sh);
+        return;
+    }
+#endif
     uint lo;
     uint hi;
     uint s;
@@ -365,7 +404,11 @@ void dec8x(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         }
         return;
     }
+#ifdef DS
+    if (kind >= 10u && kind != 15u) {
+#else
     if (kind >= 10u) {
+#endif
         uint jj = k0 >> 5;
         uint kb = kq_blk(kind, row, cols, jj);
         for (uint e = 0u; e < 8u; e++) v[e] = kq_val(kind, w, kb, jj & 7u, part * 8u + e);
@@ -493,6 +536,18 @@ float xsub(uint kind, U32 w, U32 grid, uint row, uint cols, uint j, F32 x, uint 
         }
         return tot;
     }
+#ifdef DS
+    if (kind == 15u) {
+        uint bk = row * ((cols >> 8) * 50u) + (j >> 3) * 50u;
+        float s = 0.0;
+        float v[8];
+        for (uint part = 0u; part < 4u; part++) {
+            iq8(kind, w, grid, bk, j & 7u, part, v);
+            for (uint e = 0u; e < 8u; e++) s += v[e] * x.v[xoff + j * 32u + part * 8u + e];
+        }
+        return s;
+    }
+#endif
     if (kind >= 10u) {
         uint kb = kq_blk(kind, row, cols, j);
         float s = 0.0;

@@ -32,6 +32,7 @@ void main() {
     U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
     uint ps = p.tab.v[tb + 6u];
     uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, 8u);
+    if (pc == 0u) return;
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;
     float acc[8];
@@ -60,6 +61,11 @@ void main() {
         float s = 0.0;
         for (uint i = 0u; i < 16u; i++) s += red[(lr * 8u + t) * 16u + i];
         uint pi = ps + t;
+#ifdef DS
+        if (p.oai == 1u) s += p.eb.v[bb + r];
+        p.o.v[pi * p.rows + r] = p.pw.v[pi] * s;
+#else
         p.o.v[pi * p.rows + r] = p.pw.v[pi] * (s + (p.oai == 1u ? p.eb.v[bb + r] : 0.0));
+#endif
     }
 }

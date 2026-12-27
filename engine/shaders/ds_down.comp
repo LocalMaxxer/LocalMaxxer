@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U32 cells;
+    V4 po;
+    V4 pl;
+    V4 y;
+    V4 h;
+    V4 m;
+    V4 way;
+    U32 lane;
+    V4 lo;
+    uint last;
+    uint layer;
+} p;
+
+const uint M = 6u;
+const uint W = 40u * M;
+const uint C = 8u * W;
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint i = gl_GlobalInvocationID.x;
+    uint hb = t * 5120u + i;
+    U32 o = U32(p.way);
+    uint got = o.v[C + 1u];
+    uvec2 lane = uvec2(p.lane.v[23], p.lane.v[87]);
+    if (p.last != 0u && got == 0u && lane.x + lane.y == 0u) return;
+    vec4 r[4];
+    [[unroll]] for (uint k = 0u; k < 4u; k++) r[k] = p.h.v[hb + k * 1280u];
+    vec4 own = vec4(0.0);
+    for (uint c = 0u; c < got; c++) {
+        if ((o.v[C + 6u + 3u * c] >> t & 1u) == 0u) continue;
+        uint at = o.v[C + 4u + 3u * c] + 16u + t * 2560u + 2u * i;
+        vec4 f = vec4(unpackHalf2x16(p.cells.v[at]), unpackHalf2x16(p.cells.v[at + 1u]));
+        if (p.last == 0u && o.v[C + 5u + 3u * c] == p.layer) {
+            own += f;
+        } else {
+            vec4 w = p.way.v[W + o.v[C + 5u + 3u * c] * M + t];
+            [[unroll]] for (uint k = 0u; k < 4u; k++) r[k] += w[k] * f;
+        }
+    }
+    [[unroll]] for (uint c = 0u; c < 2u; c++) {
+        if (lane[c] == 0u || (p.lane.v[49u + 64u * c] >> t & 1u) == 0u) continue;
+        vec4 f = p.lo.v[(c * M + t) * 1280u + i];
+        if (p.last == 0u && p.lane.v[48u + 64u * c] == p.layer) {
+            own += f;
+            continue;
+        }
+        vec4 w = p.way.v[W + p.lane.v[48u + 64u * c] * M + t];
+        [[unroll]] for (uint k = 0u; k < 4u; k++) r[k] += w[k] * f;
+    }
+    if (p.last != 0u) {
+        [[unroll]] for (uint k = 0u; k < 4u; k++) p.h.v[hb + k * 1280u] = r[k];
+        return;
+    }
+    uint at = t * 1280u + i;
+    vec4 y = p.y.v[at] + p.po.v[at] + p.pl.v[at] + own;
+    uint mb = t * 6u;
+    vec4 w = p.m.v[mb + 1u];
+    vec4 c0 = p.m.v[mb + 2u];
+    vec4 c1 = p.m.v[mb + 3u];
+    vec4 c2 = p.m.v[mb + 4u];
+    vec4 c3 = p.m.v[mb + 5u];
+    [[unroll]] for (uint k = 0u; k < 4u; k++) p.h.v[hb + k * 1280u] = w[k] * y + c0[k] * r[0] + c1[k] * r[1] + c2[k] * r[2] + c3[k] * r[3];
+}

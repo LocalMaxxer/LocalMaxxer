@@ -1,0 +1,102 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+#include "tile.glsl"
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 sc;
+    F32 x;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n_tok;
+    uint x_stride;
+    uint y_stride;
+    uint kind;
+    uint accumulate;
+    float alpha;
+} p;
+
+shared vec4 ws[512];
+shared vec4 xs[512];
+shared vec4 red[1024];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 64u;
+    uint t0 = gl_WorkGroupID.y * 64u;
+    uint nt = min(p.n_tok - t0, 64u);
+    uint lr = tid >> 2;
+    uint part = tid & 3u;
+    uint lg = lr >> 2;
+    uint lc = lr & 3u;
+    uint ng = nt > 32u ? 16u : nt > 16u ? 8u : nt > 8u ? 4u : nt > 4u ? 2u : 1u;
+    uint reps = 16u / ng;
+    uint tr = tid & 15u;
+    uint tt = (tid >> 4) % ng;
+    uint seg = (tid >> 4) / ng;
+    uint span = 32u / reps;
+    uint wrow = r0 + lr;
+    bool has_w = wrow < p.rows;
+    bool has_x = lr < nt;
+    bool live = tt * 4u < nt && r0 + tr * 4u < p.rows;
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+    vec4 a2 = vec4(0.0);
+    vec4 a3 = vec4(0.0);
+    float v[8];
+    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+        if (has_w) {
+            dec8(p.w, p.sc, p.kind, p.cols, wrow, k0, part, v);
+        } else {
+            for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
+        }
+        for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 16u + lg][lc] = v[e];
+        uint xb = (t0 + lr) * p.x_stride + k0 + part * 8u;
+        for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 16u + lg][lc] = has_x ? p.x.v[xb + e] : 0.0;
+        barrier();
+        if (live) {
+            for (uint k = seg * span; k < (seg + 1u) * span; k++) {
+                vec4 a = ws[k * 16u + tr];
+                vec4 b = xs[k * 16u + tt];
+                a0 += a * b.x;
+                a1 += a * b.y;
+                a2 += a * b.z;
+                a3 += a * b.w;
+            }
+        }
+        barrier();
+    }
+    if (reps > 1u) {
+        red[tid * 4u] = a0;
+        red[tid * 4u + 1u] = a1;
+        red[tid * 4u + 2u] = a2;
+        red[tid * 4u + 3u] = a3;
+        barrier();
+        if (seg > 0u) return;
+        for (uint s = 1u; s < reps; s++) {
+            uint o = (tid + s * ng * 16u) * 4u;
+            a0 += red[o];
+            a1 += red[o + 1u];
+            a2 += red[o + 2u];
+            a3 += red[o + 3u];
+        }
+    }
+    if (!live) return;
+    mat4 acc = mat4(a0, a1, a2, a3);
+    for (uint j = 0u; j < 4u; j++) {
+        uint tok = tt * 4u + j;
+        if (tok >= nt) break;
+        for (uint i = 0u; i < 4u; i++) {
+            uint row = r0 + tr * 4u + i;
+            if (row >= p.rows) break;
+            uint idx = (t0 + tok) * p.y_stride + row;
+            float prev = p.accumulate != 0u ? p.y.v[idx] : 0.0;
+            p.y.v[idx] = prev + p.alpha * acc[j][i];
+        }
+    }
+}

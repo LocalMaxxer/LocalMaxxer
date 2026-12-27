@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint RANKS = 2u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U32 tab;
+    U32 sins;
+    V4 x;
+    F32 o;
+    uint row;
+    float puff;
+} p;
+
+shared vec4 red[64];
+
+void main() {
+    uint k = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint at = t * p.row + 56u + 2u * k;
+    uint key = p.tab.v[at];
+    if (key == 0xFFFFFFFFu) return;
+    uint rec = key * 11536u;
+    vec4 a = vec4(0.0);
+    for (uint j = gl_LocalInvocationID.x; j < 1280u; j += 64u) {
+        vec4 x = p.x.v[t * 1280u + j];
+        [[unroll]] for (uint r = 0u; r < RANKS; r++) a[r] += dot(unpackSnorm4x8(p.sins.v[rec + 16u + (1u + r) * 1280u + j]), x);
+    }
+    a = subgroupAdd(a);
+    if (subgroupElect()) red[gl_SubgroupID] = a;
+    barrier();
+    if (gl_LocalInvocationID.x != 0u) return;
+    a = vec4(0.0);
+    for (uint i = 0u; i < gl_NumSubgroups; i++) a += red[i];
+    float w = uintBitsToFloat(p.tab.v[at + 1u]) * p.puff * 127.0;
+    uint o = (t * 6u + k) * 5u;
+    p.o.v[o] = w * uintBitsToFloat(p.sins.v[rec]);
+    for (uint r = 0u; r < RANKS; r++) {
+        float s = uintBitsToFloat(p.sins.v[rec + 1u + r]);
+        p.o.v[o + 1u + r] = s == 0.0 ? 0.0 : w * (a[r] * 127.0 * s + uintBitsToFloat(p.sins.v[rec + 9u + r])) * uintBitsToFloat(p.sins.v[rec + 5u + r]);
+    }
+}

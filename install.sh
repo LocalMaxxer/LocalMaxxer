@@ -114,7 +114,10 @@ install_linux() {
     pkill -9 -f "$dir/" 2>/dev/null || true
   fi
   mkdir -p "$(dirname "$dir")"
-  rm -rf "$dir.old"
+  if [ -e "$dir.old" ]; then
+    [ -x "$dir.old/localmaxxer" ] || [ -z "${LMX_INSTALL_DIR:-}" ] || die "$dir.old is not a LocalMaxxer folder. Move it away, then try again."
+    rm -rf "$dir.old"
+  fi
   if [ -e "$dir" ]; then mv "$dir" "$dir.old"; fi
   mv "$tmp/x/LocalMaxxer" "$dir"
   rm -rf "$dir.old"
@@ -188,6 +191,56 @@ EOF
   fi
 }
 
+install_macos() {
+  [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] || die "LocalMaxxer needs a Mac with Apple Silicon (M1 or newer). Intel Macs are not supported."
+  [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 13 ] || die "LocalMaxxer needs macOS 13 or newer. Update macOS, then try again."
+  say "Detected a Mac with Apple Silicon."
+  tmp="$(mktemp -d)"
+  trap 'hdiutil detach -quiet "$tmp/vol" 2>/dev/null; rm -rf "$tmp"' EXIT
+  trap 'exit 130' INT TERM
+  asset=LocalMaxxer-macos-arm64.dmg
+  pkg="$tmp/$asset"
+  if [ -n "${LMX_DMG:-}" ]; then
+    [ -f "$LMX_DMG" ] || die "$LMX_DMG does not exist."
+    cp "$LMX_DMG" "$pkg"
+    if [ -f "$LMX_DMG.sha256" ]; then cp "$LMX_DMG.sha256" "$tmp/sum"; fi
+  else
+    say "Downloading the latest release..."
+    fetch "$BASE/$asset" "$pkg" || die "Could not download LocalMaxxer. Check your connection, then try again."
+    fetch "$BASE/$asset.sha256" "$tmp/sum" || die "Could not download the checksum. Nothing was installed."
+  fi
+  if [ -f "$tmp/sum" ]; then
+    [ "$(sha256_of "$pkg")" = "$(cut -d' ' -f1 "$tmp/sum")" ] || die "The download does not match its SHA-256 checksum. Nothing was installed."
+    say "Checksum verified."
+  fi
+  mkdir -p "$tmp/vol"
+  hdiutil attach -quiet -nobrowse -readonly -mountpoint "$tmp/vol" "$pkg" || die "The download could not be opened."
+  ours() { [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null)" = org.localmaxxer.app ]; }
+  ours "$tmp/vol/LocalMaxxer.app" || die "The download does not look like LocalMaxxer."
+  dest="${LMX_INSTALL_DIR:-/Applications/LocalMaxxer.app}"
+  if [ -z "${LMX_INSTALL_DIR:-}" ] && [ ! -w /Applications ]; then dest="$HOME/Applications/LocalMaxxer.app"; fi
+  mkdir -p "$(dirname "$dest")"
+  if [ -e "$dest" ] && ! ours "$dest"; then die "$dest already exists and is not LocalMaxxer. Move it away, then try again."; fi
+  say "Installing..."
+  ditto "$tmp/vol/LocalMaxxer.app" "$tmp/LocalMaxxer.app"
+  if pgrep -f "$dest/Contents/" >/dev/null 2>&1; then
+    say "Closing the running LocalMaxxer..."
+    pkill -f "$dest/Contents/" 2>/dev/null || true
+    sleep 2
+    pkill -9 -f "$dest/Contents/" 2>/dev/null || true
+  fi
+  if [ -e "$dest" ]; then mv "$dest" "$tmp/old.app"; fi
+  mv "$tmp/LocalMaxxer.app" "$dest" || { [ -e "$tmp/old.app" ] && mv "$tmp/old.app" "$dest"; die "Could not write to $(dirname "$dest")."; }
+  echo
+  printf '  \033[32mInstalled to %s\033[0m\n' "$dest"
+  say "Uninstall any time with: bash \"$dest/Contents/Resources/uninstall.sh\""
+  echo
+  if [ -z "${LMX_NO_LAUNCH:-}" ]; then
+    say "Opening LocalMaxxer..."
+    open "$dest" || true
+  fi
+}
+
 printf '\n  \033[33mLocalMaxxer\033[0m  fast local AI for 8 GB GPUs\n\n'
 
 os="$(uname -s)"
@@ -195,8 +248,9 @@ arch="$(uname -m)"
 case "$arch" in x86_64|amd64) arch=x64 ;; aarch64|arm64) arch=arm64 ;; esac
 case "$os" in
   Linux) ;;
-  Darwin) die "There is no Mac installer yet. The only way to run LocalMaxxer on a Mac is to build it from source:
-  https://github.com/$REPO#build-on-macos" ;;
+  Darwin)
+    install_macos
+    exit 0 ;;
   *) die "This installer is for Linux. On Windows, run this in PowerShell:
     irm https://raw.githubusercontent.com/$REPO/main/install.ps1 | iex" ;;
 esac

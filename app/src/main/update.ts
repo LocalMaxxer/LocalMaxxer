@@ -17,7 +17,7 @@ export interface UpdateInfo {
 
 const SETUP = 'LocalMaxxer-Win64-Setup.exe';
 
-const ASSET: Record<string, string> = { win32: 'LocalMaxxer-windows-x64.zip', darwin: `LocalMaxxer-macos-${process.arch}.zip`, linux: `LocalMaxxer-linux-${process.arch}.tar.gz` };
+const ASSET: Record<string, string> = { win32: 'LocalMaxxer-windows-x64.zip', linux: `LocalMaxxer-linux-${process.arch}.run`, darwin: `LocalMaxxer-macos-${process.arch}.dmg` };
 
 function pkg(): { version: string; updateRepo?: string } {
   try {
@@ -26,6 +26,8 @@ function pkg(): { version: string; updateRepo?: string } {
     return { version: app.getVersion() };
   }
 }
+
+export const version = (): string => pkg().version;
 
 function newer(a: string, b: string): boolean {
   const p = (v: string) => v.replace(/^v/i, '').split(/[.-]/).map((x) => parseInt(x, 10) || 0);
@@ -38,7 +40,32 @@ function newer(a: string, b: string): boolean {
 
 function installRoot(): string | null {
   if (!app.isPackaged) return null;
+  if (process.platform === 'darwin') return path.resolve(process.execPath, '..', '..', '..');
   return path.dirname(process.execPath);
+}
+
+function canInstall(): boolean {
+  const root = installRoot();
+  if (!root) return false;
+  if (process.platform === 'win32') return true;
+  if (process.platform === 'darwin') {
+    if (!root.endsWith('.app') || root.startsWith('/Volumes/') || root.includes('/AppTranslocation/')) return false;
+    try {
+      fs.accessSync(root, fs.constants.W_OK);
+      fs.accessSync(path.dirname(root), fs.constants.W_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (process.platform !== 'linux' || path.basename(process.execPath) !== 'localmaxxer') return false;
+  try {
+    fs.accessSync(root, fs.constants.W_OK);
+    fs.accessSync(path.dirname(root), fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function viaSetup(): boolean {
@@ -50,10 +77,10 @@ export async function checkUpdate(): Promise<UpdateInfo> {
   const p = pkg();
   const current = p.version;
   const repo = p.updateRepo ?? '';
-  const base: UpdateInfo = { current, latest: null, newer: false, notes: '', asset: null, configured: /^[\w.-]+\/[\w.-]+$/.test(repo) && !repo.startsWith('OWNER/'), installable: !!installRoot() && process.platform === 'win32' };
+  const base: UpdateInfo = { current, latest: null, newer: false, notes: '', asset: null, configured: /^[\w.-]+\/[\w.-]+$/.test(repo) && !repo.startsWith('OWNER/'), installable: canInstall() };
   if (!base.configured) return { ...base, error: 'The update source is not set up yet.' };
   try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'LocalMaxxer-updater' } });
+    const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'LocalMaxxer-updater' }, signal: AbortSignal.timeout(8000) });
     if (res.status === 404) return { ...base, error: 'No releases published yet.' };
     if (!res.ok) return { ...base, error: `GitHub answered ${res.status}.` };
     const j = (await res.json()) as { tag_name: string; body?: string; assets?: { name: string; browser_download_url: string; size: number }[] };
@@ -67,7 +94,7 @@ export async function checkUpdate(): Promise<UpdateInfo> {
 
 export async function installUpdate(info: UpdateInfo, progress: (done: number, total: number) => void): Promise<string | null> {
   const root = installRoot();
-  if (!root || process.platform !== 'win32') return 'Updates install automatically only on installed Windows copies. Run the install command again to update.';
+  if (!root || !canInstall()) return 'This copy cannot update itself. Run the installer again.';
   if (!info.asset || !info.newer) return 'Nothing to install.';
   const host = new URL(info.asset.url).hostname;
   if (host !== 'github.com' && !host.endsWith('.githubusercontent.com')) return 'The update did not come from GitHub.';
@@ -90,6 +117,34 @@ export async function installUpdate(info: UpdateInfo, progress: (done: number, t
   if (info.asset.name === SETUP) {
     const setup = spawn(zip, ['/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/UPDATE=1', `/DIR=${root}`], { detached: true, stdio: 'ignore' });
     setup.unref();
+    setTimeout(() => app.quit(), 400);
+    return null;
+  }
+  if (process.platform === 'linux') {
+    const own = path.join(os.homedir(), '.local', 'bin', 'localmaxxer');
+    const start = fs.existsSync(own) ? own : process.execPath;
+    const up = spawn('sh', ['-c', 'sh "$1" >"$3" 2>&1 || exec "$2"', 'localmaxxer-update', zip, start, path.join(dir, 'update.log')], { detached: true, stdio: 'ignore', cwd: os.homedir(), env: { ...process.env, LMX_INSTALL_DIR: root, LMX_NO_SUDO: '1' } });
+    up.unref();
+    setTimeout(() => app.quit(), 400);
+    return null;
+  }
+  if (process.platform === 'darwin') {
+    const steps = [
+      'app="$1"; dmg="$2"; work="$3"; vol="$work/vol"',
+      'for i in $(seq 1 100); do kill -0 "$4" 2>/dev/null || break; sleep 0.3; done',
+      'put() {',
+      '  mkdir -p "$vol" && hdiutil attach -quiet -nobrowse -readonly -mountpoint "$vol" "$dmg" || return 1',
+      '  new="$vol/LocalMaxxer.app"',
+      '  [ "$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$new/Contents/Info.plist")" = org.localmaxxer.app ] && codesign --verify --deep --strict "$new" || return 1',
+      '  ditto "$new" "$work/LocalMaxxer.app" || return 1',
+      '  mv "$app" "$work/old.app" || return 1',
+      '  mv "$work/LocalMaxxer.app" "$app" || { mv "$work/old.app" "$app"; return 1; }',
+      '}',
+      'put; hdiutil detach -quiet "$vol" 2>/dev/null',
+      'open "$app"; rm -rf "$work"',
+    ].join('\n');
+    const up = spawn('/bin/sh', ['-c', steps, 'localmaxxer-update', root, zip, dir, String(process.pid)], { detached: true, stdio: 'ignore', cwd: os.homedir() });
+    up.unref();
     setTimeout(() => app.quit(), 400);
     return null;
   }

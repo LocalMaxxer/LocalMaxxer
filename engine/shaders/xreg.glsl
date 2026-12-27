@@ -189,6 +189,22 @@ float dot8s_r(uint lo, uint hi, uint s, float xr[32], uint xo) {
 float iq_dot32_r(uint kind, U32 w, U32 grid, uint blk, uint ib, float xr[32]) {
     float d = unpackHalf2x16(rh(w, blk)).x;
     float sum = 0.0;
+#ifdef DS
+    if (kind == 15u) {
+        uint h = rh(w, blk + 34u + 2u * ib);
+        uint q = rw(w, blk + 2u + 4u * ib);
+        float xs = 0.0;
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
+            uint g = g1s(grid, ((q >> (8u * l)) & 255u) | (((h >> (3u * l)) & 7u) << 8));
+            [[unroll]] for (uint e = 0u; e < 8u; e++) {
+                float xv = xr[8u * l + e];
+                sum += float((g >> (2u * e)) & 3u) * xv;
+                xs += xv;
+            }
+        }
+        return d * float(2u * ((h >> 12) & 7u) + 1u) * (sum + ((h & 0x8000u) != 0u ? -1.125 : -0.875) * xs);
+    }
+#endif
     if (kind == 4u) {
         uint q = blk + 2u + 8u * ib;
         uint idx = rw(w, q);

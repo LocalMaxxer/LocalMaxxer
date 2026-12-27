@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 sc;
+    U32 sel;
+    uint pos0;
+    uint nsel;
+    uint stride;
+    uint ratio;
+} p;
+
+shared uint hist[256];
+shared uint prefix;
+shared uint mask;
+shared uint want;
+shared uint ngt;
+shared uint neq;
+
+uint ord(float x) {
+    uint u = floatBitsToUint(x);
+    return (u & 0x80000000u) != 0u ? ~u : u | 0x80000000u;
+}
+
+void main() {
+    uint tk = gl_WorkGroupID.x;
+    uint pos = p.pos0 + tk;
+    uint cb = (pos + 1u) / p.ratio;
+    if (cb <= p.nsel) return;
+    uint lid = gl_LocalInvocationID.x;
+    uint base = tk * p.stride;
+    if (lid == 0u) {
+        prefix = 0u;
+        mask = 0u;
+        want = p.nsel;
+        ngt = 0u;
+        neq = 0u;
+    }
+    for (uint pass = 0u; pass < 4u; pass++) {
+        uint shift = 24u - 8u * pass;
+        hist[lid] = 0u;
+        barrier();
+        uint pf = prefix;
+        uint mk = mask;
+        for (uint b = lid; b < cb; b += 256u) {
+            uint u = ord(p.sc.v[base + b]);
+            if ((u & mk) == pf) atomicAdd(hist[(u >> shift) & 255u], 1u);
+        }
+        barrier();
+        if (lid == 0u) {
+            uint cum = 0u;
+            uint w = want;
+            for (int bin = 255; bin >= 0; bin--) {
+                uint c = hist[bin];
+                if (cum + c >= w) {
+                    want = w - cum;
+                    prefix = pf | (uint(bin) << shift);
+                    mask = mk | (255u << shift);
+                    break;
+                }
+                cum += c;
+            }
+        }
+        barrier();
+    }
+    uint thr = prefix;
+    uint keep_eq = want;
+    uint gt_total = p.nsel - keep_eq;
+    for (uint b = lid; b < cb; b += 256u) {
+        uint u = ord(p.sc.v[base + b]);
+        if (u > thr) {
+            uint k = atomicAdd(ngt, 1u);
+            p.sel.v[tk * p.nsel + k] = b;
+        } else if (u == thr) {
+            uint e = atomicAdd(neq, 1u);
+            if (e < keep_eq) p.sel.v[tk * p.nsel + gt_total + e] = b;
+        }
+    }
+}

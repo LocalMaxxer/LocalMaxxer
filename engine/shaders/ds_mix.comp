@@ -1,0 +1,95 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 h;
+    V4 m;
+    F32 scale;
+    V4 base;
+    V4 o;
+} p;
+
+shared float red[64];
+
+float wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (subgroupElect()) red[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) t += red[i];
+    barrier();
+    return t;
+}
+
+float sg(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+float mm(uint t, uint i) {
+    return dot(p.m.v[t * 24u + i], vec4(1.0));
+}
+
+vec4 four(uint t, uint i) {
+    return vec4(mm(t, 4u * i), mm(t, 4u * i + 1u), mm(t, 4u * i + 2u), mm(t, 4u * i + 3u));
+}
+
+vec4 soft(vec4 v) {
+    v = exp(v - max(max(v.x, v.y), max(v.z, v.w)));
+    return v / dot(v, vec4(1.0)) + 1e-6;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint hb = t * 5120u + gl_LocalInvocationID.x;
+    float s = 0.0;
+    [[unroll]] for (uint i = 0u; i < 20u; i++) {
+        vec4 v = p.h.v[hb + i * 256u];
+        s += dot(v, v);
+    }
+    float r = inversesqrt(wg_sum(s) / 20480.0 + 1e-20);
+    if (gl_LocalInvocationID.x != 0u) return;
+    const float e = 1e-6;
+    uint mb = t * 6u;
+    float s0 = p.scale.v[0] * r;
+    float s1 = p.scale.v[1] * r;
+    float s2 = p.scale.v[2] * r;
+    vec4 a0 = four(t, 0u);
+    vec4 a1 = four(t, 1u);
+    vec4 b0 = p.base.v[0];
+    vec4 b1 = p.base.v[1];
+    vec4 c0 = soft(four(t, 2u) * s2 + p.base.v[2]);
+    vec4 c1 = soft(four(t, 3u) * s2 + p.base.v[3]);
+    vec4 c2 = soft(four(t, 4u) * s2 + p.base.v[4]);
+    vec4 c3 = soft(four(t, 5u) * s2 + p.base.v[5]);
+    vec4 z = 1.0 / (c0 + c1 + c2 + c3 + e);
+    c0 *= z;
+    c1 *= z;
+    c2 *= z;
+    c3 *= z;
+    [[dont_unroll]] for (uint it = 1u; it < 20u; it++) {
+        vec4 r4 = 1.0 / (vec4(dot(c0, vec4(1.0)), dot(c1, vec4(1.0)), dot(c2, vec4(1.0)), dot(c3, vec4(1.0))) + e);
+        c0 *= r4.x;
+        c1 *= r4.y;
+        c2 *= r4.z;
+        c3 *= r4.w;
+        z = 1.0 / (c0 + c1 + c2 + c3 + e);
+        c0 *= z;
+        c1 *= z;
+        c2 *= z;
+        c3 *= z;
+    }
+    vec4 u = 1.0 / (1.0 + exp(-(a0 * s0 + b0))) + e;
+    vec4 w = 2.0 / (1.0 + exp(-(a1 * s1 + b1)));
+    p.o.v[mb] = u;
+    p.o.v[mb + 1u] = w;
+    p.o.v[mb + 2u] = c0;
+    p.o.v[mb + 3u] = c1;
+    p.o.v[mb + 4u] = c2;
+    p.o.v[mb + 5u] = c3;
+}

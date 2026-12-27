@@ -1,0 +1,76 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+#include "fast.glsl"
+
+layout(push_constant) uniform P {
+    U128 win;
+    U128 ckv;
+    U128 q;
+    F32 rope;
+    F32 sc;
+    uint top;
+    uint nw;
+    uint nk;
+    uint ring;
+    uint stride;
+    uint nq;
+    uint pick;
+    U32 sel;
+} p;
+
+#include "keys.glsl"
+
+shared uint qs[32u * 16u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 32u;
+    uint q0 = gl_WorkGroupID.y * 32u;
+    uint lr = (tid & 7u) * 4u;
+    uint lq = (tid >> 3) * 4u;
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+    vec4 a2 = vec4(0.0);
+    vec4 a3 = vec4(0.0);
+    for (uint c0 = 0u; c0 < 512u; c0 += 32u) {
+        barrier();
+        load_keys(r0, c0);
+        {
+            uint i0 = tid * 8u;
+            uint r = i0 >> 4;
+            uint row = q0 + r;
+            [[unroll]] for (uint j = 0u; j < 2u; j++) {
+                uint c = (i0 & 15u) + 4u * j;
+                uvec4 v = row < p.nq ? p.q.v[row * 64u + ((c0 >> 1) + c >> 2)] : uvec4(0u);
+                [[unroll]] for (uint e = 0u; e < 4u; e++) qs[(c + e) * 32u + r] = v[e];
+            }
+        }
+        barrier();
+        [[unroll]] for (uint c = 0u; c < 16u; c++) {
+            uint kb = c * 32u + lr;
+            uint qb = c * 32u + lq;
+            vec2 k0 = unpackHalf2x16(ks[kb]);
+            vec2 k1 = unpackHalf2x16(ks[kb + 1u]);
+            vec2 k2 = unpackHalf2x16(ks[kb + 2u]);
+            vec2 k3 = unpackHalf2x16(ks[kb + 3u]);
+            vec4 kx = vec4(k0.x, k1.x, k2.x, k3.x);
+            vec4 ky = vec4(k0.y, k1.y, k2.y, k3.y);
+            vec2 v0 = unpackHalf2x16(qs[qb]);
+            vec2 v1 = unpackHalf2x16(qs[qb + 1u]);
+            vec2 v2 = unpackHalf2x16(qs[qb + 2u]);
+            vec2 v3 = unpackHalf2x16(qs[qb + 3u]);
+            a0 += kx * v0.x + ky * v0.y;
+            a1 += kx * v1.x + ky * v1.y;
+            a2 += kx * v2.x + ky * v2.y;
+            a3 += kx * v3.x + ky * v3.y;
+        }
+    }
+    vec4 acc[4] = vec4[4](a0, a1, a2, a3);
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        uint row = q0 + lq + j;
+        if (row < p.nq) {
+            [[unroll]] for (uint i = 0u; i < 4u; i++) p.sc.v[row * p.stride + r0 + lr + i] = acc[j][i];
+        }
+    }
+}

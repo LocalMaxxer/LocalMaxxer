@@ -1,0 +1,49 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+layout(push_constant) uniform P {
+    U32 win;
+    U32 ckv;
+    U32 sel;
+    F32 k;
+    F32 kt;
+    uint pos0;
+    uint ring;
+    uint ratio;
+    uint cap;
+    uint pick;
+    uint from;
+} p;
+
+void main() {
+    uint t = gl_WorkGroupID.y;
+    uint i = gl_WorkGroupID.x;
+    uint pos = p.pos0 + t;
+    uint nw = min(pos + 1u - p.from, 128u);
+    uint nc = p.ratio == 0u ? 0u : min((pos + 1u) / p.ratio, p.cap);
+    uint nk = nw + nc;
+    uint pad = (nk + 31u) & ~31u;
+    if (i >= pad) return;
+    uint j = gl_LocalInvocationID.x;
+    vec2 v = vec2(0.0);
+    if (i < nw) {
+        v = unpackHalf2x16(p.win.v[((pos - i) % p.ring) * 256u + j]);
+    } else if (i < nk) {
+        uint c = i - nw;
+        if (p.pick != 0u && (pos + 1u) / p.ratio > p.cap) c = p.sel.v[t * p.cap + c];
+        v = unpackHalf2x16(p.ckv.v[c * 256u + j]);
+    }
+    uint kb = t * 327680u;
+    p.k.v[kb + i * 512u + 2u * j] = v.x;
+    p.k.v[kb + i * 512u + 2u * j + 1u] = v.y;
+    p.kt.v[kb + (2u * j) * pad + i] = v.x;
+    p.kt.v[kb + (2u * j + 1u) * pad + i] = v.y;
+}

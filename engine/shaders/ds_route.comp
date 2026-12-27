@@ -1,0 +1,211 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
+
+layout(push_constant) uniform P {
+    F32 lg;
+    F32 x;
+    F32 ma;
+    F32 mf;
+    F32 bias;
+    U32 slot_of;
+    U32 slot_at;
+    U32 tab;
+    Mail mail;
+    F32 first;
+    uint layer;
+    uint off_up;
+    uint off_down;
+    uint seq;
+    uint tab_row;
+    uint mail_row;
+    uint near;
+    uint plan;
+    float lean;
+    float lean_gpu;
+    float hold;
+    float loud;
+} p;
+
+const uint NE = 384u;
+const uint K = 6u;
+const uint H = 5120u;
+
+#define PROT (p.plan & 255u)
+
+shared float s[NE];
+shared float r[NE];
+shared float g[NE];
+shared uint nb[12];
+shared vec3 al[128];
+shared vec2 rd[128];
+shared uint win;
+shared uint bi[6];
+
+vec2 peak(vec2 v) {
+    v = subgroupMax(v);
+    if (subgroupElect()) rd[gl_SubgroupID] = v;
+    barrier();
+    v = vec2(-3.0e38);
+    for (uint i = 0u; i < gl_NumSubgroups; i++) v = max(v, rd[i]);
+    barrier();
+    return v;
+}
+
+uint first_of(float v, uint id) {
+    if (gl_LocalInvocationID.x == 0u) win = 0xFFFFFFFFu;
+    float m = peak(vec2(v)).x;
+    if (v == m) atomicMin(win, id);
+    barrier();
+    uint w = win;
+    barrier();
+    return w;
+}
+
+void main() {
+    uint tk = gl_WorkGroupID.x;
+    uint t = gl_LocalInvocationID.x;
+    uint mb = tk * p.mail_row;
+    uint tb0 = tk * p.tab_row;
+    uint lb = p.layer * NE;
+    if (t < 12u) nb[t] = p.mail.v[p.near + t];
+    barrier();
+    for (uint i = t; i < NE; i += 128u) {
+        g[i] = p.slot_of.v[lb + i] != 0xFFFFFFFFu ? p.lean_gpu : ((nb[i >> 5] >> (i & 31u)) & 1u) != 0u ? p.lean : 0.0;
+        float v = p.lg.v[tk * NE + i];
+        s[i] = sqrt(v > 20.0 ? v : (v < -8.0 ? exp(v) : log(1.0 + exp(v))));
+        r[i] = s[i] + p.bias.v[p.layer * NE + i];
+    }
+    vec3 a = vec3(0.0);
+    if (PROT < K) for (uint i = t; i < H; i += 128u) {
+        float v = p.x.v[tk * H + i];
+        float f = p.first.v[p.layer * H + i];
+        a += vec3(v * f, v * v, f * f);
+    }
+    if (t < 24u) {
+        p.mail.v[mb + 16u + t] = floatBitsToUint(p.ma.v[tk * 24u + t]);
+        p.mail.v[mb + 40u + t] = floatBitsToUint(p.mf.v[tk * 24u + t]);
+    }
+    a = subgroupAdd(a);
+    if (subgroupElect()) al[gl_SubgroupID] = a;
+    memoryBarrierBuffer();
+    barrier();
+    float lv[3];
+    vec2 ends = vec2(-3.0e38);
+    for (uint j = 0u; j < 3u; j++) {
+        lv[j] = r[t + 128u * j];
+        ends = max(ends, vec2(s[t + 128u * j], -s[t + 128u * j]));
+    }
+    ends = peak(ends);
+    [[dont_unroll]] for (uint k = 0u; k < K; k++) {
+        uint j = lv[1] > lv[0] ? 1u : 0u;
+        if (lv[2] > lv[j]) j = 2u;
+        uint b = first_of(lv[j], t + 128u * j);
+        if (t == 0u) bi[k] = b;
+        if (b == t + 128u * j) lv[j] = -2.0e38;
+    }
+    barrier();
+    float own = 1.0e-20;
+    if (t == 0u) {
+        for (uint k = 0u; k < K; k++) own += s[bi[k]];
+        for (uint k = 0u; k < K; k++) {
+            p.mail.v[mb + 66u + k] = bi[k];
+            p.mail.v[mb + 72u + k] = floatBitsToUint(s[bi[k]] / own * 1.5);
+        }
+    }
+    if (PROT < K) {
+        vec3 z = vec3(0.0);
+        for (uint i = 0u; i < gl_NumSubgroups; i++) z += al[i];
+        if (p.layer < 2u || z.x <= 0.25 * sqrt(max(z.y * z.z, 1.0e-30))) {
+            float q = 1.0e-20;
+            for (uint k = 0u; k < K; k++) q += s[bi[k]] * s[bi[k]];
+            uint nf = 0u;
+            uint keep[K];
+            for (uint k = 0u; k < K; k++) {
+                uint e = bi[k];
+                keep[k] = 0xFFFFFFFFu;
+                if (k < PROT || g[e] > 0.0 || s[e] * s[e] >= p.hold * q) {
+                    keep[k] = e;
+                    nf++;
+                }
+            }
+            barrier();
+            if (t == 0u) {
+                uint c = 0u;
+                [[dont_unroll]] for (uint k = 0u; k < K; k++) if (keep[k] != 0xFFFFFFFFu) bi[c++] = keep[k];
+            }
+            for (uint j = 0u; j < 3u; j++) {
+                uint e = t + 128u * j;
+                lv[j] = r[e] + g[e] * (ends.x + ends.y);
+                for (uint k = 0u; k < K; k++) if (keep[k] == e) lv[j] = -2.0e38;
+            }
+            [[dont_unroll]] for (uint k = nf; k < K; k++) {
+                uint j = lv[1] > lv[0] ? 1u : 0u;
+                if (lv[2] > lv[j]) j = 2u;
+                uint b = first_of(lv[j], t + 128u * j);
+                if (t == 0u) bi[k] = b;
+                if (b == t + 128u * j) lv[j] = -2.0e38;
+            }
+            barrier();
+        }
+    }
+    if (t != 0u) return;
+    if (p.loud > 0.0) {
+        own = 1.0e-20;
+        for (uint k = 0u; k < K; k++) own += s[bi[k]];
+    }
+    float gain = 1.0;
+    float a2 = 1.0e-20;
+    for (uint k = 0u; k < K; k++) a2 += s[bi[k]] * s[bi[k]];
+    float slim = float(p.plan >> 8) * 1.0e-4 * a2;
+    if (p.loud > 0.0) {
+        float h2 = 0.0;
+        for (uint k = 0u; k < K; k++) {
+            uint e = bi[k];
+            float v = s[e] * s[e];
+            if (v >= p.hold * a2 || p.slot_of.v[lb + e] != 0xFFFFFFFFu && v >= slim || ((nb[e >> 5] >> (e & 31u)) & 1u) != 0u) h2 += v;
+        }
+        gain = pow(clamp(a2 / max(h2, 1.0e-20), 1.0, 4.0), 0.5 * p.loud);
+    }
+    uint nh = 0u;
+    [[dont_unroll]] for (uint k = 0u; k < K; k++) {
+        uint e = bi[k];
+        float w = s[e] / own * 1.5;
+        if (p.slot_of.v[lb + e] != 0xFFFFFFFFu || ((nb[e >> 5] >> (e & 31u)) & 1u) != 0u) w *= gain;
+        p.mail.v[mb + 2u + k] = e;
+        p.mail.v[mb + 8u + k] = floatBitsToUint(w);
+        uint slot = p.slot_of.v[lb + e];
+        if (slot != 0xFFFFFFFFu && s[e] * s[e] >= slim) {
+            uint lo = p.slot_at.v[2u * slot];
+            uint hi = p.slot_at.v[2u * slot + 1u];
+            uint ulo = lo + p.off_up;
+            uint dlo = lo + p.off_down;
+            uint tb = tb0 + 8u + nh * 8u;
+            p.tab.v[tb] = lo;
+            p.tab.v[tb + 1u] = hi;
+            p.tab.v[tb + 2u] = ulo;
+            p.tab.v[tb + 3u] = hi + (ulo < lo ? 1u : 0u);
+            p.tab.v[tb + 4u] = dlo;
+            p.tab.v[tb + 5u] = hi + (dlo < lo ? 1u : 0u);
+            p.tab.v[tb + 6u] = e;
+            p.tab.v[tb + 7u] = floatBitsToUint(w);
+            nh++;
+            e = 0xFFFFFFFFu;
+        } else {
+            e += lb;
+        }
+        p.tab.v[tb0 + 56u + 2u * k] = e;
+        p.tab.v[tb0 + 57u + 2u * k] = floatBitsToUint(w);
+    }
+    p.tab.v[tb0] = nh;
+    p.mail.v[mb + 1u] = nh;
+    memoryBarrierBuffer();
+    p.mail.v[mb] = p.seq;
+}

@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) volatile coherent buffer Mail { uint v[]; };
+
+layout(push_constant) uniform P {
+    Mail mail;
+    uint want;
+    uint most;
+} p;
+
+void main() {
+    for (uint i = 0u; i < p.most; i++) {
+        if (p.mail.v[0] == p.want) break;
+    }
+    memoryBarrierBuffer();
+}

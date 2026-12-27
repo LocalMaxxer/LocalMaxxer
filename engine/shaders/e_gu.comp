@@ -1,0 +1,75 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 64) in;
+layout(constant_id = 0) const uint N = 1u;
+layout(constant_id = 1) const uint KIND = 15u;
+#include "fast.glsl"
+#include "tail.glsl"
+#include "expert.glsl"
+
+layout(push_constant) uniform P {
+    U32 tab;
+    U32 pairs;
+    U128 x;
+    U32 o;
+    U64 grid;
+    uint cols;
+    uint rows;
+    uint x_stride;
+} p;
+
+void main() {
+    uint tb = gl_WorkGroupID.y * 8u;
+    uint pc = min(p.tab.v[tb + 7u], N);
+    if (pc == 0u) return;
+    uint ps = p.tab.v[tb + 6u];
+    U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
+    U32 uw = U32(uvec2(p.tab.v[tb + 2u], p.tab.v[tb + 3u]));
+    open_book(p.grid);
+    uint lane = gl_LocalInvocationID.x;
+    uint row = gl_WorkGroupID.x * 64u + lane;
+    uint nb = p.cols >> 5;
+    uint at[N];
+    float ag[N];
+    float au[N];
+    [[unroll]] for (uint t = 0u; t < N; t++) {
+        at[t] = t < pc ? p.pairs.v[ps + t] * p.x_stride : 0u;
+        ag[t] = 0.0;
+        au[t] = 0.0;
+    }
+    Span xs[N];
+    for (uint sb = 0u; sb < p.cols >> 8; sb++) {
+        if (((sb * 8u) & (HALF - 1u)) == 0u) {
+            [[unroll]] for (uint t = 0u; t < N; t++) xs[t] = span(p.x, at[t], nb, sb * 8u);
+        }
+        Part g = grab(gw, row, p.cols, sb);
+        Part u = grab(uw, row, p.cols, sb);
+        [[unroll]] for (uint ib = 0u; ib < 8u; ib++) {
+            uint vg[8];
+            uint vu[8];
+            float kg;
+            float zg;
+            float ku;
+            float zu;
+            read8(g, ib, vg, kg, zg);
+            read8(u, ib, vu, ku, zu);
+            uint b = sb * 8u + ib;
+            [[unroll]] for (uint t = 0u; t < N; t++) {
+                if (t < pc) {
+                    uvec4 a;
+                    uvec4 c;
+                    vec2 e;
+                    ask(xs[t], p.x, at[t], nb, b, a, c, e);
+                    ag[t] += kg * (e.x * float(dot32(vg, a, c)) + zg * e.y);
+                    au[t] += ku * (e.x * float(dot32(vu, a, c)) + zu * e.y);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint t = 0u; t < N; t++) {
+        float v = min(ag[t], 10.0);
+        hs[t * 64u + lane] = v / (1.0 + exp(-v)) * clamp(au[t], -10.0, 10.0);
+    }
+    barrier();
+    tail(p.o, ps, p.rows >> 5, gl_WorkGroupID.x, pc);
+}

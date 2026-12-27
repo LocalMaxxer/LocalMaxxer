@@ -34,3 +34,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" release/LocalMaxxer-linux-x64.tar.gz release/LocalMaxxer-linux-x64.tar.gz.sha256 release/LocalMaxxer-linux-x64.run --clobber
 
+  macos-arm64:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: glslang
+        run: |
+          curl -fsSL -o /tmp/glslang.tgz "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG/glslang-$GLSLANG-macos-universal-release.tar.gz"
+          echo "4f8c05f2888a73ed0b7b274bc524af9130e09ae94b43c0f3f9ed83cfae852834  /tmp/glslang.tgz" | shasum -a 256 -c -
+          mkdir -p /tmp/glslang && tar -xzf /tmp/glslang.tgz -C /tmp/glslang
+          echo "LMX_GLSLANG=/tmp/glslang/bin/glslang" >> "$GITHUB_ENV"
+      - name: Signing certificate
+        env:
+          P12: ${{ secrets.MAC_SIGN_P12 }}
+          PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+        run: |
+          if [ -z "$P12" ] || [ -z "$PASSWORD" ]; then
+            echo "::error::Add the secrets MAC_SIGN_P12 and MAC_SIGN_PASSWORD under Settings, Secrets and variables, Actions. Then run this job again."
+            exit 1
+          fi
+          printf '%s' "$P12" | base64 -D > "$RUNNER_TEMP/sign.p12"
+      - name: Build and package
+        env:
+          LMX_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+        run: LMX_SIGN_P12="$RUNNER_TEMP/sign.p12" bash scripts/package-macos.sh
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$TAG" release/LocalMaxxer-macos-arm64.dmg release/LocalMaxxer-macos-arm64.dmg.sha256 --clobber

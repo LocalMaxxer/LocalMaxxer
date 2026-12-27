@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+layout(local_size_x = 192) in;
+#include "fast.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 h;
+    V4 m;
+    V4 w;
+    V4 o;
+    U32 q;
+} p;
+
+shared float red[192];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint b = gl_LocalInvocationID.x;
+    uint hb = t * 5120u + b * 8u;
+    vec4 a = p.m.v[t * 6u];
+    vec4 v[8];
+    float s = 0.0;
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        v[i] = b < 160u ? a.x * p.h.v[hb + i] + a.y * p.h.v[hb + 1280u + i] + a.z * p.h.v[hb + 2560u + i] + a.w * p.h.v[hb + 3840u + i] : vec4(0.0);
+        s += dot(v[i], v[i]);
+    }
+    s = subgroupAdd(s);
+    if (subgroupElect()) red[gl_SubgroupID] = s;
+    barrier();
+    if (b >= 160u) return;
+    s = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; i++) s += red[i];
+    float r = inversesqrt(s / 5120.0 + 1e-20);
+    vec4 m4 = vec4(0.0);
+    [[unroll]] for (uint i = 0u; i < 8u; i++) {
+        v[i] *= r * p.w.v[b * 8u + i];
+        p.o.v[t * 1280u + b * 8u + i] = v[i];
+        m4 = max(m4, abs(v[i]));
+    }
+    float m = max(max(m4.x, m4.y), max(m4.z, m4.w));
+    float inv = m > 0.0 ? 127.0 / m : 0.0;
+    uint d = t * 1600u;
+    int sum = 0;
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        ivec4 q = ivec4(roundEven(v[k] * inv));
+        sum += q.x + q.y + q.z + q.w;
+        p.q.v[d + b * 8u + k] = bytes4(q);
+    }
+    p.q.v[d + 1280u + 2u * b] = floatBitsToUint(m / 127.0);
+    p.q.v[d + 1280u + 2u * b + 1u] = floatBitsToUint(m / 127.0 * float(sum));
+}
