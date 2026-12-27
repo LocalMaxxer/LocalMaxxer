@@ -20,7 +20,7 @@ fn main() {
         let dst = out.join(format!("{name}.spv"));
         let own = shaders.join("apple").join(format!("{}.comp", src.file_stem().unwrap().to_string_lossy()));
         let src = if apple && !ds && own.exists() { own.as_path() } else { src };
-        compile(&glslang, src, &shaders, &dst, ds);
+        compile(&glslang, src, &shaders, &dst, ds, apple);
         list.push_str(&format!("pub const {}: &[u8] = include_bytes!(r\"{}\");\n", name.to_uppercase(), dst.display()));
         if only {
             deep.push_str(&format!("(\"{name}\", {}), ", name.to_uppercase()));
@@ -38,11 +38,14 @@ fn main() {
     std::fs::write(out.join("shaders.rs"), list).unwrap();
 }
 
-fn compile(glslang: &Path, src: &Path, shaders: &Path, dst: &Path, ds: bool) {
+fn compile(glslang: &Path, src: &Path, shaders: &Path, dst: &Path, ds: bool, apple: bool) {
     let mut cmd = Command::new(glslang);
     cmd.args(["-V", "--target-env", "vulkan1.3"]);
     if ds {
         cmd.arg("-DDS=1");
+    }
+    if apple {
+        cmd.arg("-DLMX_NODOT8=1");
     }
     if src.parent() != Some(shaders) {
         cmd.arg(format!("-I{}", shaders.display()));

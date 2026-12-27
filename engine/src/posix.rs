@@ -24,6 +24,7 @@ extern "C" {
 #[cfg(target_os = "macos")]
 extern "C" {
     fn sysctlbyname(name: *const c_char, old: *mut c_void, oldlen: *mut usize, new: *mut c_void, newlen: usize) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
 }
 
 const PROT_READ: c_int = 1;
@@ -533,7 +534,15 @@ pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().read(true).custom_flags(DIRECT).open(path).or_else(|_| std::fs::File::open(path))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::File::open(path)?;
+    unsafe { fcntl(f.as_raw_fd(), 48, 1) }; // F_NOCACHE
+    Ok(f)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn open_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::File::open(path)
 }
@@ -604,7 +613,15 @@ pub fn open_write_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> 
     std::fs::OpenOptions::new().write(true).custom_flags(DIRECT).open(path).or_else(|_| std::fs::OpenOptions::new().write(true).open(path))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+pub fn open_write_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let f = std::fs::OpenOptions::new().write(true).open(path)?;
+    unsafe { fcntl(f.as_raw_fd(), 48, 1) }; // F_NOCACHE
+    Ok(f)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn open_write_raw(path: &std::path::Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new().write(true).open(path)
 }

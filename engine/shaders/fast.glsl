@@ -1,7 +1,9 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_control_flow_attributes : require
+#ifndef LMX_NODOT8
 #extension GL_EXT_integer_dot_product : require
+#endif
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
@@ -57,7 +59,16 @@ void ask(Span p, U128 b, uint o, uint nb, uint at, out uvec4 a, out uvec4 c, out
 }
 
 int dot4(uint a, uint b) {
+#ifdef LMX_NODOT8
+    int ia = int(a);
+    int ib = int(b);
+    return bitfieldExtract(ia, 0, 8) * bitfieldExtract(ib, 0, 8)
+         + bitfieldExtract(ia, 8, 8) * bitfieldExtract(ib, 8, 8)
+         + bitfieldExtract(ia, 16, 8) * bitfieldExtract(ib, 16, 8)
+         + bitfieldExtract(ia, 24, 8) * bitfieldExtract(ib, 24, 8);
+#else
     return dotPacked4x8EXT(int(a), int(b));
+#endif
 }
 
 uint bytes4(ivec4 q) {
