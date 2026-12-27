@@ -9,3 +9,8 @@ app/ui/js/
 engine/vendor/
 engine/.cargo/
 models/
+
+# local-only notes & scratch test scripts (never publish)
+re_notes.md
+test_fixes*.js
+test_*.js
