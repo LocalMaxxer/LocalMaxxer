@@ -18,6 +18,7 @@ export interface ImageItem {
   thread?: string;
   ask?: string;
   edit?: boolean;
+  pinned?: boolean;
 }
 
 export interface ImageRun {

@@ -181,6 +181,15 @@ function groupLabel(ts: number): string {
   return new Date(ts).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 }
 
+function pinnedFirst<T>(list: T[], pinned: (x: T) => boolean): T[] {
+  return [...list.filter(pinned), ...list.filter((x) => !pinned(x))];
+}
+
+function pinBtn(what: string, pinned: boolean, onclick: () => void): HTMLElement {
+  const label = `${pinned ? 'Unpin' : 'Pin'} ${what}`;
+  return h('button', { class: `chat-pin ${pinned ? 'on' : ''}`, type: 'button', title: label, 'aria-label': label, onclick }, icon('pin', 14));
+}
+
 function iconBtn(name: string, title: string, onclick: () => void, extra = ''): HTMLButtonElement {
   return h('button', { class: `icon-btn ${extra}`, type: 'button', 'data-tip': title, 'aria-label': title, onclick }, icon(name, 17)) as HTMLButtonElement;
 }
@@ -843,8 +852,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       chatList.append(emptyCard('video', 'No videos yet', `Describe one and it is saved as an MP4 on your ${PC}.`));
     }
     let lastGroup = '';
-    for (const c of list) {
-      const g = groupLabel(c.updated);
+    for (const c of pinnedFirst(list, (x) => !!x.pinned)) {
+      const g = c.pinned ? 'Pinned' : groupLabel(c.updated);
       if (g !== lastGroup) {
         chatList.append(h('div', { class: 'chat-group' }, g));
         lastGroup = g;
@@ -860,6 +869,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             videoThumb(latest, `vid-mini ${latest && latest.height > latest.width ? 'tall' : ''}`),
             h('span', { class: 'job-text' }, h('span', { class: 'job-name' }, c.title), h('span', { class: 'job-sub' }, live ? h('span', { class: 'spinner-xs' }) : null, sub)),
           ),
+          pinBtn('video', !!c.pinned, () => togglePin(c)),
           h('button', { class: `chat-del ${confirming ? 'confirm' : ''}`, title: confirming ? 'Click again to delete the video and its files' : 'Delete video', onclick: () => askDelete(c) }, confirming ? 'Delete' : icon('trash', 14)),
         ),
       );
@@ -888,6 +898,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (view !== 'image') showView('image');
     imageView.render();
     imageView.focus();
+    renderChatList();
+  }
+
+  function togglePinImage(tid: string) {
+    const pinned = !threadItems(tid)[0]?.pinned;
+    images = images.map((x) => (threadOf(x) === tid ? { ...x, pinned: pinned || undefined } : x));
+    store.save('images', images);
     renderChatList();
   }
 
@@ -935,10 +952,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       chatList.append(emptyCard('image', 'No images yet', `Describe one and it is made on your ${PC}.`));
     }
     let lastGroup = '';
-    for (const [tid, list] of threads) {
+    for (const [tid, list] of pinnedFirst([...threads], ([, l]) => !!l[0].pinned)) {
       const latest = list[0];
       const first = list[list.length - 1];
-      const g = groupLabel(latest.created);
+      const g = latest.pinned ? 'Pinned' : groupLabel(latest.created);
       if (g !== lastGroup) {
         chatList.append(h('div', { class: 'chat-group' }, g));
         lastGroup = g;
@@ -952,6 +969,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             imageThumb(latest),
             h('span', { class: 'job-text' }, h('span', { class: 'job-name' }, title), h('span', { class: 'job-sub' }, making ? h('span', { class: 'spinner-xs' }) : null, making ? 'Making…' : list.length > 1 ? `${list.length} pictures` : `${latest.width}×${latest.height}`)),
           ),
+          pinBtn(list.length > 1 ? 'images' : 'image', !!latest.pinned, () => togglePinImage(tid)),
           h('button', { class: `chat-del ${confirming ? 'confirm' : ''}`, title: confirming ? 'Click again to delete these pictures' : 'Delete', onclick: () => askDeleteImage(tid) }, confirming ? 'Delete' : icon('trash', 14)),
         ),
       );
@@ -1037,18 +1055,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     let lastGroup = '';
-    for (const c of [...list.filter((x) => x.pinned), ...list.filter((x) => !x.pinned)]) {
+    for (const c of pinnedFirst(list, (x) => !!x.pinned)) {
       const g = c.pinned ? 'Pinned' : groupLabel(c.updated);
       if (g !== lastGroup) {
         chatList.append(h('div', { class: 'chat-group' }, g));
         lastGroup = g;
       }
       const confirming = pendingDelete === c.id;
-      const pinLabel = c.pinned ? 'Unpin chat' : 'Pin chat';
       chatList.append(
         h('div', { class: `chat-item ${c === current && view === 'chat' ? 'on' : ''}` },
           h('button', { class: 'chat-open', title: c.title, onclick: () => openChat(c) }, c.jobId ? h('span', { class: 'chat-job-ic' }, icon('clock', 12)) : null, c.title),
-          h('button', { class: `chat-pin ${c.pinned ? 'on' : ''}`, type: 'button', title: pinLabel, 'aria-label': pinLabel, onclick: () => togglePin(c) }, icon('pin', 14)),
+          pinBtn('chat', !!c.pinned, () => togglePin(c)),
           h('button', { class: `chat-del ${confirming ? 'confirm' : ''}`, title: confirming ? 'Click again to delete' : 'Delete chat', onclick: () => askDelete(c) }, confirming ? 'Delete' : icon('trash', 14)),
         ),
       );
@@ -2652,7 +2669,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       mediaCache.delete(v.path);
       if (v.thumb) mediaCache.delete(v.thumb);
       if (s) Object.assign(s, { path: v.path, thumb: v.thumb, vw: v.width, vh: v.height, vdur: v.duration });
-      videos = [{ ...v, chatId: a.chat?.id }, ...videos.filter((x) => x.path !== v.path)].slice(0, 300);
+      const keep = new Set(chats.filter((c) => c.pinned).map((c) => c.id));
+      let room = 300;
+      videos = [{ ...v, chatId: a.chat?.id }, ...videos.filter((x) => x.path !== v.path)].filter((x) => (x.chatId && keep.has(x.chatId)) || room-- > 0);
       store.save('videos', videos);
       if (m.url) mediaCache.set(v.path, Promise.resolve(m.url));
       if (v.thumb && m.thumbUrl) mediaCache.set(v.thumb, Promise.resolve(m.thumbUrl));
@@ -3491,7 +3510,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         else if (m.cancelled) toast('Stopped.');
         else if (m.path) {
           const item: ImageItem = { id: run.id, path: m.path, name: fileOf(m.path), prompt: run.prompt, width: m.width, height: m.height, seed: m.seed, thumb: m.thumb, bytes: m.bytes, ms: m.ms, created: Date.now(), thread: run.thread, ask: run.ask, edit: run.edit || undefined };
-          images = [item, ...images].slice(0, 1000);
+          if (threadItems(run.thread)[0]?.pinned) item.pinned = true;
+          let room = 1000;
+          images = [item, ...images].filter((x) => x.pinned || room-- > 0);
           store.save('images', images);
           if (!imageThread) imageThread = run.thread;
           if (document.hidden || view !== 'image') {
