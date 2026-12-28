@@ -94,6 +94,7 @@ interface Chat {
   id: string;
   title: string;
   named?: boolean;
+  pinned?: boolean;
   created: number;
   updated: number;
   model?: string;
@@ -1036,20 +1037,29 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     let lastGroup = '';
-    for (const c of list) {
-      const g = groupLabel(c.updated);
+    for (const c of [...list.filter((x) => x.pinned), ...list.filter((x) => !x.pinned)]) {
+      const g = c.pinned ? 'Pinned' : groupLabel(c.updated);
       if (g !== lastGroup) {
         chatList.append(h('div', { class: 'chat-group' }, g));
         lastGroup = g;
       }
       const confirming = pendingDelete === c.id;
+      const pinLabel = c.pinned ? 'Unpin chat' : 'Pin chat';
       chatList.append(
         h('div', { class: `chat-item ${c === current && view === 'chat' ? 'on' : ''}` },
           h('button', { class: 'chat-open', title: c.title, onclick: () => openChat(c) }, c.jobId ? h('span', { class: 'chat-job-ic' }, icon('clock', 12)) : null, c.title),
+          h('button', { class: `chat-pin ${c.pinned ? 'on' : ''}`, type: 'button', title: pinLabel, 'aria-label': pinLabel, onclick: () => togglePin(c) }, icon('pin', 14)),
           h('button', { class: `chat-del ${confirming ? 'confirm' : ''}`, title: confirming ? 'Click again to delete' : 'Delete chat', onclick: () => askDelete(c) }, confirming ? 'Delete' : icon('trash', 14)),
         ),
       );
     }
+  }
+
+  function togglePin(c: Chat) {
+    if (c.pinned) delete c.pinned;
+    else c.pinned = true;
+    persist();
+    renderChatList();
   }
 
   function askDelete(c: Chat) {
@@ -2301,7 +2311,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   function persist() {
-    chats = chats.slice(0, MAX_CHATS);
+    let room = MAX_CHATS;
+    chats = chats.filter((c) => c.pinned || room-- > 0);
     if (chats.length) store.save('chats', chats);
     else store.remove('chats');
   }

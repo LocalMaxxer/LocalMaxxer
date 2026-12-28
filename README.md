@@ -395,6 +395,7 @@ Everything runs on your computer. There's no account, no subscription, and no cl
 <tr><td><b>Copy, edit, retry</b></td><td>On any message, at any point in the chat</td></tr>
 <tr><td><b>Attachments</b></td><td>PDF, Word, Excel, PowerPoint, OpenDocument and any text or code file</td></tr>
 <tr><td><b>Search</b></td><td>Every chat and command, one Ctrl+K (⌘K on a Mac) away</td></tr>
+<tr><td><b>Pinned chats</b></td><td>Hover a chat and click the pin to keep it at the top of the list</td></tr>
 </table>
 
 ### Agent Tools
