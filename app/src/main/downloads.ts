@@ -3,12 +3,14 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
+import { KNOWN_BUILDS } from './knownBuilds';
 
 export interface FileSpec {
   path: string;
   bytes: number;
   sha256: string;
   url?: string;
+  name?: string;
 }
 
 export interface VariantSpec {
@@ -148,6 +150,17 @@ VARIANTS.push({
   ],
 });
 
+VARIANTS.push(...KNOWN_BUILDS.map((b) => ({
+  model: 'qwen4-35b-a3b',
+  id: b.id,
+  label: b.label,
+  note: `Fewer refusals than the original · ${(b.files.reduce((s, f) => s + f.bytes, 0) / 1e9).toFixed(1)} GB · ${b.license}`,
+  repo: b.repo,
+  revision: b.revision,
+  dir: b.id,
+  files: b.files,
+})));
+
 export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'preparing' | 'paused' | 'done' | 'error';
 
 export interface DlState {
@@ -201,7 +214,7 @@ const STOPPED = 'The download stopped by itself. Press Try again to go on where 
 
 const key = (v: VariantSpec) => `${v.model}/${v.id}`;
 const total = (v: VariantSpec) => v.files.reduce((s, f) => s + f.bytes, 0);
-const nameOf = (f: FileSpec) => path.basename(f.path);
+const nameOf = (f: FileSpec) => f.name ?? path.basename(f.path);
 const ENDS = ['', '.sums', '.sha', '.part', '.part.sums', '.part.sha'];
 const MADE = /^(?:start-[0-9a-f]+\.(?:bin|new|tmp)|expert-usage\.(?:bin|tmp|new)|opening\.(?:bin|new|tmp))$/;
 

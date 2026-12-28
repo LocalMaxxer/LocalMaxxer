@@ -5,6 +5,7 @@ import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, pat
 import { clear, fmt, h, icon, logo, pcMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
 import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, watch, hasQwen4 } from './downloads.js';
+import { uncensoredBuilds } from './uncensored.js';
 import { VIDEO_VOICES, voiceControl, voiceReady, voiceSettings } from './voices.js';
 import { copyButton, renderMarkdown, linkify } from './markdown.js';
 import { endStream, streamMarkdown } from './stream.js';
@@ -1855,6 +1856,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ),
       sec('models', 'layers', 'Models',
         ...tiers(),
+        uncensoredBuilds(ctx.plan.models.find((x) => x.id === 'qwen4-35b-a3b'), ctx.hw, (m, vid) => rowActions(m, vid, true)),
       ),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
