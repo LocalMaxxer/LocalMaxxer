@@ -141,9 +141,11 @@ fn read_head(stream: &mut TcpStream) -> Result<Option<Req>, Fail> {
 
 /// Web pages must not reach the engine: a page always sends its Origin with a POST,
 /// and one that points its own host name at 127.0.0.1 still sends that name.
+/// An image or a link has no Origin, but browsers mark it with Sec-Fetch-Site.
 fn check_local(req: &Req) -> Result<(), Fail> {
     let host = req.header("host").unwrap_or("").split(':').next().unwrap_or("").to_ascii_lowercase();
-    if req.header("origin").is_some() || !matches!(host.as_str(), "127.0.0.1" | "localhost") {
+    let page = req.header("origin").is_some() || req.header("sec-fetch-site").map(|s| s != "none").unwrap_or(false);
+    if page || !matches!(host.as_str(), "127.0.0.1" | "localhost") {
         return Err(fail(403, "only programs on this computer may use this api, not web pages"));
     }
     Ok(())
@@ -217,7 +219,7 @@ fn handle_conn(mut stream: TcpStream, api: &Arc<Api>) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IO_WAIT));
     let _ = stream.set_write_timeout(Some(IO_WAIT));
-    // Every open connection holds one Arc.
+    // Every open connection holds one Arc, as do the accept loop and a running answer.
     let result = if Arc::strong_count(api) > MAX_CONNS { Err(fail(503, "too many open connections")) } else { catch_unwind(AssertUnwindSafe(|| route(&mut stream, api))).unwrap_or_else(|_| Err(fail(500, "the engine ran into an internal error"))) };
     if let Err(f) = result {
         respond(&mut stream, f.status, f.headers, &f.json());
@@ -382,11 +384,11 @@ fn engine_fail(msg: &str) -> Fail {
     fail(500, msg)
 }
 
-fn finish_of(done: &Json, max_tokens: usize, failed: bool) -> Result<&'static str, Fail> {
+fn finish_of(done: &Json, max_tokens: usize) -> Result<&'static str, Fail> {
     if done.bool_of("cancelled").unwrap_or(false) {
         return Err(fail(500, "the answer was stopped"));
     }
-    if failed {
+    if done.bool_of("failed").unwrap_or(false) {
         return Err(fail(500, "the graphics card failed while writing the answer"));
     }
     let stats = done.get("stats");
@@ -440,7 +442,7 @@ impl Reply {
                 self.seen += ev.num_of("count").unwrap_or(0.0) as usize;
             }
             "done" => {
-                self.finish = Some(finish_of(ev, self.max_tokens, crate::ipc::FAILED.load(Ordering::Relaxed))?);
+                self.finish = Some(finish_of(ev, self.max_tokens)?);
                 self.usage = usage_of(ev);
             }
             "error" => return Err(engine_fail(ev.str_of("message").unwrap_or("the engine failed"))),
@@ -570,7 +572,6 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
     params.no_tools = true;
     // DeepSeek may rewrite any part of its answer until the end.
     let reply = Reply::new(&id, &model, max_tokens, if engine.deep.is_some() { usize::MAX } else { HOLD });
-    crate::ipc::FAILED.store(false, Ordering::Relaxed);
     let rx = crate::ipc::subscribe(&id);
     let (messages, flag) = (ask.messages, Arc::clone(&cancel.0));
     let run = move || {
@@ -731,7 +732,7 @@ mod tests {
 
     #[test]
     fn web_pages_are_refused() {
-        for headers in ["", "Host: evil.example\r\n", "Host: 127.0.0.1.evil.example\r\n", "Host: localhost\r\nOrigin: null\r\n", "Host: localhost\r\nOrigin: http://localhost:3000\r\n"] {
+        for headers in ["", "Host: evil.example\r\n", "Host: 127.0.0.1.evil.example\r\n", "Host: localhost\r\nOrigin: null\r\n", "Host: localhost\r\nOrigin: http://localhost:3000\r\n", "Host: localhost\r\nSec-Fetch-Site: cross-site\r\n"] {
             for first in ["GET /health", "OPTIONS /v1/chat/completions"] {
                 let r = ask(format!("{first} HTTP/1.1\r\n{headers}\r\n"));
                 assert_eq!(error(&r).0, 403, "{headers}");
@@ -895,11 +896,11 @@ mod tests {
     fn finish_reasons() {
         let full = ev(r#"{"type":"done","stats":{"tokens":5,"context_full":true}}"#);
         let stopped = ev(r#"{"type":"done","cancelled":true}"#);
-        assert_eq!(finish_of(&done(), 6, false).unwrap(), "stop");
-        assert_eq!(finish_of(&done(), 5, false).unwrap(), "length");
-        assert_eq!(finish_of(&full, 100, false).unwrap(), "length");
-        assert_eq!(finish_of(&stopped, 100, false).unwrap_err().status, 500);
-        assert_eq!(finish_of(&done(), 100, true).unwrap_err().status, 500);
+        assert_eq!(finish_of(&done(), 6).unwrap(), "stop");
+        assert_eq!(finish_of(&done(), 5).unwrap(), "length");
+        assert_eq!(finish_of(&full, 100).unwrap(), "length");
+        assert_eq!(finish_of(&stopped, 100).unwrap_err().status, 500);
+        assert_eq!(finish_of(&done().set("failed", true), 100).unwrap_err().status, 500);
     }
 
     const TOO_LONG: &str = "This chat is 9000 tokens long, which is more than the context length of 4096 tokens. Compact the chat, raise the context length, or start a new chat.";
@@ -975,9 +976,31 @@ mod tests {
         assert!(take_slot(&api, &mut server, Duration::from_secs(10)).unwrap().is_none());
     }
 
+    /// The engine writes one answer at a time, so tests that act as the engine take turns.
+    fn engine() -> MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        crate::ipc::API.store(true, Ordering::Relaxed);
+        ONE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn failed_gpu_step_belongs_to_its_answer() {
+        let _one = engine();
+        let (a, b) = (new_id("test-"), new_id("test-"));
+        let first = crate::ipc::subscribe(&a);
+        crate::ipc::log("warn", "GPU forward failed: on purpose");
+        crate::ipc::send(&done().set("id", a.as_str()));
+        let second = crate::ipc::subscribe(&b);
+        crate::ipc::send(&done().set("id", b.as_str()));
+        assert_eq!(reply(0).take(&first.recv().unwrap()).unwrap_err().status, 500);
+        assert!(reply(0).take(&second.recv().unwrap()).is_ok());
+        crate::ipc::unsubscribe(&a);
+        crate::ipc::unsubscribe(&b);
+    }
+
     #[test]
     fn panic_in_the_engine_frees_everything() {
-        crate::ipc::API.store(true, Ordering::Relaxed);
+        let _one = engine();
         let api = Arc::new(Api::new(None, 4096));
         let (_client, mut server) = pair();
         let id = new_id("test-");

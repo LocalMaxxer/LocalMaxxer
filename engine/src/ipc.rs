@@ -12,12 +12,14 @@ static OUT: Mutex<()> = Mutex::new(());
 // where an unread pipe would block the engine.
 pub static API: AtomicBool = AtomicBool::new(false);
 // A failed GPU step ends in a normal `done`; the log is the only place that tells.
-pub static FAILED: AtomicBool = AtomicBool::new(false);
+// One answer is written at a time, so this belongs to the latest subscriber.
+static FAILED: AtomicBool = AtomicBool::new(false);
 
 static SUBS: Mutex<BTreeMap<String, mpsc::Sender<Json>>> = Mutex::new(BTreeMap::new());
 
 pub fn subscribe(id: &str) -> mpsc::Receiver<Json> {
     let (tx, rx) = mpsc::channel();
+    FAILED.store(false, Ordering::Relaxed);
     SUBS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), tx);
     rx
 }
@@ -30,7 +32,11 @@ pub fn send(msg: &Json) {
     if API.load(Ordering::Relaxed) {
         let subs = SUBS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tx) = msg.str_of("id").and_then(|id| subs.get(id)) {
-            let _ = tx.send(msg.clone());
+            let mut msg = msg.clone();
+            if msg.str_of("type") == Some("done") {
+                msg.push("failed", FAILED.load(Ordering::Relaxed));
+            }
+            let _ = tx.send(msg);
         }
         return;
     }
