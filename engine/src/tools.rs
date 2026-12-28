@@ -1232,6 +1232,155 @@ fn put_back(kept: Vec<(PathBuf, Vec<u8>)>) -> String {
     if lost.is_empty() { String::new() } else { format!("\n[This command emptied {}, because it read and wrote the same file at once. The old content has been put back. Change it with edit or write.]", lost.join(", ")) }
 }
 
+// Only the model's copy goes through this path. Never pass the user's command
+// or workspace as arguments to the filter.
+fn tkr_pipe(text: &str) -> Option<(String, String)> {
+    use std::io::Write;
+    let exe = PathBuf::from(std::env::var_os("LMX_TKR_EXE")?);
+    if !exe.is_absolute() || !exe.is_file() { return None; }
+    let mut cmd = Command::new(&exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = cmd.arg("pipe").current_dir(exe.parent()?)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().ok()?;
+    let mut input = child.stdin.take()?;
+    let data = text.as_bytes().to_vec();
+    let writer = std::thread::spawn(move || input.write_all(&data));
+    let read = |mut pipe: Box<dyn Read + Send>| std::thread::spawn(move || {
+        let mut s = String::new();
+        pipe.read_to_string(&mut s).ok()?;
+        Some(s)
+    });
+    let stdout = read(Box::new(child.stdout.take()?));
+    let stderr = read(Box::new(child.stderr.take()?));
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < Duration::from_secs(2) =>
+                std::thread::sleep(Duration::from_millis(10)),
+            _ => { let _ = child.kill(); let _ = child.wait(); return None; }
+        }
+    }
+    writer.join().ok()?.ok()?;
+    let body = stdout.join().ok()??;
+    let notes = stderr.join().ok()??;
+    let note = notes.lines().find(|l| l.starts_with("[tkr: compacted ") && l.contains(" | raw: ")).unwrap_or("");
+    if body.trim().is_empty() { return None; }
+    Some((body, note.to_owned()))
+}
+
+// Format only plain PowerShell path lists. Keep mixed tables and diagnostics intact.
+fn relative_listing(command: &str, body: String) -> String {
+    let cmd = command.trim_start_matches([' ', '\t', '&']).split_whitespace().next().unwrap_or("");
+    if !matches!(cmd.to_ascii_lowercase().as_str(), "get-childitem" | "gci" | "dir" | "ls") {
+        return body;
+    }
+    let clean = no_ink(&body);
+    let mut rows = clean.lines().map(str::trim_end).filter(|s| !s.is_empty()).peekable();
+    if rows.peek().is_some_and(|s| s.eq_ignore_ascii_case("FullName")) {
+        rows.next();
+        if !rows.next().is_some_and(|s| s == "--------") { return body; }
+    }
+    let Some(first) = rows.next() else { return body };
+    if !Path::new(first).is_absolute() || first.contains('/') { return body; }
+    let Some(end) = first.rfind('\\') else { return body };
+    let mut base = &first[..=end];
+    let mut paths = vec![first];
+    for row in rows {
+        while !row.starts_with(base) {
+            let Some(end) = base[..base.len()-1].rfind('\\') else { return body };
+            base = &base[..=end];
+        }
+        paths.push(row);
+    }
+    if paths.len() < 2 || base.len() <= 3 || base == "\\\\" { return body; }
+    let mut result = format!("Base: {base}");
+    for path in paths {
+        let name = &path[base.len()..];
+        if name.is_empty() || name.starts_with('\\') { return body; }
+        result.push('\n');
+        result.push_str(name);
+    }
+    if result.len() < body.len() { result } else { body }
+}
+
+fn shell_model_output(body: &str) -> String {
+    let text = no_ink(body);
+    let original = clip(&text, MODEL_MAX);
+    if text.len() < 1024 || text.contains("[tkr: compacted ") || text.contains('\0') {
+        return original;
+    }
+    let (filtered, note) = tkr_pipe(&text).unwrap_or_else(|| (text.clone(), String::new()));
+    let mut lines = filtered.trim_end().lines().peekable();
+    let mut compact = String::new();
+    while let Some(line) = lines.next() {
+        compact.push_str(line);
+        compact.push('\n');
+        let mut extra = 0;
+        while lines.peek() == Some(&line) { lines.next(); extra += 1; }
+        if extra >= 2 && !line.trim().is_empty() {
+            compact.push_str(&format!("[previous line repeated {extra} more times]\n"));
+        } else {
+            for _ in 0..extra { compact.push_str(line); compact.push('\n'); }
+        }
+    }
+    if note.len() > MODEL_MAX / 2 { return original; }
+    let prefix = if !note.is_empty() { format!("{note}\n") } else { String::new() };
+    let candidate = format!("{prefix}{}", clip(compact.trim_end(), MODEL_MAX.saturating_sub(prefix.len()).max(256)));
+    if candidate.len() + 64 >= original.len() { return original; }
+    // Preserve diagnostics that were visible before filtering.
+    for line in original.lines() {
+        let lower = line.to_ascii_lowercase();
+        if ["error", "failed", "exception", "panic", "denied", "fatal", "warning"].iter().any(|w| lower.contains(w))
+            && !candidate.contains(line) { return original; }
+    }
+    ipc::log("info", format!("Shell output compacted from {} to {} bytes for model", original.len(), candidate.len()));
+    candidate
+}
+
+#[cfg(test)]
+mod shell_output_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires LMX_TKR_EXE pointing to an installed Tokrim binary"]
+    fn filters_repeated_lines_with_tokrim() {
+        let input = format!("{}\nerror: missing file", "building project\n".repeat(100));
+        assert!(tkr_pipe(&input).is_some());
+        let output = shell_model_output(&input);
+        assert!(output.contains("error: missing file"));
+        assert!(output.len() < input.len());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reconstructs_nested_paths() {
+        let base = "C:\\example\\extension\\";
+        let paths: Vec<_> = (1..=80).map(|i| format!("{base}assets{}\\file{i}.js", i % 2)).collect();
+        let raw = format!("FullName\r\n--------\r\n{}", paths.join("\r\n"));
+        let result = relative_listing("Get-ChildItem -Recurse", raw.clone());
+        assert!(result.len() < raw.len());
+        let mut rows = result.lines();
+        assert_eq!(rows.next().unwrap().strip_prefix("Base: "), Some(base));
+        assert!(rows.map(|name| format!("{base}{name}")).eq(paths));
+    }
+
+    #[test]
+    fn leaves_mixed_and_unrelated_output_alone() {
+        let paths = "C:\\folder\\one\nC:\\folder\\two";
+        assert_eq!(relative_listing("echo", paths.into()), paths);
+        let mixed = format!("{paths}\nAccess denied");
+        assert_eq!(relative_listing("gci", mixed.clone()), mixed);
+        assert_eq!(shell_model_output("short output"), "short output");
+    }
+}
+
 fn shell(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     let command = need(c, "command")?.to_string();
     let dir = arg(c, "directory").map(|d| resolve(cfg, d)).unwrap_or_else(|| cfg.workspace.clone());
@@ -1289,7 +1438,8 @@ fn shell(c: &ToolCall, cfg: &AgentCfg) -> Result<ToolOut, String> {
     };
     let note = note + &put_back(kept);
     let body = if text.trim().is_empty() { "(no output)".to_string() } else { text.trim_end().to_string() };
-    let mut o = ToolOut::ok(format!("Ran {}", first_line(&command)), format!("Exit code {code}{note}\n{}", clip(&no_ink(&body), MODEL_MAX)), format!("$ {command}\n{}\n[exit code {code} · {secs:.1}s]{note}", clip(&body, UI_MAX)));
+    let body = relative_listing(&command, body);
+    let mut o = ToolOut::ok(format!("Ran {}", first_line(&command)), format!("Exit code {code}{note}\n{}", shell_model_output(&body)), format!("$ {command}\n{}\n[exit code {code} · {secs:.1}s]{note}", clip(&body, UI_MAX)));
     o.ok = code == 0;
     let low = body.to_lowercase();
     let told = ["error", "cannot", "can't", "not found", "not recognized", "denied", "exception", "failed", "no such", "invalid"].iter().any(|w| low.contains(w));
@@ -1348,7 +1498,10 @@ fn bg_output(c: &ToolCall) -> Result<ToolOut, String> {
         None => format!("still running ({:.0}s)", b.started.elapsed().as_secs_f64()),
     };
     let body = if text.trim().is_empty() { "(no output yet)".to_string() } else { text.trim_end().to_string() };
-    Ok(ToolOut::ok(format!("Checked {}", first_line(&b.command)), format!("{id}: {state}\n{}", clip(&body, MODEL_MAX)), format!("$ {}\n{}\n[{state}]", b.command, clip(&body, UI_MAX))))
+    let command = b.command.clone();
+    drop(t);
+    let body = relative_listing(&command, body);
+    Ok(ToolOut::ok(format!("Checked {}", first_line(&command)), format!("{id}: {state}\n{}", shell_model_output(&body)), format!("$ {}\n{}\n[{state}]", command, clip(&body, UI_MAX))))
 }
 
 pub fn stop_task(id: &str) -> bool {
@@ -1361,7 +1514,11 @@ pub fn stop_task(id: &str) -> bool {
 
 pub fn task_output(id: &str) -> Option<String> {
     let t = tasks().lock().unwrap_or_else(|e| e.into_inner());
-    t.get(id).map(|b| clip(&b.output.lock().unwrap_or_else(|e| e.into_inner()), UI_MAX))
+    let b = t.get(id)?;
+    let command = b.command.clone();
+    let text = b.output.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    drop(t);
+    Some(clip(&relative_listing(&command, text), UI_MAX))
 }
 
 const SEEK: [&str; 40] = ["search", "searching", "google", "googling", "browse", "browser", "online", "internet", "web", "website", "websites", "webpage", "url", "link", "links", "source", "sources", "research", "news", "weather", "forecast", "latest", "newest", "recent", "currently", "current", "today", "tonight", "yesterday", "tomorrow", "live", "now", "nowadays", "updated", "update", "suche", "aktuell", "heute", "jetzt", "nachrichten"];

@@ -583,6 +583,12 @@ Open **Settings > Version & Updates** and click *Check for updates*. It works th
 
 On Windows the finished app lands in the `release` folder. On Linux it gets installed right away.
 
+### Optional Tokrim filter for shell output
+
+Set `LMX_TKR_EXE` to the absolute path of a trusted Tokrim executable before starting LocalMaxxer. For example, in PowerShell with a global npm installation, run `$env:LMX_TKR_EXE = "$env:APPDATA\npm\tkr.exe"` and launch LocalMaxxer from that shell.
+
+The engine sends shell output of at least 1 KiB to `tkr pipe` over standard input. This can include sensitive command output. The filter only affects the model's copy. If Tokrim is absent or fails, the engine still compresses repeated lines locally. On Windows, plain PowerShell file listings show their shared directory once in both the chat and the model input.
+
 ## Watch LocalMaxxer In 69 Seconds
 
 <p align="center">
