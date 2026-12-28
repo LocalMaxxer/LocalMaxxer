@@ -81,6 +81,7 @@ interface Settings {
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
   maxSpeed?: boolean;
+  api?: boolean;
 }
 
 function settingsFile(): string {
@@ -776,6 +777,19 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         }
       }
       return { maxSpeed: fullSpeed() };
+    });
+
+    ipcMain.handle('lmx:api', (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (patch && typeof patch === 'object' && typeof (patch as { enabled?: unknown }).enabled === 'boolean') {
+        const want = (patch as { enabled: boolean }).enabled;
+        if (want !== !!settings.api) {
+          settings = { ...settings, api: want };
+          saveSettings(settings);
+        }
+        engine?.send({ type: 'config', api: want });
+      }
+      return { enabled: !!settings.api, port: 8317 };
     });
 
     ipcMain.handle('lmx:chooseWorkspace', async (e) => {

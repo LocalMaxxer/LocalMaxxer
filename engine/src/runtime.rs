@@ -21,6 +21,14 @@ pub struct Engine {
     pub slow: Option<String>,
 }
 
+static GEN_LOCK: Mutex<()> = Mutex::new(());
+
+/// The engine keeps a single live KV session, so only one turn may run at a
+/// time. Both the app's IPC path and the HTTP API take this lock.
+pub fn gen_guard() -> std::sync::MutexGuard<'static, ()> {
+    GEN_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn read_usage(path: &Path, n_layer: usize, n_expert: usize) -> Option<Vec<f32>> {
     let b = std::fs::read(path).ok()?;
     if b.len() != 8 + n_layer * n_expert * 4 || u32::from_le_bytes(b[0..4].try_into().ok()?) as usize != n_layer || u32::from_le_bytes(b[4..8].try_into().ok()?) as usize != n_expert {

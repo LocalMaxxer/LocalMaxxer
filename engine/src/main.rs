@@ -1,3 +1,4 @@
+mod api;
 mod catalog;
 mod desktop;
 mod turbo;
@@ -80,6 +81,20 @@ struct State {
     model: Option<LoadedModel>,
     last_activity: Instant,
     idle_unload_secs: u64,
+    api: ApiState,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ApiMode {
+    Off,
+    Localhost,
+}
+
+struct ApiState {
+    mode: ApiMode,
+    host: String,
+    port: u16,
+    running: bool,
 }
 
 impl Default for State {
@@ -93,6 +108,7 @@ impl Default for State {
             model: None,
             last_activity: Instant::now(),
             idle_unload_secs: 0,
+            api: ApiState { mode: ApiMode::Off, host: "127.0.0.1".to_string(), port: 8317, running: false },
         }
     }
 }
@@ -283,7 +299,18 @@ fn handle(msg: Json, state: &Shared) {
             if let Some(secs) = msg.num_of("idle_unload_secs") {
                 s.idle_unload_secs = secs.max(0.0) as u64;
             }
-            ipc::send(&model_state(&s, "config"));
+            if let Some(on) = msg.bool_of("api") {
+                let want = if on { ApiMode::Localhost } else { ApiMode::Off };
+                if want != s.api.mode {
+                    s.api.mode = want;
+                    if on {
+                        start_api(&state);
+                    }
+                }
+            }
+            let port = s.api.port;
+            let running = s.api.running;
+            ipc::send(&model_state(&s, "config").set("api_port", port).set("api_running", running));
         }
 
         "load" => {
@@ -670,6 +697,24 @@ fn spawn_parent_watch(pid: u32) {
     });
 }
 
+fn start_api(state: &Shared) {
+    let host = std::env::var("LMX_API_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let port: u16 = std::env::var("LMX_API_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8317);
+    {
+        let mut s = lock(state);
+        s.api.host = host.clone();
+        s.api.port = port;
+        s.api.running = true;
+    }
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        if let Err(e) = api::serve(Arc::clone(&state), &host, port) {
+            ipc::log("error", format!("API server: {e}"));
+            lock(&state).api.running = false;
+        }
+    });
+}
+
 fn serve(parent_pid: Option<u32>) {
     ipc::log("info", format!("lmx-engine {VERSION} serving with {} compute threads", compute_threads()));
     desktop::restore_cursor();
@@ -679,6 +724,9 @@ fn serve(parent_pid: Option<u32>) {
     pool::init(compute_threads());
     ipc::send(&hello());
     let state: Shared = Arc::new(Mutex::new(State::default()));
+    if std::env::var("LMX_API").is_ok() {
+        start_api(&state);
+    }
     spawn_idle_watch(Arc::clone(&state));
     let stdin = std::io::stdin();
     let mut input = stdin.lock();

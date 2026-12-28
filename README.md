@@ -343,6 +343,22 @@ Qwen 4 has 35 billion parameters, but each token only needs about 3 billion of t
 
 <p align="center"><img src="assets/speed-history.png" width="100%" alt="Qwen 4 speed after each engine change, from 1 to 100 tokens per second"></p>
 
+## Local API: An OpenAI-Compatible Endpoint On Your Computer
+
+Turn on **Settings → Model & memory → Local API server** and LocalMaxxer serves an OpenAI-compatible API at `http://127.0.0.1:8317`. Any app that speaks the OpenAI API — Open WebUI, Cursor, Continue, SillyTavern, or the `openai` Python and JavaScript SDKs — can use your local model with nothing but a base URL change.
+
+```bash
+curl http://127.0.0.1:8317/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "messages": [{"role": "user", "content": "Write a lock-free queue in Rust."}],
+    "stream": true
+  }'
+```
+
+`GET /v1/models` lists the models you have downloaded, and `GET /health` is a liveness check. The server binds to `127.0.0.1` only, so nothing outside your computer can reach it. It runs in the same engine process as the app, so the chat window and your other apps share one model and one expert cache.
+
 ## How Is LocalMaxxer Different From Ollama Or LM Studio?
 
 <p align="center"><img src="assets/compare.png" width="100%" alt="Ollama and LM Studio put whole layers on the GPU, and GPU and CPU take turns. LocalMaxxer keeps the most-used experts of every layer on the GPU, and GPU and CPU work at the same time."></p>

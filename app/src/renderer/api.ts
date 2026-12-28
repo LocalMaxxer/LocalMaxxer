@@ -56,6 +56,7 @@ export interface LmxBridge {
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
+  api(patch?: { enabled?: boolean }): Promise<{ enabled: boolean; port: number } | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
   hubSearch(q: string): Promise<{ hits?: HubHit[]; error?: string } | null>;

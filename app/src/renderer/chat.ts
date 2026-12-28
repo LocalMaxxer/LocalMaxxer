@@ -228,8 +228,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
   let agentCfg: AgentSettings | null = null;
   let maxSpeed = true;
+  let apiOn = false;
   void window.lmx.perf().then((p) => {
     maxSpeed = p?.maxSpeed !== false;
+  });
+  void window.lmx.api().then((p) => {
+    apiOn = !!p?.enabled;
+    sendApi();
   });
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
@@ -660,6 +665,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const canSkill = () => !isVideoChat() && !isPcChat() && !current?.jobId;
   const idleMins = () => store.load<number>('idleMins', 15);
   const sendIdle = () => send({ type: 'config', idle_unload_secs: idleMins() * 60 });
+  const sendApi = () => send({ type: 'config', api: apiOn });
   let clearArmed = false;
   let clearTimer: number | undefined;
   let section = 'about';
@@ -1845,6 +1851,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           setRow('Maximum speed', maxSpeed ? `On, for every model. Turn it off if your ${PC} gets too loud or hot.` : 'Off: quieter and cooler, but slower, most of all with long prompts.', h('button', {
             class: `switch ${maxSpeed ? 'on' : ''}`, role: 'switch', 'aria-checked': String(maxSpeed), type: 'button', disabled: !!active,
             onclick: async () => { const p = await window.lmx.perf({ maxSpeed: !maxSpeed }); maxSpeed = !!p?.maxSpeed; toast(maxSpeed ? 'Maximum speed on. The engine restarted.' : 'Maximum speed off. The engine restarted.'); renderModels(); },
+          }, h('span', { class: 'knob' }))),
+          setRow('Local API server', apiOn ? 'On. OpenAI-compatible apps can talk to your model at http://127.0.0.1:8317. Only apps on this computer can connect.' : 'Off. Turn it on to use OpenAI-compatible apps (Open WebUI, Cursor, Continue, the openai SDKs) with your local model.', h('button', {
+            class: `switch ${apiOn ? 'on' : ''}`, role: 'switch', 'aria-checked': String(apiOn), type: 'button', disabled: !!active,
+            onclick: async () => { const p = await window.lmx.api({ enabled: !apiOn }); apiOn = !!p?.enabled; sendApi(); toast(apiOn ? 'Local API server on at http://127.0.0.1:8317.' : 'Local API server off.'); renderModels(); },
           }, h('span', { class: 'knob' }))),
           setRow('Turn the model off when idle', 'Frees all its memory after a quiet period. It reloads on your next message.',
             select([['0', 'Never'], ['5', 'After 5 min'], ['15', 'After 15 min'], ['30', 'After 30 min'], ['60', 'After 1 hour']].map(([value, label]) => ({ value, label })), String(idleMins()), (v) => {
