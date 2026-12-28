@@ -638,11 +638,17 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
         let probe = crate::hw::probe();
         match probe.compute_gpu().map(|g| (g.index, g.usable_vram_bytes())) {
             Some((i, full)) => {
-                let step: u64 = 384 << 20;
+                // Shrink the expert cache until the driver accepts the allocations. One fixed
+                // margin is not enough on every driver: Windows AMD cards can reject the last
+                // small allocations (a few MB) when VRAM is planned right up to the budget, and
+                // the app would then fall back to CPU-only answers. Give the retry room for a
+                // few GB, but never cut more than a quarter of the card's usable VRAM.
+                let step: u64 = 512 << 20;
+                let max_cut = (full / 4).min(8 * step);
                 let mut cut: u64 = 0;
                 loop {
                     let budget = full.saturating_sub(cut);
-                    let retry = cut < 3 * step;
+                    let retry = cut < max_cut;
                     match GpuModel::load(Arc::clone(&model), i, context, budget, tdir.is_some()) {
                         Ok(mut g) => {
                             ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9));
