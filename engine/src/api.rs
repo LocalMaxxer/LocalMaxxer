@@ -632,3 +632,376 @@ fn answer(stream: &mut TcpStream, rx: &Receiver<Json>, mut reply: Reply, streami
         wrote = Instant::now();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Sender};
+
+    const JSON: &str = "Host: localhost\r\nContent-Type: application/json\r\n";
+
+    /// A connected (client, server).
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+
+    fn served() -> TcpStream {
+        let (client, server) = pair();
+        std::thread::spawn(move || handle_conn(server, &Arc::new(Api::new(None, 4096))));
+        client
+    }
+
+    fn rest(mut client: TcpStream) -> String {
+        let mut out = String::new();
+        client.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    fn ask(raw: impl AsRef<[u8]>) -> String {
+        let mut client = served();
+        client.write_all(raw.as_ref()).unwrap();
+        rest(client)
+    }
+
+    fn post(body: impl AsRef<[u8]>) -> String {
+        let body = body.as_ref();
+        ask([format!("POST /v1/chat/completions HTTP/1.1\r\n{JSON}Content-Length: {}\r\n\r\n", body.len()).as_bytes(), body].concat())
+    }
+
+    fn status(reply: &str) -> u16 {
+        reply.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+
+    /// The status and code of an error reply, after checking its shape.
+    fn error(reply: &str) -> (u16, Option<String>) {
+        let body = crate::json::parse(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+        let e = body.get("error").unwrap();
+        assert!(e.str_of("message").is_some() && e.str_of("type").is_some() && e.get("param").is_some());
+        (status(reply), e.get("code").unwrap().as_str().map(str::to_string))
+    }
+
+    fn ev(json: &str) -> Json {
+        crate::json::parse(json).unwrap()
+    }
+
+    fn tokens(text: &str, count: usize) -> Json {
+        Json::obj().set("type", "tokens").set("text", text).set("count", count)
+    }
+
+    fn redo(text: &str) -> Json {
+        tokens(text, 0).set("redo", true)
+    }
+
+    fn done() -> Json {
+        ev(r#"{"type":"done","stats":{"prompt_tokens":3,"tokens":5}}"#)
+    }
+
+    fn reply(hold: usize) -> Reply {
+        Reply::new("id", "m", 100, hold)
+    }
+
+    /// The deltas of a piece of stream.
+    fn deltas(sse: &str) -> Vec<Json> {
+        sse.split("\n\n").filter_map(|l| l.strip_prefix("data: ")).filter(|l| *l != "[DONE]").map(|l| ev(l).get("choices").unwrap().as_arr().unwrap()[0].get("delta").unwrap().clone()).collect()
+    }
+
+    fn text_of(sse: &str) -> String {
+        deltas(sse).iter().filter_map(|d| d.str_of("content")).collect()
+    }
+
+    fn asked(body: &str) -> Result<Ask, Fail> {
+        ask_of(&ev(body))
+    }
+
+    fn with(fields: &str) -> Result<Ask, Fail> {
+        asked(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],{fields}}}"#))
+    }
+
+    #[test]
+    fn health_answers_local_names() {
+        for (path, host) in [("/health", "localhost:1"), ("/health", "127.0.0.1"), ("/health?x=1", "LOCALHOST")] {
+            let r = ask(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n"));
+            assert_eq!(status(&r), 200);
+            assert!(r.ends_with(r#"{"status":"ok"}"#));
+        }
+    }
+
+    #[test]
+    fn web_pages_are_refused() {
+        for headers in ["", "Host: evil.example\r\n", "Host: 127.0.0.1.evil.example\r\n", "Host: localhost\r\nOrigin: null\r\n", "Host: localhost\r\nOrigin: http://localhost:3000\r\n"] {
+            for first in ["GET /health", "OPTIONS /v1/chat/completions"] {
+                let r = ask(format!("{first} HTTP/1.1\r\n{headers}\r\n"));
+                assert_eq!(error(&r).0, 403, "{headers}");
+                assert!(!r.to_lowercase().contains("access-control"));
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_path_and_wrong_method() {
+        assert_eq!(error(&ask("GET /nope HTTP/1.1\r\nHost: localhost\r\n\r\n")).0, 404);
+        for (first, allow) in [("GET /v1/chat/completions", "Allow: POST\r\n"), ("POST /v1/models", "Allow: GET\r\n")] {
+            let r = ask(format!("{first} HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            assert_eq!(error(&r).0, 405);
+            assert!(r.contains(allow));
+        }
+    }
+
+    #[test]
+    fn content_type_must_be_json() {
+        let send = |kind: &str| error(&ask(format!("POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: {kind}\r\nContent-Length: 2\r\n\r\n{{}}"))).0;
+        assert_eq!(send("text/plain"), 415);
+        assert_eq!(send("application/json; charset=utf-8"), 400); // gets as far as the missing messages
+    }
+
+    #[test]
+    fn bad_sizes() {
+        for (headers, want) in [("Transfer-Encoding: chunked\r\n", 411), ("", 411), ("Content-Length: x\r\n", 400), ("Content-Length: 99999999999\r\n", 413)] {
+            assert_eq!(error(&ask(format!("POST /v1/chat/completions HTTP/1.1\r\n{JSON}{headers}\r\n"))).0, want, "{headers}");
+        }
+        assert_eq!(error(&ask(format!("GET /health HTTP/1.1\r\nX: {}", "x".repeat(MAX_HEAD)))).0, 431);
+    }
+
+    #[test]
+    fn expect_continue() {
+        let mut client = served();
+        client.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\n{JSON}Expect: 100-continue\r\nContent-Length: 2\r\n\r\n").as_bytes()).unwrap();
+        let mut line = [0u8; 25];
+        client.read_exact(&mut line).unwrap();
+        assert_eq!(&line, b"HTTP/1.1 100 Continue\r\n\r\n");
+        client.write_all(b"{}").unwrap();
+        assert_eq!(error(&rest(client)).0, 400);
+    }
+
+    #[test]
+    fn bad_bodies() {
+        assert_eq!(error(&post("{")).0, 400);
+        assert_eq!(error(&post(b"\"\xff\"")).0, 400);
+        assert_eq!(error(&post(r#"{"model":"nope","messages":[{"role":"user","content":"hi"}]}"#)), (404, Some("model_not_found".into())));
+    }
+
+    #[test]
+    fn split_body_and_unread_body() {
+        let mut client = served();
+        client.write_all(format!("POST /v1/chat/completions HTTP/1.1\r\n{JSON}Content-Length: 4\r\n\r\n").as_bytes()).unwrap();
+        for part in [b"{ ", b" }"] {
+            std::thread::sleep(Duration::from_millis(30));
+            client.write_all(part).unwrap();
+        }
+        assert_eq!(error(&rest(client)).0, 400);
+
+        let body = "x".repeat(1024 * 1024);
+        assert_eq!(error(&ask(format!("POST /nope HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()))).0, 404);
+    }
+
+    #[test]
+    fn token_limits() {
+        assert_eq!(with(r#""max_tokens":5,"max_completion_tokens":7"#).unwrap().max_tokens, 7);
+        assert_eq!(with(r#""max_tokens":5,"max_completion_tokens":null"#).unwrap().max_tokens, 5);
+        assert_eq!(with(r#""max_tokens":null"#).unwrap().max_tokens, usize::MAX);
+        for bad in ["0", "-1", r#""100""#] {
+            assert_eq!(with(&format!(r#""max_tokens":{bad}"#)).err().unwrap().status, 400, "{bad}");
+        }
+    }
+
+    #[test]
+    fn roles_and_content() {
+        let one = |m: &str| asked(&format!(r#"{{"messages":[{m}]}}"#)).map(|a| (a.messages[0].role.clone(), a.messages[0].content.clone())).map_err(|f| f.status);
+        let ok = |role: &str, content: &str| Ok((role.to_string(), content.to_string()));
+        assert_eq!(one(r#"{"role":"developer","content":"a"}"#), ok("system", "a"));
+        assert_eq!(one(r#"{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}"#), ok("user", "a\nb"));
+        assert_eq!(one(r#"{"role":"assistant","content":null}"#), ok("assistant", ""));
+        for bad in [r#"{"role":"robot","content":"a"}"#, r#"{"content":"a"}"#, r#"{"role":"user","content":1}"#, r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}"#] {
+            assert_eq!(one(bad), Err(400), "{bad}");
+        }
+        assert_eq!(asked(r#"{"messages":[]}"#).err().unwrap().status, 400);
+    }
+
+    #[test]
+    fn unsupported_fields() {
+        for bad in [r#""n":2"#, r#""response_format":{"type":"json_object"}"#, r#""stream":"yes""#] {
+            assert_eq!(with(bad).err().unwrap().status, 400, "{bad}");
+        }
+        assert!(with(r#""n":1,"tools":[],"tool_choice":"auto","stop":["x"],"response_format":{"type":"text"},"whatever":1"#).is_ok());
+    }
+
+    #[test]
+    fn whole_answer_after_redo() {
+        let mut r = reply(HOLD);
+        for e in [tokens("old", 90), redo("new"), tokens(" text", 2), done()] {
+            r.take(&e).unwrap();
+        }
+        let body = ev(&r.whole());
+        let choice = &body.get("choices").unwrap().as_arr().unwrap()[0];
+        assert_eq!(choice.get("message").unwrap().str_of("content"), Some("new text"));
+        assert_eq!(choice.str_of("finish_reason"), Some("stop"));
+        assert_eq!(body.get("usage").unwrap().num_of("total_tokens"), Some(8.0));
+    }
+
+    #[test]
+    fn stream_waits_until_text_is_final() {
+        let mut r = reply(HOLD);
+        r.take(&tokens("old", 72)).unwrap();
+        assert_eq!(r.chunks(), "");
+        r.take(&redo("")).unwrap();
+        r.take(&tokens("new", 72)).unwrap();
+        assert_eq!(r.chunks(), "");
+        r.take(&tokens(" text", 1)).unwrap();
+        let first = deltas(&r.chunks());
+        assert_eq!((first.len(), first[0].str_of("role"), first[0].str_of("content")), (1, Some("assistant"), Some("new text")));
+        assert_eq!(r.chunks(), "");
+        r.take(&tokens(" more", 1)).unwrap();
+        let next = deltas(&r.chunks());
+        assert_eq!((next.len(), next[0].get("role"), next[0].str_of("content")), (1, None, Some(" more")));
+    }
+
+    #[test]
+    fn stream_can_wait_for_the_end() {
+        let mut r = reply(usize::MAX);
+        r.take(&tokens("all", 5000)).unwrap();
+        assert_eq!(r.chunks(), "");
+        r.take(&done()).unwrap();
+        let out = r.chunks();
+        assert_eq!(text_of(&out), "all");
+        assert!(out.contains(r#""finish_reason":"stop""#) && out.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn late_redo_continues_after_a_blank_line() {
+        let mut r = reply(HOLD);
+        r.take(&tokens("old", 73)).unwrap();
+        let mut out = r.chunks();
+        for e in [redo(""), tokens("new", 1), done()] {
+            r.take(&e).unwrap();
+            out.push_str(&r.chunks());
+        }
+        assert_eq!(text_of(&out), "old\n\nnew");
+    }
+
+    #[test]
+    fn thinking_stays_inside() {
+        let mut r = reply(0);
+        r.take(&tokens("secret", 80).set("think", true)).unwrap();
+        assert_eq!(r.chunks(), "");
+        r.take(&done()).unwrap();
+        let out = r.chunks();
+        assert!(!out.contains("secret") && out.contains(r#""finish_reason":"stop""#) && out.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn finish_reasons() {
+        let full = ev(r#"{"type":"done","stats":{"tokens":5,"context_full":true}}"#);
+        let stopped = ev(r#"{"type":"done","cancelled":true}"#);
+        assert_eq!(finish_of(&done(), 6, false).unwrap(), "stop");
+        assert_eq!(finish_of(&done(), 5, false).unwrap(), "length");
+        assert_eq!(finish_of(&full, 100, false).unwrap(), "length");
+        assert_eq!(finish_of(&stopped, 100, false).unwrap_err().status, 500);
+        assert_eq!(finish_of(&done(), 100, true).unwrap_err().status, 500);
+    }
+
+    const TOO_LONG: &str = "This chat is 9000 tokens long, which is more than the context length of 4096 tokens. Compact the chat, raise the context length, or start a new chat.";
+
+    #[test]
+    fn engine_errors() {
+        let f = engine_fail(TOO_LONG);
+        assert_eq!((f.status, f.code, f.message.as_str()), (400, Some("context_length_exceeded"), TOO_LONG));
+        let f = engine_fail("something else");
+        assert_eq!((f.status, f.code), (500, None));
+    }
+
+    /// Runs `answer` on these events; its result and what the client got.
+    fn answered(events: &[Json], streaming: bool) -> (Result<(), Fail>, String) {
+        let (client, mut server) = pair();
+        let (tx, rx) = channel();
+        for e in events {
+            tx.send(e.clone()).unwrap();
+        }
+        drop(tx);
+        let result = answer(&mut server, &rx, reply(0), streaming);
+        drop(server);
+        (result, rest(client))
+    }
+
+    #[test]
+    fn errors_before_and_after_the_first_output() {
+        let error = Json::obj().set("type", "error").set("message", TOO_LONG);
+        for streaming in [true, false] {
+            let (result, got) = answered(&[ev(r#"{"type":"gen_start"}"#), error.clone()], streaming);
+            assert_eq!((result.unwrap_err().status, got.as_str()), (400, ""));
+        }
+        let (result, got) = answered(&[tokens("hi", 1), error], true);
+        assert!(result.is_ok());
+        assert_eq!(got.matches("HTTP/1.1").count(), 1);
+        assert!(got.contains(r#"data: {"error":"#) && !got.contains("[DONE]"));
+    }
+
+    #[test]
+    fn engine_that_stops_without_done() {
+        for streaming in [true, false] {
+            assert_eq!(answered(&[], streaming).0.unwrap_err().status, 500);
+        }
+    }
+
+    #[test]
+    fn leaving_client_ends_the_answer() {
+        for (streaming, extra) in [(true, ""), (false, ""), (true, "more"), (false, "more")] {
+            let (mut client, mut server) = pair();
+            let (_tx, rx): (Sender<Json>, _) = channel();
+            client.write_all(extra.as_bytes()).unwrap();
+            drop(client);
+            let start = Instant::now();
+            assert!(answer(&mut server, &rx, reply(0), streaming).is_ok());
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[test]
+    fn one_slot() {
+        let api = Arc::new(Api::new(None, 4096));
+        let (client, mut server) = pair();
+        let slot = take_slot(&api, &mut server, Duration::ZERO).unwrap().unwrap();
+        assert_eq!(take_slot(&api, &mut server, Duration::from_millis(20)).err().unwrap().status, 503);
+        let freeing = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(slot);
+        });
+        let slot = take_slot(&api, &mut server, Duration::from_secs(10)).unwrap();
+        assert!(slot.is_some());
+        freeing.join().unwrap();
+        drop(client);
+        assert!(take_slot(&api, &mut server, Duration::from_secs(10)).unwrap().is_none());
+    }
+
+    #[test]
+    fn panic_in_the_engine_frees_everything() {
+        crate::ipc::API.store(true, Ordering::Relaxed);
+        let api = Arc::new(Api::new(None, 4096));
+        let (_client, mut server) = pair();
+        let id = new_id("test-");
+        let running = Running { id: id.clone(), slot: take_slot(&api, &mut server, Duration::ZERO).unwrap().unwrap() };
+        crate::lock(&api.state).gens.insert(id.clone(), Arc::new(AtomicBool::new(false)));
+        let rx = crate::ipc::subscribe(&id);
+        let engine = std::thread::spawn(move || {
+            let _running = running;
+            crate::ipc::send(&tokens("hi", 1).set("id", id));
+            panic!("on purpose");
+        });
+        assert_eq!(rx.recv().unwrap().str_of("text"), Some("hi"));
+        assert!(rx.recv().is_err());
+        assert!(engine.join().is_err());
+        assert!(crate::lock(&api.state).gens.is_empty());
+        assert!(!*api.busy());
+    }
+
+    #[test]
+    fn cancel_and_ids() {
+        let flag = Arc::new(AtomicBool::new(false));
+        drop(Cancel(Arc::clone(&flag)));
+        assert!(flag.load(Ordering::Relaxed));
+        let ids: std::collections::BTreeSet<String> = (0..1000).map(|_| new_id("x-")).collect();
+        assert_eq!(ids.len(), 1000);
+    }
+}
