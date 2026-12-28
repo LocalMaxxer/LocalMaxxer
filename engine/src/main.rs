@@ -17,6 +17,7 @@ mod iq1grid;
 mod iqgrid;
 mod json;
 mod kernels;
+mod local;
 mod model;
 #[cfg(target_arch = "aarch64")]
 mod neon;
@@ -174,6 +175,9 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
     }
     if image::BUSY.load(Ordering::SeqCst) {
         return Err("An image is being made right now. Wait for it to finish, or stop it in the Image tab.".into());
+    }
+    if local::is_local(id) {
+        local::find(id)?;
     }
     let old = lock(state).model.as_ref().filter(|m| m.engine.deep.is_some()).map(|m| Arc::downgrade(&m.engine));
     unload(&mut lock(state));
