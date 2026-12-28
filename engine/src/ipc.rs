@@ -1,21 +1,24 @@
 use crate::json::{self, Json};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
-use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
 
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 static OUT: Mutex<()> = Mutex::new(());
 
-// Subscribers: extra listeners per message id (used by the HTTP api mode).
-// stdout stays the primary channel; subscribers are a copy, never a replacement.
-type Subs = HashMap<String, Vec<mpsc::Sender<Json>>>;
-static SUBS: std::sync::LazyLock<Mutex<Subs>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+// Set in api mode: events go to the subscriber of their id and never to stdout,
+// where an unread pipe would block the engine.
+pub static API: AtomicBool = AtomicBool::new(false);
+// A failed GPU step ends in a normal `done`; the log is the only place that tells.
+pub static FAILED: AtomicBool = AtomicBool::new(false);
+
+static SUBS: Mutex<BTreeMap<String, mpsc::Sender<Json>>> = Mutex::new(BTreeMap::new());
 
 pub fn subscribe(id: &str) -> mpsc::Receiver<Json> {
     let (tx, rx) = mpsc::channel();
-    SUBS.lock().unwrap_or_else(|e| e.into_inner()).entry(id.to_string()).or_default().push(tx);
+    SUBS.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_string(), tx);
     rx
 }
 
@@ -24,16 +27,12 @@ pub fn unsubscribe(id: &str) {
 }
 
 pub fn send(msg: &Json) {
-    if let Some(id) = msg.str_of("id") {
-        let senders: Option<Vec<mpsc::Sender<Json>>> = SUBS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
-        if let Some(list) = senders {
-            for tx in &list {
-                let _ = tx.send(msg.clone());
-            }
+    if API.load(Ordering::Relaxed) {
+        let subs = SUBS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = msg.str_of("id").and_then(|id| subs.get(id)) {
+            let _ = tx.send(msg.clone());
         }
-        if matches!(msg.str_of("type"), Some("done") | Some("error")) {
-            SUBS.lock().unwrap_or_else(|e| e.into_inner()).remove(id);
-        }
+        return;
     }
     let body = msg.to_string();
     let len = (body.len() as u32).to_le_bytes();
@@ -65,5 +64,9 @@ pub fn read_frame(r: &mut impl Read) -> io::Result<Option<Json>> {
 }
 
 pub fn log(level: &str, msg: impl AsRef<str>) {
-    eprintln!("[{level}] {}", msg.as_ref());
+    let msg = msg.as_ref();
+    if msg.starts_with("GPU forward failed") {
+        FAILED.store(true, Ordering::Relaxed);
+    }
+    eprintln!("[{level}] {msg}");
 }
