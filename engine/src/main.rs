@@ -17,6 +17,7 @@ mod iq1grid;
 mod iqgrid;
 mod json;
 mod kernels;
+mod local;
 mod model;
 #[cfg(target_arch = "aarch64")]
 mod neon;
@@ -175,6 +176,9 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
     if image::BUSY.load(Ordering::SeqCst) {
         return Err("An image is being made right now. Wait for it to finish, or stop it in the Image tab.".into());
     }
+    if local::is_local(id) {
+        local::find(id)?;
+    }
     let old = lock(state).model.as_ref().filter(|m| m.engine.deep.is_some()).map(|m| Arc::downgrade(&m.engine));
     unload(&mut lock(state));
     if let Some(old) = old {
@@ -215,13 +219,16 @@ fn memory_report(state: &Shared) -> Json {
         .set("model", s.model.as_ref().map(|m| m.id.clone()))
 }
 
+fn downloaded() -> Vec<Json> {
+    catalog::MODELS.iter().filter(|m| runtime::find_model_file(m.id).is_some()).map(|m| Json::from(m.id)).chain(local::items().into_iter().filter(|m| m.problem.is_none()).map(|m| Json::from(m.entry.id))).collect()
+}
+
 fn handle(msg: Json, state: &Shared) {
     let typ = msg.str_of("type").unwrap_or("").to_string();
     let id = msg.str_of("id").map(str::to_string);
     match typ.as_str() {
         "hello" => {
-            let downloaded: Vec<Json> = catalog::MODELS.iter().filter(|m| runtime::find_model_file(m.id).is_some()).map(|m| Json::from(m.id)).collect();
-            ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded));
+            ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded()));
             ipc::send(&model_state(&lock(state), "status"));
         }
 
