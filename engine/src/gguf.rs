@@ -292,6 +292,9 @@ impl Gguf {
             for _ in 0..n_dims {
                 dims.push(rd.u64()?);
             }
+            if dims.contains(&0) {
+                return Err(format!("tensor {name}: a dimension is zero"));
+            }
             let ggml_type = rd.u32()?;
             let offset = rd.u64()?;
             let (tname, blk, bsz) = type_info(ggml_type).ok_or(format!("tensor {name}: unknown type {ggml_type}"))?;
@@ -378,7 +381,7 @@ impl Model {
     }
 }
 
-fn split_pattern(name: &str) -> Option<(String, u32, String)> {
+pub(crate) fn split_pattern(name: &str) -> Option<(String, u32, String)> {
     let idx = name.rfind("-of-")?;
     let (head, tail) = name.split_at(idx);
     let total: u32 = tail.get(4..9)?.parse().ok()?;
