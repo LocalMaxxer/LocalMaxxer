@@ -1,12 +1,12 @@
 #[derive(Clone, Copy)]
-pub struct ModelSpec {
-    pub id: &'static str,
+pub struct ModelSpec<'a> {
+    pub id: &'a str,
     pub arch: &'static str,
-    pub name: &'static str,
-    pub short: &'static str,
+    pub name: &'a str,
+    pub short: &'a str,
     pub maker: &'static str,
     pub released: &'static str,
-    pub context: &'static str,
+    pub context: &'a str,
     pub blurb: &'static str,
     pub aa_index: Option<f64>,
     pub smarts: u8,

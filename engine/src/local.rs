@@ -1,3 +1,4 @@
+use crate::catalog::{self, ModelSpec, Variant};
 use crate::gguf::{split_pattern, Gguf, Model};
 use crate::{ipc, json, quant, runtime};
 use std::collections::HashSet;
@@ -12,7 +13,6 @@ const ARCH: &str = "qwen4exp";
 pub struct Entry {
     pub id: String,
     pub path: PathBuf,
-    #[allow(dead_code)]
     pub name: String,
 }
 
@@ -130,6 +130,85 @@ pub fn check(path: &Path) -> Result<Model, String> {
         return Err(format!("The model file {} does not contain everything a Qwen 4 model needs ({what} is missing). Download it again or choose another file.", name_of(&paths[0])));
     }
     Ok(model)
+}
+
+pub struct Item {
+    pub entry: Entry,
+    context: String,
+    base: ModelSpec<'static>,
+    pub variant: Variant,
+    pub problem: Option<String>,
+}
+
+impl Item {
+    pub fn spec(&self) -> ModelSpec<'_> {
+        ModelSpec { id: &self.entry.id, name: &self.entry.name, short: &self.entry.name, context: &self.context, ..self.base }
+    }
+}
+
+pub fn items() -> Vec<Item> {
+    entries().into_iter().map(item).collect()
+}
+
+fn item(entry: Entry) -> Item {
+    let like = catalog::MODELS.iter().find(|m| m.arch == ARCH).expect("the catalog has a qwen4exp model");
+    let mut base = ModelSpec { maker: "Local file", released: "", blurb: "Imported from this PC.", aa_index: None, smarts: 0, has_mtp: false, variants: &[], ..*like };
+    let q = like.variants[0];
+    let mut variant = Variant { id: "local", label: "Local file", note: "Imported from this PC", dir: "", quality: 3, ..q };
+    let problem = match resolve_in(vec![entry.clone()], &entry.id).and_then(|p| check(&p)) {
+        Ok(model) => {
+            measure(&model, &mut base, &mut variant);
+            None
+        }
+        Err(e) => Some(e),
+    };
+    Item { context: context_text(base.max_context), entry, base, variant, problem }
+}
+
+fn measure(model: &Model, spec: &mut ModelSpec<'static>, variant: &mut Variant) {
+    let num = |k: &str| model.meta().u64(&format!("{ARCH}.{k}")).unwrap_or(0);
+    let blocks = num("block_count").saturating_sub(num("nextn_predict_layers"));
+    let (mut experts, mut body, mut embed, mut side) = ((0u64, 0u64), (0u64, 0u64), 0u64, 0u64);
+    for (_, t) in model.tensors() {
+        if t.name.strip_prefix("blk.").and_then(|r| r.split('.').next()?.parse::<u64>().ok()).is_some_and(|l| l >= blocks) {
+            continue;
+        }
+        if t.name == "token_embd.weight" {
+            embed += t.n_elements;
+        } else if t.name == "per_layer_token_embd.weight" {
+            side += t.n_bytes;
+        } else {
+            let sum = if t.name.ends_with("_exps.weight") { &mut experts } else { &mut body };
+            sum.0 += t.n_elements;
+            sum.1 += t.n_bytes;
+        }
+    }
+    let per_block = num("expert_count").max(1);
+    let scale = blocks as f64 / spec.layers as f64;
+    let bpw = |(elements, bytes): (u64, u64)| bytes as f64 * 8.0 / elements.max(1) as f64;
+    spec.expert_params = experts.0 as f64;
+    spec.expert_count = blocks.saturating_mul(per_block).clamp(1, u32::MAX as u64) as u32;
+    spec.routed_params_per_token = experts.0 as f64 * num("expert_used_count") as f64 / per_block as f64;
+    spec.body_params = body.0 as f64;
+    spec.embed_params = embed as f64;
+    spec.side_table_gb = side as f64 / 1e9;
+    spec.kv_gb_32k *= scale;
+    spec.kv_kb_per_token *= scale;
+    spec.layers = blocks as u32;
+    if let Some(n) = Some(num("context_length")).filter(|n| *n > 0) {
+        spec.max_context = n.min(u32::MAX as u64) as u32;
+    }
+    variant.expert_bpw = bpw(experts);
+    variant.body_bpw = bpw(body);
+    variant.download_gb = model.shards.iter().map(|s| s.file_len).sum::<u64>() as f64 / 1e9;
+}
+
+fn context_text(n: u32) -> String {
+    match n {
+        1_000_000.. => format!("{}M tokens", (n as f64 / 1048576.0).round()),
+        1000.. => format!("{}K tokens", if n % 1000 == 0 { n / 1000 } else { n / 1024 }),
+        _ => format!("{n} tokens"),
+    }
 }
 
 const NUMBERS: &[&str] = &[
@@ -524,6 +603,67 @@ mod tests {
         kv.push(("split.count".into(), V::U(3)));
         let e = fails(&d.put("renamed.gguf", &gguf(&kv, &t[..10])));
         assert_eq!(e, "The file renamed.gguf is one of 3 parts of a model. Put all parts in the same folder and keep their original names, which end in -00001-of-00003.gguf and so on.");
+    }
+
+    fn entry(id: &str, path: &Path) -> Entry {
+        Entry { id: id.into(), path: path.into(), name: "My model".into() }
+    }
+
+    fn budget() -> crate::tuner::Budget {
+        crate::tuner::Budget { cpu_only: false, usable_vram_gib: 7.0, ram_total_gib: 32.0, ram_budget_gib: 24.0, gpu_bw_gbs: 250.0, ram_bw_gbs: 60.0, pcie_gbs: 12.0, measured: true }
+    }
+
+    #[test]
+    fn numbers_of_a_local_model() {
+        let d = Tmp::new();
+        let mut kv = meta(ARCH);
+        kv.push((format!("{ARCH}.context_length"), V::U(131072)));
+        let bytes = gguf(&kv, &tensors(true));
+        let i = item(entry("local:1f", &d.put("m.gguf", &bytes)));
+        assert_eq!(i.problem, None);
+        let m = i.spec();
+        assert_eq!((m.id, m.name, m.short, m.context, m.max_context), ("local:1f", "My model", "My model", "128K tokens", 131072));
+        assert_eq!((m.expert_params, m.expert_count, m.routed_params_per_token), (192.0, 4, 96.0));
+        assert_eq!((m.body_params, m.embed_params, m.side_table_gb), (550.0, 32.0, 64.0 / 1e9));
+        assert_eq!((m.layers, m.kv_gb_32k, m.kv_kb_per_token), (2, 0.45 * (2.0 / 40.0), 11.5 * (2.0 / 40.0)));
+        assert_eq!((i.variant.id, i.variant.expert_bpw, i.variant.body_bpw, i.variant.download_gb), ("local", 32.0, 32.0, bytes.len() as f64 / 1e9));
+        assert!(m.variants.is_empty());
+
+        let mut kv = meta(ARCH);
+        kv.push((format!("{ARCH}.nextn_predict_layers"), V::U(1)));
+        let i = item(entry("local:2f", &d.put("n.gguf", &gguf(&kv, &tensors(true)))));
+        let m = i.spec();
+        assert_eq!((m.layers, m.expert_params, m.expert_count, m.routed_params_per_token, m.body_params), (1, 96.0, 2, 48.0, 366.0));
+        assert_eq!((m.context, m.max_context), ("1M tokens", 1 << 20));
+        assert_eq!([context_text(128000), context_text(4096), context_text(512)], ["128K tokens", "4K tokens", "512 tokens"]);
+    }
+
+    #[test]
+    fn local_models_in_the_list() {
+        let d = Tmp::new();
+        let items = [item(entry("local:bad", &d.0.join("gone.gguf"))), item(entry("local:good", &d.put("m.gguf", &good())))];
+        assert!(items[0].problem.as_ref().unwrap().contains("was not found"));
+        let m = items[0].spec();
+        for v in [m.expert_params, m.routed_params_per_token, m.body_params, m.embed_params, m.side_table_gb, m.kv_gb_32k, m.kv_kb_per_token, items[0].variant.expert_bpw, items[0].variant.body_bpw] {
+            assert!(v.is_finite() && v > 0.0);
+        }
+        let b = budget();
+        let text = |l: &[crate::json::Json]| l.iter().map(|j| j.to_string()).collect::<Vec<_>>();
+        let (plain, list) = (crate::tuner::model_list(&b, &[]), crate::tuner::model_list(&b, &items));
+        assert_eq!(list.len(), plain.len() + 2);
+        assert_eq!(text(&list[..plain.len()]), text(&plain));
+        assert!(plain.iter().all(|j| j.get("local").is_none() && j.get("problem").is_none()));
+        let (bad, ok) = (&list[plain.len()], &list[plain.len() + 1]);
+        assert_eq!((bad.str_of("id"), ok.str_of("id")), (Some("local:bad"), Some("local:good")));
+        assert_eq!((bad.bool_of("local"), bad.bool_of("runs"), bad.bool_of("fits"), bad.str_of("problem")), (Some(true), Some(false), Some(false), items[0].problem.as_deref()));
+        assert!(bad.get("plan").is_none());
+        assert_eq!((ok.bool_of("local"), ok.bool_of("runs"), ok.bool_of("fits"), ok.bool_of("turbo"), ok.get("problem").is_none()), (Some(true), Some(true), Some(true), Some(false), true));
+        assert!(ok.get("plan").unwrap().num_of("tok_s_high").unwrap().is_finite());
+        for j in [bad, ok] {
+            assert_eq!((j.bool_of("best"), j.bool_of("fastest")), (Some(false), Some(false)));
+            assert!(!j.to_string().contains("NaN"));
+            println!("{}", j.to_string());
+        }
     }
 
     #[test]
