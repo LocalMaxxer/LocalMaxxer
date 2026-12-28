@@ -7,9 +7,11 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { AgentBrowser, SearchEngine } from './agentBrowser';
 import { DocResult, readDoc, writeDoc } from './docs';
-import { Downloads, VariantSpec } from './downloads';
+import { Downloads, VARIANTS, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
+import { KNOWN_BUILDS } from './knownBuilds';
+import { LocalModels, officialBuilds } from './localModels';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
@@ -118,6 +120,18 @@ const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData
   engine: () => enginePath(),
   app: () => (app.isPackaged ? process.env.APPIMAGE ?? process.execPath : ''),
 });
+
+const localModels = new LocalModels(
+  {
+    models: modelsDir,
+    backups: () => app.getPath('userData'),
+    builtIn: () => [...new Set(downloads.all().map((v) => path.join(modelsDir(), v.model)))],
+    erased: () => [app.getPath('userData'), ...(process.platform !== 'darwin' && !settings.modelsDir && app.isPackaged ? [defaultModelsDir()] : [])],
+  },
+  [...officialBuilds(VARIANTS), ...KNOWN_BUILDS],
+);
+let loadedModel: string | null = null;
+let wantedModel: string | null = null;
 
 const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
   'qwen4-35b-a3b': { repos: ['unsloth/Qwen4-35B-A3B-GGUF', 'ggml-org/Qwen4-35B-A3B-GGUF'] },
@@ -268,7 +282,8 @@ let wiping = false;
 async function panic(): Promise<string[]> {
   const none = { files: [] as string[], empty: [] as string[] };
   const own = await Promise.race([downloads.ownFiles().catch(() => none), new Promise<typeof none>((r) => setTimeout(() => r(none), 5000))]);
-  const job: WipeJob = { trees: [app.getPath('userData')], ...own };
+  const imported = localModels.traces();
+  const job: WipeJob = { trees: [app.getPath('userData')], files: [...own.files, ...imported.files], empty: [...own.empty, ...imported.empty] };
   if (process.platform === 'darwin' && app.isPackaged) {
     const home = defaultModelsDir();
     const old = settings.modelsDir ? await downloads.ownFiles(home).catch(() => none) : none;
@@ -466,7 +481,12 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
 
 function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
+  loadedModel = wantedModel = null;
   engine.on('message', (m) => {
+    if (m && m.type === 'model_state') {
+      loadedModel = m.loaded === true && typeof m.model === 'string' ? m.model : null;
+      wantedModel = null;
+    }
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
       const w = ttsWait.get(m.id);
@@ -520,6 +540,7 @@ function startEngine(): void {
   });
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
+    if (!s.running) loadedModel = wantedModel = null;
     if (!s.running && pcOverlay.running()) pcOverlay.close();
     toUI({ type: 'engine_status', ...s });
   });
@@ -648,6 +669,10 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         }
         delete im.edit_of;
       }
+      if (type === 'load' || type === 'generate') {
+        const id = (msg as { model?: unknown }).model;
+        wantedModel = typeof id === 'string' ? id : null;
+      }
       if (type === 'generate') {
         const g = msg as { id?: unknown; agent?: { pc?: unknown } };
         if (g.agent?.pc === true && typeof g.id === 'string') {
@@ -719,6 +744,48 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       } catch (err) {
         return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
+    });
+
+    const badPick = (error: string) => ({ ok: false, error, missing: [], incomplete: [] });
+    ipcMain.handle('lmx:localPick', async (e) => {
+      if (!fromOurUI(e.senderFrame?.url) || !win) return badPick('bad request');
+      try {
+        const r = await dialog.showOpenDialog(win, { title: 'Choose a Qwen 4 model file', filters: [{ name: 'GGUF models', extensions: ['gguf'] }], properties: ['openFile'] });
+        if (r.canceled || !r.filePaths[0]) return null;
+        return await localModels.inspect(r.filePaths[0]);
+      } catch (err) {
+        return badPick(err instanceof Error ? err.message : String(err));
+      }
+    });
+    ipcMain.handle('lmx:localVerify', (e, token: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof token !== 'string') return { ok: false, cancelled: false, error: 'bad request' };
+      return localModels.verify(token, (p) => toUI({ type: 'local_verify', ...p }));
+    });
+    ipcMain.handle('lmx:localCancel', (e, token: unknown) => fromOurUI(e.senderFrame?.url) && typeof token === 'string' && localModels.cancel(token));
+    const unloadLocal = async (id: string) => {
+      if (loadedModel !== id && wantedModel !== id) return;
+      engine?.send({ type: 'unload' });
+      await new Promise((r) => setTimeout(r, 1500));
+    };
+    ipcMain.handle('lmx:localAdd', async (e, token: unknown, name: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof token !== 'string') return { ok: false, error: 'bad request' };
+      return localModels.add(token, name, unloadLocal);
+    });
+    ipcMain.handle('lmx:localList', (e) => (fromOurUI(e.senderFrame?.url) ? localModels.list() : null));
+    ipcMain.handle('lmx:localRename', (e, id: unknown, name: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return { ok: false, error: 'bad request' };
+      return localModels.rename(id, name);
+    });
+    ipcMain.handle('lmx:localRemove', async (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return { ok: false, error: 'bad request' };
+      if (localModels.find(id)) await unloadLocal(id);
+      return localModels.remove(id);
+    });
+    ipcMain.handle('lmx:localReveal', (e, id: unknown) => {
+      const m = fromOurUI(e.senderFrame?.url) && typeof id === 'string' ? localModels.find(id) : null;
+      if (!m || !fsSync.existsSync(m.path)) return false;
+      shell.showItemInFolder(m.path);
+      return true;
     });
 
     ipcMain.handle('lmx:download', async (e, req: unknown) => {
