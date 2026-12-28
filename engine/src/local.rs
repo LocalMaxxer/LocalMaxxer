@@ -1,9 +1,11 @@
 use crate::catalog::{self, ModelSpec, Variant};
 use crate::gguf::{split_pattern, Gguf, Model};
+use crate::tokenizer::Tokenizer;
 use crate::{ipc, json, quant, runtime};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
 pub const PREFIX: &str = "local:";
@@ -114,6 +116,9 @@ pub fn check(path: &Path) -> Result<Model, String> {
     if let Some(p) = gone.first() {
         return Err(incomplete(p));
     }
+    if path.file_name().and_then(|n| n.to_str()).and_then(split_pattern).is_some_and(|s| s.1 == 0) {
+        return Err(format!("The name of the model file {} is not valid, because it says that the model has 0 parts. Give the file its original name and add it again.", name_of(path)));
+    }
     let model = Model { shards: paths.iter().map(|p| open(p)).collect::<Result<_, _>>()?, missing: Vec::new() };
     let arch = model.meta().str("general.architecture").unwrap_or("unknown");
     if arch != ARCH {
@@ -126,8 +131,18 @@ pub fn check(path: &Path) -> Result<Model, String> {
     if let Some((g, t)) = model.tensors().find(|(_, t)| !quant::supported(t.ggml_type)) {
         return Err(format!("The model file {} uses the format {}, which is not supported. Choose a version in another format, for example Q4_K_M.", name_of(&g.path), t.type_name()));
     }
+    if !model.tensors().any(|(_, t)| t.name == PLE_TABLE) {
+        return Err(format!("The model file {} was made without the PLE table (per_layer_token_embd) that Qwen 4 needs. Choose a complete version of this model.", name_of(&paths[0])));
+    }
     if let Some(what) = lacks(&model) {
         return Err(format!("The model file {} does not contain everything a Qwen 4 model needs ({what} is missing). Download it again or choose another file.", name_of(&paths[0])));
+    }
+    if Tokenizer::pre_of(model.meta()).is_err() {
+        let kind = |k: &str| model.meta().str(k).unwrap_or("unknown");
+        return Err(format!("The model file {} uses the tokenizer '{}' ({}), which is not supported. Choose another version of this model.", name_of(&paths[0]), kind("tokenizer.ggml.pre"), kind("tokenizer.ggml.model")));
+    }
+    if let Some(what) = misfit(&model) {
+        return Err(format!("The model file {} is damaged or was converted incorrectly ({what} has an unexpected size). Download it again or choose another file.", name_of(&paths[0])));
     }
     Ok(model)
 }
@@ -150,19 +165,25 @@ pub fn items() -> Vec<Item> {
     entries().into_iter().map(item).collect()
 }
 
+type Known = HashMap<PathBuf, (u64, ModelSpec<'static>, Variant)>;
+
 fn item(entry: Entry) -> Item {
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
     let like = catalog::MODELS.iter().find(|m| m.arch == ARCH).expect("the catalog has a qwen4exp model");
     let mut base = ModelSpec { maker: "Local file", released: "", blurb: "Imported from this PC.", aa_index: None, smarts: 0, has_mtp: false, variants: &[], ..*like };
     let q = like.variants[0];
     let mut variant = Variant { id: "local", label: "Local file", note: "Imported from this PC", dir: "", quality: 3, ..q };
-    let problem = match resolve_in(vec![entry.clone()], &entry.id).and_then(|p| check(&p)) {
-        Ok(model) => {
-            measure(&model, &mut base, &mut variant);
-            None
+    let problem = resolve_in(vec![entry.clone()], &entry.id).and_then(|path| {
+        let print = print_of(&path);
+        if let Some(k) = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&path)).filter(|k| k.0 == print) {
+            (base, variant) = (k.1, k.2);
+            return Ok(());
         }
-        Err(e) => Some(e),
-    };
-    Item { context: context_text(base.max_context), entry, base, variant, problem }
+        measure(&check(&path)?, &mut base, &mut variant);
+        KNOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(path, (print, base, variant));
+        Ok(())
+    });
+    Item { context: context_text(base.max_context), entry, base, variant, problem: problem.err() }
 }
 
 fn measure(model: &Model, spec: &mut ModelSpec<'static>, variant: &mut Variant) {
@@ -219,13 +240,19 @@ const NUMBERS: &[&str] = &[
 const MIXER: &[&str] = &["attn_qkv_gate.weight", "ssm_beta_alpha.weight", "ssm_conv1d.weight", "ssm_a", "ssm_dt.bias", "ssm_norm.weight", "ssm_out.weight"];
 const ATTENTION: &[&str] = &["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"];
 const INDEXER: &[&str] = &["indexer.q_proj.weight", "indexer.k_proj.weight", "indexer.q_norm.weight", "indexer.k_norm.weight"];
+const PLE_TABLE: &str = "per_layer_token_embd.weight";
 const PLE: &[&str] = &["ple_key.weight", "ple_value.weight", "ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight", "ple_conv1d.weight"];
+
+fn ints(model: &Model, k: &str) -> Vec<u64> {
+    model.meta().get(&format!("{ARCH}.{k}")).and_then(|v| v.as_arr()).map(|a| a.iter().filter_map(|v| v.as_u64()).collect()).unwrap_or_default()
+}
 
 fn lacks(model: &Model) -> Option<String> {
     let meta = model.meta();
     let key = |k: &str| format!("{ARCH}.{k}");
     let num = |k: &str| meta.u64(&key(k)).unwrap_or(0);
     let len = |k: &str| meta.get(k).and_then(|v| v.as_arr()).map(|a| a.len() as u64).unwrap_or(0);
+    let known = |k: &str| ints(model, k).len() as u64;
     if let Some(k) = NUMBERS.iter().find(|k| meta.u64(&key(k)).is_none()) {
         return Some(key(k));
     }
@@ -233,15 +260,14 @@ fn lacks(model: &Model) -> Option<String> {
     let ple = meta.get(&key("ple.layers")).and_then(|v| v.as_arr()).and_then(|a| a.first()).and_then(|v| v.as_u64());
     let heads = if ple.is_some() { num("ple.heads_per_ngram").saturating_mul(num("ple.ngram_size").saturating_sub(1)) } else { 0 };
     let (kv, rec) = (key("attention.head_count_kv"), key("attention.recurrent_layers"));
-    let sizes = meta.get(&key("ple.head_vocab_sizes")).and_then(|v| v.as_arr()).map(|a| a.iter().take_while(|v| v.as_u64().unwrap_or(0) > 0).count() as u64).unwrap_or(0);
     for (k, ok) in [
-        (key("block_count"), blocks > 0),
-        (key("ple.ngram_size"), num("ple.ngram_size") > 0),
-        (key("ssm.conv_kernel"), num("ssm.conv_kernel") > 0),
-        (kv.clone(), meta.u64(&kv).is_some() || len(&kv) >= blocks),
+        (kv.clone(), meta.u64(&kv).is_some() || known("attention.head_count_kv") >= blocks),
         (rec.clone(), len(&rec) >= blocks),
-        (key("ple.head_offsets"), len(&key("ple.head_offsets")) >= heads),
-        (key("ple.head_vocab_sizes"), sizes >= heads),
+        (key("ple.head_offsets"), known("ple.head_offsets") >= heads),
+        (key("ple.head_vocab_sizes"), known("ple.head_vocab_sizes") >= heads),
+        (key("ple.layer_multipliers"), ple.is_none() || known("ple.layer_multipliers") >= 3),
+        ("tokenizer.ggml.model".into(), meta.str("tokenizer.ggml.model").is_some()),
+        ("tokenizer.ggml.pre".into(), meta.str("tokenizer.ggml.pre").is_some()),
         ("tokenizer.ggml.tokens".into(), len("tokenizer.ggml.tokens") > 0),
         ("tokenizer.ggml.eos_token_id".into(), meta.u64("tokenizer.ggml.eos_token_id").is_some()),
     ] {
@@ -254,9 +280,6 @@ fn lacks(model: &Model) -> Option<String> {
     let has = |n: &str| names.contains(n);
     let plain = num("hyper_connection.count") <= 1 && !has("output_hc_norm.weight");
     let mut need: Vec<String> = vec!["token_embd.weight".into()];
-    if ple.is_some() {
-        need.push("per_layer_token_embd.weight".into());
-    }
     if !plain {
         need.extend(["norm", "down", "up"].map(|p| format!("output_hc_{p}.weight")));
     } else if !has("token_embd_norm.weight") {
@@ -313,23 +336,149 @@ fn lacks(model: &Model) -> Option<String> {
     need.into_iter().find(|n| !has(n))
 }
 
+fn misfit(model: &Model) -> Option<String> {
+    let opt = |k: &str| model.meta().u64(&format!("{ARCH}.{k}"));
+    let num = |k: &str| opt(k).unwrap_or(0);
+    let blocks = num("block_count").saturating_sub(num("nextn_predict_layers"));
+    let recurrent: Vec<bool> = ints(model, "attention.recurrent_layers").iter().take(blocks as usize).map(|v| *v == 1).collect();
+    let mixes = recurrent.contains(&true) as u64;
+    let (h, s, rank) = (num("embedding_length"), num("hyper_connection.count"), num("hyper_connection.low_rank"));
+    let (kh, vh, d, taps) = (num("ssm.group_count"), num("ssm.time_step_rank"), num("ssm.state_size"), num("ssm.conv_kernel"));
+    let (ne, ff) = (num("expert_count"), num("expert_feed_forward_length"));
+    let nh = num("attention.head_count");
+    let hd = opt("attention.key_length").unwrap_or(h / nh.max(1));
+    let (per, ngram, dim) = (num("ple.heads_per_ngram"), num("ple.ngram_size"), num("embedding_length_per_layer_input"));
+    for (k, v, low, high) in [
+        ("block_count", blocks, 1, 4096),
+        ("embedding_length", h, 1, 1 << 17),
+        ("hyper_connection.count", s, 1, 1024),
+        ("hyper_connection.low_rank", rank, 0, 1 << 17),
+        ("ssm.group_count", kh, mixes, 1 << 16),
+        ("ssm.time_step_rank", vh, mixes, 1 << 16),
+        ("ssm.state_size", d, mixes, 1 << 14),
+        ("ssm.conv_kernel", taps, 2 * mixes, 1024),
+        ("expert_count", ne, 1, 1 << 16),
+        ("expert_used_count", num("expert_used_count"), 1, ne),
+        ("expert_feed_forward_length", ff, 1, 1 << 20),
+        ("attention.head_count", nh, 1, 1 << 16),
+        ("attention.key_length", hd, 1, 1 << 16),
+        ("rope.dimension_count", num("rope.dimension_count"), 0, if recurrent.contains(&false) { hd } else { 1 << 16 }),
+        ("rope.dimension_count_swa", num("rope.dimension_count_swa"), 0, 1 << 16),
+        ("ple.heads_per_ngram", per, 0, 4096),
+        ("ple.ngram_size", ngram, 1, 1024),
+        ("embedding_length_per_layer_input", dim, 0, 1 << 17),
+    ] {
+        if v < low || v > high {
+            return Some(format!("{ARCH}.{k}"));
+        }
+    }
+
+    let sizes: HashMap<&str, (u64, u64)> = model.tensors().map(|(_, t)| (t.name.as_str(), (t.dims[0], t.n_elements / t.dims[0]))).collect();
+    let mut bad: Option<String> = None;
+    let mut fit = |n: String, ok: &dyn Fn(u64, u64) -> bool| {
+        if bad.is_none() && sizes.get(n.as_str()).is_some_and(|&(c, r)| !ok(c, r)) {
+            bad = Some(n);
+        }
+    };
+    let (wide, vocab) = (h * s, sizes.get("token_embd.weight").map(|t| t.1).unwrap_or(0));
+    let norm = |c: u64, r: u64| c * r == wide || c * r == h;
+    let tokens = model.meta().get("tokenizer.ggml.tokens").and_then(|v| v.as_arr()).map(|a| a.len()).unwrap_or(0) as u64;
+    fit("token_embd.weight".into(), &|c, r| c == h && r >= tokens);
+    fit("output.weight".into(), &|c, r| (c, r) == (h, vocab));
+    fit("output_hc_norm.weight".into(), &norm);
+    fit("output_hc_down.weight".into(), &|c, r| c == wide && r >= rank);
+    fit("output_hc_up.weight".into(), &|c, r| (c, r) == (rank, wide));
+    let ple = ints(model, "ple.layers").first().copied();
+    let heads = per * (ngram - 1);
+    if ple.is_some() {
+        let (offsets, mods) = (ints(model, "ple.head_offsets"), ints(model, "ple.head_vocab_sizes"));
+        if mods.iter().take(heads as usize).any(|m| *m == 0) {
+            return Some(format!("{ARCH}.ple.head_vocab_sizes"));
+        }
+        let rows = offsets.iter().zip(&mods).take(heads as usize).map(|(o, m)| o.saturating_add(*m)).max().unwrap_or(0);
+        fit(PLE_TABLE.into(), &|c, r| c == dim && r >= rows);
+    }
+    let kv = ints(model, "attention.head_count_kv");
+    let mut index: Option<(u64, u64)> = None;
+    for (l, &mixer) in recurrent.iter().enumerate() {
+        let at = |n: &str| format!("blk.{l}.{n}");
+        for p in ["hc_attn", "hc_ffn"] {
+            fit(at(&format!("{p}_norm.weight")), &norm);
+            fit(at(&format!("{p}_down_inject.weight")), &|c, r| c == wide && r >= rank + s);
+            fit(at(&format!("{p}_up.weight")), &|c, r| (c, r) == (rank, wide));
+        }
+        if ple == Some(l as u64) {
+            fit(at("ple_key.weight"), &|c, r| (c, r) == (heads * dim, wide));
+            fit(at("ple_value.weight"), &|c, r| (c, r) == (heads * dim, h));
+            for n in ["ple_norm_key.weight", "ple_norm_query.weight", "ple_norm_conv.weight"] {
+                fit(at(n), &norm);
+            }
+            fit(at("ple_conv1d.weight"), &|c, r| c * r == taps.max(1) * wide);
+        }
+        if mixer {
+            fit(at("attn_qkv_gate.weight"), &|c, r| (c, r) == (h, 2 * (kh + vh) * d));
+            fit(at("ssm_beta_alpha.weight"), &|c, r| (c, r) == (h, 2 * vh));
+            fit(at("ssm_conv1d.weight"), &|c, r| c * r == taps * (2 * kh + vh) * d);
+            fit(at("ssm_a"), &|c, r| c * r >= vh);
+            fit(at("ssm_dt.bias"), &|c, r| c * r >= vh);
+            fit(at("ssm_norm.weight"), &|c, r| c * r >= d);
+            fit(at("ssm_out.weight"), &|c, r| (c, r) == (vh * d, h));
+        } else {
+            let nkv = kv.get(l).copied().filter(|_| kv.len() >= recurrent.len()).unwrap_or(num("attention.head_count_kv")).max(1);
+            if nkv > nh || nh % nkv != 0 {
+                return Some(format!("{ARCH}.attention.head_count_kv"));
+            }
+            fit(at("attn_q.weight"), &|c, r| c == h && (r == nh * hd || r == 2 * nh * hd));
+            fit(at("attn_k.weight"), &|c, r| (c, r) == (h, nkv * hd));
+            fit(at("attn_v.weight"), &|c, r| (c, r) == (h, nkv * hd));
+            fit(at("attn_output.weight"), &|c, r| (c, r) == (nh * hd, h));
+            fit(at("attn_q_norm.weight"), &|c, r| c * r >= hd);
+            fit(at("attn_k_norm.weight"), &|c, r| c * r >= hd);
+            if let (Some(q), Some(k)) = (sizes.get(at(INDEXER[0]).as_str()), sizes.get(at(INDEXER[1]).as_str())) {
+                let (iq, ik) = *index.get_or_insert((q.1, k.1));
+                fit(at(INDEXER[0]), &|c, r| (c, r) == (h, iq) && iq % ik == 0);
+                fit(at(INDEXER[1]), &|c, r| (c, r) == (h, ik));
+                fit(at(INDEXER[2]), &|c, r| c * r >= ik);
+                fit(at(INDEXER[3]), &|c, r| c * r >= ik);
+            }
+        }
+        fit(at("ffn_gate_inp.weight"), &|c, r| (c, r) == (h, ne));
+        fit(at("ffn_gate_exps.weight"), &|c, r| (c, r) == (h, ff * ne));
+        fit(at("ffn_up_exps.weight"), &|c, r| (c, r) == (h, ff * ne));
+        fit(at("ffn_gate_up_exps.weight"), &|c, r| (c, r) == (h, 2 * ff * ne));
+        fit(at("ffn_down_exps.weight"), &|c, r| (c, r) == (ff, h * ne));
+        fit(at("ffn_gate_inp_shexp.weight"), &|c, _| c == h);
+        for end in ["", "_shexp"] {
+            if let Some(&(_, mid)) = sizes.get(at(&format!("ffn_gate{end}.weight")).as_str()) {
+                fit(at(&format!("ffn_gate{end}.weight")), &|c, _| c == h);
+                fit(at(&format!("ffn_up{end}.weight")), &|c, r| (c, r) == (h, mid));
+                fit(at(&format!("ffn_down{end}.weight")), &|c, r| (c, r) == (mid, h));
+            }
+        }
+    }
+    bad
+}
+
 fn hash(h: u64, bytes: &[u8]) -> u64 {
     bytes.iter().fold(h, |h, &b| (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3))
 }
 
 const SEED: u64 = 0xcbf2_9ce4_8422_2325;
 
-pub fn state_dir(models: &Path, id: &str, path: &Path) -> PathBuf {
-    let key = id.strip_prefix(PREFIX).unwrap_or(id);
-    let key = if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()) { key.to_string() } else { format!("{:016x}", hash(SEED, key.as_bytes())) };
-    let print = shards(path).iter().fold(SEED, |h, p| {
+fn print_of(path: &Path) -> u64 {
+    shards(path).iter().fold(SEED, |h, p| {
         let meta = std::fs::metadata(p).ok();
         let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
         let time = meta.and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
         let h = hash(hash(h, name_of(p).as_bytes()), &[0]);
         hash(hash(h, &size.to_le_bytes()), &time.to_le_bytes())
-    });
-    models.join("local-state").join(key).join(format!("{print:016x}"))
+    })
+}
+
+pub fn state_dir(models: &Path, id: &str, path: &Path) -> PathBuf {
+    let key = id.strip_prefix(PREFIX).unwrap_or(id);
+    let key = if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_lowercase()) { key.to_string() } else { format!("{:016x}", hash(SEED, key.as_bytes())) };
+    models.join("local-state").join(key).join(format!("{:016x}", print_of(path)))
 }
 
 pub fn usage_path(id: &str, path: &Path) -> PathBuf {
@@ -442,6 +591,8 @@ mod tests {
         }
         kv.push(("tokenizer.ggml.tokens".into(), V::T((0..8).map(|i| format!("t{i}")).collect())));
         kv.push(("tokenizer.ggml.eos_token_id".into(), V::U(0)));
+        kv.push(("tokenizer.ggml.model".into(), V::S("gpt2")));
+        kv.push(("tokenizer.ggml.pre".into(), V::S("qwen4")));
         kv
     }
 
@@ -527,13 +678,197 @@ mod tests {
         for fused in [true, false] {
             let p = d.put("Größe Übung 1.gguf", &gguf(&meta(ARCH), &tensors(fused)));
             assert_eq!(check(&p).unwrap().shards.len(), 1);
-            let m = crate::model::Model::load(&p, 1).unwrap();
-            let mut s = m.session();
-            for tok in 1..4 {
-                let logits = m.forward(&mut s, tok, true).unwrap();
-                assert!(logits.len() == 8 && logits.iter().all(|v| v.is_finite()));
+            assert!(runs(&crate::model::Model::load(&p, 1).unwrap()));
+        }
+    }
+
+    fn runs(m: &crate::model::Model) -> bool {
+        let mut s = m.session();
+        (1..4).map(|tok| m.forward(&mut s, tok, true).unwrap()).all(|l| l.len() == 8 && l.iter().all(|v| v.is_finite()))
+    }
+
+    fn rejected_or_runs(p: &Path, what: &str) -> bool {
+        match check(p) {
+            Ok(_) => {
+                println!("accepted: {what}");
+                runs(&crate::model::Model::load(p, 1).unwrap());
+                false
+            }
+            Err(e) => {
+                assert!(e.contains("has an unexpected size") || e.contains("is missing"), "{what}: {e}");
+                true
             }
         }
+    }
+
+    #[test]
+    fn wrong_numbers_and_shapes() {
+        let d = Tmp::new();
+        let with = |k: &str, v: u32| {
+            let mut kv = meta(ARCH);
+            kv.iter_mut().find(|(n, _)| n == &format!("{ARCH}.{k}")).unwrap().1 = V::U(v);
+            d.put("m.gguf", &gguf(&kv, &tensors(true)))
+        };
+        assert_eq!(fails(&with("hyper_connection.count", 0)), "The model file m.gguf is damaged or was converted incorrectly (qwen4exp.hyper_connection.count has an unexpected size). Download it again or choose another file.");
+        for (k, v) in [("ssm.group_count", 0), ("embedding_length", u32::MAX), ("ssm.state_size", u32::MAX), ("hyper_connection.low_rank", u32::MAX)] {
+            assert!(fails(&with(k, v)).contains(&format!("({ARCH}.{k} has an unexpected size)")));
+        }
+        for k in NUMBERS.iter().filter(|k| **k != "block_count").chain(&["attention.head_count_kv"]) {
+            for v in [0, 1, 2, 3, 5, 1 << 16, u32::MAX] {
+                rejected_or_runs(&with(k, v), &format!("{k} = {v}"));
+            }
+        }
+        for fused in [true, false] {
+            for i in 0..tensors(fused).len() {
+                for j in 0..tensors(fused)[i].1.len() {
+                    for f in [|x: u64| x * 2, |x: u64| x + 1, |x: u64| (x / 2).max(1), |x: u64| (x - 1).max(1)] {
+                        let mut t = tensors(fused);
+                        let (old, new) = (t[i].1[j], f(t[i].1[j]));
+                        t[i].1[j] = new;
+                        let what = format!("{} {old} -> {new}", t[i].0);
+                        let out = rejected_or_runs(&d.put("m.gguf", &gguf(&meta(ARCH), &t)), &what);
+                        assert!(out || new >= old || what.contains("hc_") || what.contains("ple_norm"), "{what}");
+                    }
+                }
+            }
+        }
+        let mut kv = meta(ARCH);
+        kv.iter_mut().find(|(n, _)| n.ends_with("head_vocab_sizes")).unwrap().1 = V::A(vec![4, 0]);
+        assert!(fails(&d.put("m.gguf", &gguf(&kv, &tensors(true)))).contains("ple.head_vocab_sizes has"));
+    }
+
+    #[test]
+    fn official_shapes_pass() {
+        let mut kv = meta(ARCH);
+        for (k, v) in [
+            ("block_count", 3), ("nextn_predict_layers", 1), ("embedding_length", 2048), ("embedding_length_per_layer_input", 128), ("attention.head_count", 16), ("attention.head_count_kv", 2),
+            ("attention.key_length", 256), ("rope.dimension_count", 64), ("expert_count", 256), ("expert_used_count", 8), ("expert_feed_forward_length", 512), ("hyper_connection.count", 4),
+            ("hyper_connection.low_rank", 256), ("ssm.group_count", 16), ("ssm.time_step_rank", 32), ("ssm.state_size", 128), ("ssm.conv_kernel", 4), ("ple.heads_per_ngram", 8), ("ple.ngram_size", 3),
+        ] {
+            kv.retain(|(n, _)| n != &format!("{ARCH}.{k}"));
+            kv.push((format!("{ARCH}.{k}"), V::U(v)));
+        }
+        for (k, v) in [("ple.head_offsets", (0..16).map(|i| i * 10_000_224).collect()), ("ple.head_vocab_sizes", vec![10_000_224; 16])] {
+            kv.iter_mut().find(|(n, _)| n == &format!("{ARCH}.{k}")).unwrap().1 = V::A(v);
+        }
+        for ne in [256u64, 160] {
+            kv.iter_mut().find(|(n, _)| n.ends_with(".expert_count")).unwrap().1 = V::U(ne as u32);
+            let mut list: Vec<(String, Vec<u64>)> = vec![
+                ("token_embd.weight".into(), vec![2048, 248320]), ("output.weight".into(), vec![2048, 248320]), (PLE_TABLE.into(), vec![128, 160003584]),
+                ("output_hc_norm.weight".into(), vec![8192]), ("output_hc_down.weight".into(), vec![8192, 256]), ("output_hc_up.weight".into(), vec![256, 8192]),
+                ("blk.2.ffn_gate_inp.weight".into(), vec![7, 7]), ("blk.2.nextn.eh_proj.weight".into(), vec![4096, 2048]),
+            ];
+            for l in 0..2 {
+                let mut add = |n: &str, d: &[u64]| list.push((format!("blk.{l}.{n}"), d.to_vec()));
+                for p in ["hc_attn", "hc_ffn"] {
+                    add(&format!("{p}_norm.weight"), &[8192]);
+                    add(&format!("{p}_down_inject.weight"), &[8192, 260]);
+                    add(&format!("{p}_up.weight"), &[256, 8192]);
+                }
+                if l == 0 {
+                    let ple: [&[u64]; 6] = [&[2048, 8192], &[2048, 2048], &[8192], &[8192], &[8192], &[4, 8192]];
+                    PLE.iter().zip(ple).for_each(|(n, d)| add(n, d));
+                    let mixer: [&[u64]; 7] = [&[2048, 12288], &[2048, 64], &[4, 8192], &[32], &[32], &[128], &[4096, 2048]];
+                    MIXER.iter().zip(mixer).for_each(|(n, d)| add(n, d));
+                } else {
+                    let attn: [&[u64]; 4] = [&[2048, 8192], &[2048, 512], &[2048, 512], &[4096, 2048]];
+                    ATTENTION.iter().zip(attn).for_each(|(n, d)| add(n, d));
+                    let indexer: [&[u64]; 4] = [&[2048, 512], &[2048, 128], &[128], &[128]];
+                    INDEXER.iter().zip(indexer).for_each(|(n, d)| add(n, d));
+                }
+                add("ffn_gate_inp.weight", &[2048, ne]);
+                add("ffn_gate_exps.weight", &[2048, 512, ne]);
+                add("ffn_up_exps.weight", &[2048, 512, ne]);
+                add("ffn_down_exps.weight", &[512, 2048, ne]);
+            }
+            let d = Tmp::new();
+            let mut g = Gguf::open(d.put("m.gguf", &gguf(&kv, &[]))).unwrap();
+            g.tensors = list.into_iter().map(|(name, dims)| crate::gguf::TensorInfo { name, n_elements: dims.iter().product(), dims, ggml_type: 0, offset: 0, n_bytes: 0 }).collect();
+            let m = Model { shards: vec![g], missing: Vec::new() };
+            assert_eq!((lacks(&m), misfit(&m)), (None, None));
+        }
+    }
+
+    #[test]
+    fn tokenizer_and_ple() {
+        let d = Tmp::new();
+        let with = |k: &str, v: V| {
+            let mut kv = meta(ARCH);
+            kv.iter_mut().find(|(n, _)| n.ends_with(k)).unwrap().1 = v;
+            fails(&d.put("m.gguf", &gguf(&kv, &tensors(true))))
+        };
+        assert_eq!(with("ggml.pre", V::S("neu")), "The model file m.gguf uses the tokenizer 'neu' (gpt2), which is not supported. Choose another version of this model.");
+        assert_eq!(with("ggml.model", V::S("llama")), "The model file m.gguf uses the tokenizer 'qwen4' (llama), which is not supported. Choose another version of this model.");
+        assert!(with("layer_multipliers", V::A(vec![3, 5])).contains("ple.layer_multipliers is missing"));
+        let t: Vec<T> = tensors(true).into_iter().filter(|t| t.0 != PLE_TABLE).collect();
+        assert_eq!(fails(&d.put("m.gguf", &gguf(&meta(ARCH), &t))), "The model file m.gguf was made without the PLE table (per_layer_token_embd) that Qwen 4 needs. Choose a complete version of this model.");
+        assert_eq!(fails(&d.put("a-00001-of-00000.gguf", &good())), "The name of the model file a-00001-of-00000.gguf is not valid, because it says that the model has 0 parts. Give the file its original name and add it again.");
+    }
+
+    #[test]
+    fn results_are_kept_until_the_file_changes() {
+        let d = Tmp::new();
+        let p = d.0.join("m.gguf");
+        let put = |bytes: &[u8], secs: u64| {
+            d.put("m.gguf", bytes);
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+            item(entry("local:1f", &p))
+        };
+        let junk = vec![0u8; good().len()];
+        assert!(put(&junk, 1000).problem.is_some());
+        let first = put(&good(), 1000);
+        assert_eq!(first.problem, None);
+        let kept = put(&junk, 1000);
+        assert_eq!((kept.problem.as_ref(), kept.spec().expert_params, kept.variant.expert_bpw), (None, 192.0, 32.0));
+        assert_eq!(kept.spec().context, first.spec().context);
+        assert!(check(&p).is_err());
+        assert!(put(&junk, 2000).problem.is_some());
+        std::fs::remove_file(&p).unwrap();
+        assert!(item(entry("local:1f", &p)).problem.unwrap().contains("was not found"));
+    }
+
+    #[test]
+    fn whole_way_with_a_models_folder() {
+        let d = Tmp::new();
+        let (models, own) = (d.0.join("models"), d.0.join("Eigene Dateien"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let (file, gone) = (own.join("m.gguf"), own.join("gone.gguf"));
+        std::fs::write(&file, good()).unwrap();
+        let row = |id: &str, p: &Path| json::Json::obj().set("id", id).set("path", p.to_string_lossy().to_string()).set("name", id);
+        let list = json::Json::obj().set("version", 1).set("models", vec![row("local:1f", &file), row("local:2f", &gone)]);
+        std::fs::write(models.join("local-models.json"), list.to_string()).unwrap();
+        std::env::set_var("LMX_CPU", "1");
+        std::env::set_var("LMX_MODELS", &models);
+        local_models_in_the_list();
+
+        let lost = format!("The model file was not found: {}. It may have been moved or deleted, so add it again.", gone.display());
+        let direct = format!("local:{}", file.display());
+        for id in ["local:1f", &direct] {
+            assert_eq!(runtime::find_variant(id, Some("x")), Some(file.clone()));
+            assert_eq!(runtime::variant_for(id, "x"), None);
+            let state = state_dir(&models, id, &file);
+            assert!(!state.exists());
+            let (engine, used) = runtime::load(id, 1, 2048, Some("x"), true).unwrap();
+            assert_eq!((used, engine.usage_path.clone()), (None, state.join("expert-usage.bin")));
+            assert!(state.is_dir() && runs(engine.model.as_ref().unwrap()));
+        }
+        if cfg!(unix) {
+            let turbo = models.join("local:1f").join("turbo");
+            std::fs::create_dir_all(&turbo).unwrap();
+            ["model.safetensors", "config.json"].iter().for_each(|n| std::fs::write(turbo.join(n), "x").unwrap());
+            assert_eq!(runtime::drafter_dir("local:1f"), None);
+        }
+        assert_eq!(runtime::find_variant("local:2f", None), None);
+        assert_eq!(runtime::load("local:2f", 1, 2048, None, true).err(), Some(lost.clone()));
+        assert_eq!(crate::downloaded().iter().filter_map(|j| j.as_str()).collect::<Vec<_>>(), ["local:1f"]);
+
+        let shared = crate::Shared::default();
+        crate::load(&shared, "local:1f", 2048, None, true).unwrap();
+        assert_eq!(crate::load(&shared, "local:2f", 2048, None, true), Err(lost));
+        assert_eq!(crate::lock(&shared).model.as_ref().map(|m| m.id.clone()), Some("local:1f".into()));
+        crate::unload(&mut crate::lock(&shared));
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 1);
     }
 
     #[test]
@@ -544,14 +879,14 @@ mod tests {
                 let mut t = tensors(fused);
                 let name = t.remove(i).0;
                 let e = fails(&d.put("m.gguf", &gguf(&meta(ARCH), &t)));
-                assert!(e.contains("is missing") && (e.contains(&name) || name.contains("gate_up_exps")), "{name}: {e}");
+                assert!(name == PLE_TABLE || e.contains("is missing") && (e.contains(&name) || name.contains("gate_up_exps")), "{name}: {e}");
             }
         }
         for i in 1..meta(ARCH).len() {
             let mut kv = meta(ARCH);
             let key = kv.remove(i).0;
             let r = check(&d.put("m.gguf", &gguf(&kv, &tensors(true))));
-            if key.ends_with("ple.layers") || key.ends_with("layer_multipliers") {
+            if key.ends_with("ple.layers") {
                 assert!(r.is_ok());
             } else {
                 assert!(r.err().unwrap().contains(&key), "{key}");
@@ -638,7 +973,6 @@ mod tests {
         assert_eq!([context_text(128000), context_text(4096), context_text(512)], ["128K tokens", "4K tokens", "512 tokens"]);
     }
 
-    #[test]
     fn local_models_in_the_list() {
         let d = Tmp::new();
         let items = [item(entry("local:bad", &d.0.join("gone.gguf"))), item(entry("local:good", &d.put("m.gguf", &good())))];

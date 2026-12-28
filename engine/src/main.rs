@@ -219,13 +219,16 @@ fn memory_report(state: &Shared) -> Json {
         .set("model", s.model.as_ref().map(|m| m.id.clone()))
 }
 
+fn downloaded() -> Vec<Json> {
+    catalog::MODELS.iter().filter(|m| runtime::find_model_file(m.id).is_some()).map(|m| Json::from(m.id)).chain(local::items().into_iter().filter(|m| m.problem.is_none()).map(|m| Json::from(m.entry.id))).collect()
+}
+
 fn handle(msg: Json, state: &Shared) {
     let typ = msg.str_of("type").unwrap_or("").to_string();
     let id = msg.str_of("id").map(str::to_string);
     match typ.as_str() {
         "hello" => {
-            let downloaded: Vec<Json> = catalog::MODELS.iter().filter(|m| runtime::find_model_file(m.id).is_some()).map(|m| Json::from(m.id)).chain(local::items().into_iter().filter(|m| m.problem.is_none()).map(|m| Json::from(m.entry.id))).collect();
-            ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded));
+            ipc::send(&hello().set("id", id.as_deref()).set("downloaded", downloaded()));
             ipc::send(&model_state(&lock(state), "status"));
         }
 

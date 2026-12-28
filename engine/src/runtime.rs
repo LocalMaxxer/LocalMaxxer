@@ -17,7 +17,7 @@ pub struct Engine {
     pub gpu: std::sync::Mutex<Option<GpuState>>,
     pub deep: Option<Mutex<Deep>>,
     pub tok: tokenizer::Tokenizer,
-    usage_path: PathBuf,
+    pub usage_path: PathBuf,
     pub turbo: bool,
     pub slow: Option<String>,
 }
