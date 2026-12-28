@@ -6,6 +6,7 @@ import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { AgentBrowser, SearchEngine } from './agentBrowser';
+import { API_PORT, ApiServer, Serving } from './apiServer';
 import { DocResult, readDoc, writeDoc } from './docs';
 import { Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
@@ -81,6 +82,9 @@ interface Settings {
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
   maxSpeed?: boolean;
+  api?: boolean;
+  apiPort?: number;
+  apiModel?: Serving;
 }
 
 function settingsFile(): string {
@@ -112,6 +116,31 @@ function defaultModelsDir(): string {
 
 let settings: Settings = {};
 const fullSpeed = (): boolean => settings.maxSpeed !== false;
+const apiPort = (): number => settings.apiPort ?? API_PORT;
+const api = new ApiServer((m) => engine?.send(m) ?? false, () => settings.apiModel ?? null);
+let apiError: string | null = null;
+
+async function startApi(): Promise<void> {
+  apiError = null;
+  try {
+    await api.start(apiPort());
+  } catch (e) {
+    apiError = (e as NodeJS.ErrnoException).code === 'EADDRINUSE' ? `Port ${apiPort()} is already used by another program.` : String((e as Error).message ?? e);
+  }
+}
+
+// The API answers with the model that was loaded last, so it still works after a restart or an idle unload.
+function rememberModel(m: Record<string, unknown>): void {
+  if (m.loaded !== true || typeof m.model !== 'string') return;
+  const now: Serving = {
+    model: m.model,
+    variant: typeof m.variant === 'string' ? m.variant : undefined,
+    context: typeof m.context === 'number' ? m.context : undefined,
+  };
+  if (JSON.stringify(now) === JSON.stringify(settings.apiModel)) return;
+  settings = { ...settings, apiModel: now };
+  saveSettings(settings);
+}
 const modelsDir = (): string => settings.modelsDir ?? defaultModelsDir();
 const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData'), 'catalog.json'), {
   home: () => path.join(app.getPath('userData'), 'downloader'),
@@ -468,6 +497,7 @@ function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
+    if (m && m.type === 'model_state') rememberModel(m);
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
       const w = ttsWait.get(m.id);
       if (m.type === 'tts_done') {
@@ -499,10 +529,12 @@ function startEngine(): void {
     }
     if (m && m.type === 'error' && typeof m.message === 'string' && m.message.startsWith('model-damaged:')) {
       const model = m.message.slice(14);
-      toUI({ ...m, message: 'A model file on your drive is damaged. Checking the files now and repairing the damaged part. Send your message again when that is done.' });
+      const told = { ...m, message: 'A model file on your drive is damaged. Checking the files now and repairing the damaged part. Send your message again when that is done.' };
+      if (!api.engineMessage(told)) toUI(told);
       void downloads.repair(model);
       return;
     }
+    if (m && typeof m === 'object' && api.engineMessage(m)) return;
     toUI(m);
   });
   const logFile = path.join(app.getPath('userData'), 'engine.log');
@@ -520,6 +552,7 @@ function startEngine(): void {
   });
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
+    if (!s.running) api.engineStopped();
     if (!s.running && pcOverlay.running()) pcOverlay.close();
     toUI({ type: 'engine_status', ...s });
   });
@@ -771,11 +804,23 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
           const old = engine;
           engine = null;
           old?.removeAllListeners();
+          api.engineStopped();
           old?.stop();
           setTimeout(startEngine, 900);
         }
       }
       return { maxSpeed: fullSpeed() };
+    });
+
+    ipcMain.handle('lmx:api', async (e, on: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (typeof on === 'boolean') {
+        if (on) await startApi();
+        else api.stop();
+        settings = { ...settings, api: api.on };
+        saveSettings(settings);
+      }
+      return { on: api.on, url: `http://127.0.0.1:${apiPort()}/v1`, error: apiError };
     });
 
     ipcMain.handle('lmx:chooseWorkspace', async (e) => {
@@ -1038,6 +1083,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       const old = engine;
       engine = null;
       old?.removeAllListeners();
+      api.engineStopped();
       old?.stop();
       setTimeout(startEngine, 900);
       return { dir: modelsDir(), error: null };
@@ -1055,6 +1101,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     startEngine();
+    if (settings.api) void startApi();
     createWindow();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
@@ -1090,6 +1137,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
   app.on('before-quit', () => {
     agentBrowser.close();
+    api.stop();
     engine?.stop();
   });
   app.on('will-quit', () => engine?.killNow());

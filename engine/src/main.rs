@@ -547,6 +547,10 @@ fn handle(msg: Json, state: &Shared) {
             let max_tokens = msg.num_of("max_tokens").map(|v| v as usize).unwrap_or(usize::MAX);
             let state = Arc::clone(state);
             let messages = runtime::parse_messages(&msg);
+            if msg.bool_of("api").unwrap_or(false) {
+                generate_api(&msg, gid, engine, messages, max_tokens, cancel, state);
+                return;
+            }
             let on_pc = msg.get("agent").and_then(|a| a.bool_of("pc")).unwrap_or(false);
             let effort = if on_pc { tokenizer::Effort::Off } else { msg.str_of("effort").and_then(tokenizer::Effort::parse).unwrap_or(tokenizer::Effort::Off) };
             let mut params = runtime::GenParams::for_effort(effort, max_tokens);
@@ -640,6 +644,38 @@ fn handle(msg: Json, state: &Shared) {
 
         other => ipc::send(&error(id.as_deref(), format!("unknown message type '{other}'"))),
     }
+}
+
+fn generate_api(msg: &Json, gid: String, engine: Arc<runtime::Engine>, messages: Vec<tokenizer::ChatMessage>, max_tokens: usize, cancel: Arc<AtomicBool>, state: Shared) {
+    let tools = msg.str_of("tools").map(str::to_string);
+    let refusal = if engine.deep.is_some() {
+        Some("The API does not work with DeepSeek yet. Pick another model in LocalMaxxer.")
+    } else if tools.is_some() && !tokenizer::supports_tools(&engine.tok) {
+        Some("This model cannot call tools. Pick another model in LocalMaxxer.")
+    } else {
+        None
+    };
+    if let Some(why) = refusal {
+        lock(&state).gens.remove(&gid);
+        ipc::send(&error(Some(&gid), why));
+        return;
+    }
+    let effort = msg.str_of("effort").and_then(tokenizer::Effort::parse).unwrap_or(tokenizer::Effort::Off);
+    let mut params = runtime::GenParams::for_effort(effort, max_tokens);
+    if engine.tok.lfm_tools {
+        params = params.small();
+    }
+    params.api = true;
+    params.tools = tools.is_some();
+    params.temp = msg.num_of("temperature").map(|v| v as f32).unwrap_or(params.temp);
+    params.top_p = msg.num_of("top_p").map(|v| v as f32).unwrap_or(params.top_p);
+    std::thread::spawn(move || {
+        runtime::await_warm(&cancel);
+        runtime::generate_api(engine, gid.clone(), messages, params, cancel, tools);
+        let mut s = lock(&state);
+        s.gens.remove(&gid);
+        s.last_activity = Instant::now();
+    });
 }
 
 fn default_workspace() -> std::path::PathBuf {

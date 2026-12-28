@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, HwReport, LocalApi, ModelRec, Plan, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -230,6 +230,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let maxSpeed = true;
   void window.lmx.perf().then((p) => {
     maxSpeed = p?.maxSpeed !== false;
+  });
+  let localApi: LocalApi | null = null;
+  void window.lmx.api().then((s) => {
+    localApi = s;
   });
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
@@ -1883,6 +1887,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           setRow('Let the AI use tools', 'The AI can read and edit files in each chat’s folder, run commands and use the web when a question needs it, and just answers when it does not.', h('button', {
             class: `switch ${toolsOn ? 'on' : ''}`, role: 'switch', 'aria-checked': String(toolsOn), type: 'button',
             onclick: () => { toolsOn = !toolsOn; renderControls(); renderModels(); },
+          }, h('span', { class: 'knob' }))),
+          setRow('Local API', localApi?.on ? `On at ${localApi.url}. Coding agents and other programs on this ${PC} can use the model you loaded last.` : localApi?.error ?? `Let coding agents and other programs on this ${PC} use your model through an OpenAI-compatible address.`, h('button', {
+            class: `switch ${localApi?.on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(!!localApi?.on), type: 'button',
+            onclick: async () => {
+              localApi = await window.lmx.api(!localApi?.on);
+              if (localApi?.error) toast(localApi.error);
+              renderModels();
+            },
           }, h('span', { class: 'knob' }))),
           setRow('Search engine', `Used when the AI searches the web. Searches go from this ${PC} straight to that site.`, select([
             { value: 'duckduckgo', label: 'DuckDuckGo' },
