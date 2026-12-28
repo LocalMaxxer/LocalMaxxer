@@ -373,6 +373,12 @@ impl Model {
     }
 
     pub fn embed(&self, tok: u32) -> Vec<f32> {
+        if crate::vision::is_virtual(tok) {
+            if let Some(e) = crate::vision::embedding(tok, self.cfg.hidden) {
+                return e;
+            }
+        }
+        let tok = crate::vision::plain(tok);
         let mut e = vec![0f32; self.cfg.hidden];
         self.w("token_embd.weight").row_into(tok as usize, &mut e);
         if self.cfg.embed_scale != 1.0 {
@@ -408,8 +414,9 @@ impl Model {
         let c = &self.cfg;
         let eos = c.ple_eos as u64;
         let mut keys = Vec::with_capacity(toks.len());
-        let (mut p1, mut p2) = (h1, h2);
+        let (mut p1, mut p2) = (crate::vision::plain(h1), crate::vision::plain(h2));
         for &tok in toks {
+            let tok = crate::vision::plain(tok);
             let t1 = p1 as u64;
             let t2 = if t1 == eos { eos } else { p2 as u64 };
             let xb = (tok as u64).wrapping_mul(c.ple_mult[0]) ^ t1.wrapping_mul(c.ple_mult[1]);

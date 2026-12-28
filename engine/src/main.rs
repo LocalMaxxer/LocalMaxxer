@@ -27,6 +27,7 @@ mod runtime;
 mod simd;
 mod tokenizer;
 mod tuner;
+mod vision;
 mod tts;
 mod whisper;
 #[cfg(windows)]
@@ -494,6 +495,18 @@ fn handle(msg: Json, state: &Shared) {
             ipc::send(&Json::obj().set("type", "image_status").set("id", id.as_deref()).set("ready", f.is_some()).set("busy", image::BUSY.load(Ordering::SeqCst)).set("dir", image::dir().to_string_lossy().as_ref()));
         }
 
+        "picture" => {
+            let size = |k: &str| msg.num_of(k).unwrap_or(0.0) as usize;
+            let model = msg.str_of("model").unwrap_or("").to_string();
+            let r = vision::put(msg.str_of("key").unwrap_or(""), size("w"), size("h"), whisper::b64(msg.str_of("rgb").unwrap_or("")));
+            match r {
+                Ok(_) => look_ahead(state, model),
+                Err(e) => ipc::log("error", format!("picture refused: {e}")),
+            }
+        }
+
+        "picture_drop" => vision::drop_key(msg.str_of("key").unwrap_or("")),
+
         "generate" => {
             runtime::PRIME_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
             let Some(gid) = id.clone() else {
@@ -546,7 +559,8 @@ fn handle(msg: Json, state: &Shared) {
             };
             let max_tokens = msg.num_of("max_tokens").map(|v| v as usize).unwrap_or(usize::MAX);
             let state = Arc::clone(state);
-            let messages = runtime::parse_messages(&msg);
+            let mut messages = runtime::parse_messages(&msg);
+            let want = messages.iter().any(|m| !m.images.is_empty()).then(vision::Want::new);
             let on_pc = msg.get("agent").and_then(|a| a.bool_of("pc")).unwrap_or(false);
             let effort = if on_pc { tokenizer::Effort::Off } else { msg.str_of("effort").and_then(tokenizer::Effort::parse).unwrap_or(tokenizer::Effort::Off) };
             let mut params = runtime::GenParams::for_effort(effort, max_tokens);
@@ -586,7 +600,9 @@ fn handle(msg: Json, state: &Shared) {
                     lock(&state).agents.insert(gid.clone(), tx);
                     std::thread::spawn(move || {
                         runtime::await_warm(&cancel);
-                        runtime::generate_agent(engine, gid.clone(), messages, params, cancel, cfg, rx);
+                        if look(&engine, &state, &gid, &mut messages, &cancel, want) {
+                            runtime::generate_agent(engine, gid.clone(), messages, params, cancel, cfg, rx);
+                        }
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
                         s.agents.remove(&gid);
@@ -596,7 +612,9 @@ fn handle(msg: Json, state: &Shared) {
                 None => {
                     std::thread::spawn(move || {
                         runtime::await_warm(&cancel);
-                        runtime::generate(engine, gid.clone(), messages, params, cancel);
+                        if look(&engine, &state, &gid, &mut messages, &cancel, want) {
+                            runtime::generate(engine, gid.clone(), messages, params, cancel);
+                        }
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
                         s.last_activity = Instant::now();
@@ -640,6 +658,71 @@ fn handle(msg: Json, state: &Shared) {
 
         other => ipc::send(&error(id.as_deref(), format!("unknown message type '{other}'"))),
     }
+}
+
+/// A stopped look goes on to the answer, which sees the same flag and ends itself.
+fn look(engine: &runtime::Engine, state: &Shared, gid: &str, messages: &mut [tokenizer::ChatMessage], cancel: &AtomicBool, want: Option<vision::Want>) -> bool {
+    let model = lock(state).model.as_ref().map(|m| m.id.clone()).unwrap_or_default();
+    let r = runtime::look(engine, &model, gid, messages, cancel);
+    drop(want);
+    match r {
+        Ok(_) => true,
+        Err(e) => {
+            ipc::send(&error(Some(gid), e));
+            false
+        }
+    }
+}
+
+/// Starts on a picture as soon as it is attached. An answer that does not need it goes first.
+fn look_ahead(state: &Shared, model: String) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if vision::waiting().is_empty() || vision::file(&model).is_none() || RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let state = Arc::clone(state);
+    std::thread::spawn(move || {
+        let busy = || (!lock(&state).gens.is_empty() && !vision::wanted()) || image::BUSY.load(Ordering::SeqCst);
+        loop {
+            let todo = vision::waiting();
+            if todo.is_empty() {
+                RUNNING.store(false, Ordering::SeqCst);
+                if vision::waiting().is_empty() || RUNNING.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                continue;
+            }
+            if busy() {
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            match vision::ensure(&model, &todo, &busy, &mut |_, _, _| {}) {
+                Ok(()) => {}
+                Err(e) if e == vision::STOPPED => {}
+                Err(e) => {
+                    ipc::log("error", format!("looking ahead at a picture failed: {e}"));
+                    RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                }
+            }
+        }
+    });
+}
+
+fn vision_cli(file: &str, rgb: &str, w: usize, h: usize, out: Option<&str>) -> Result<(), String> {
+    pool::init(compute_threads());
+    let px = std::fs::read(rgb).map_err(|e| format!("cannot read {rgb}: {e}"))?;
+    for run in 0..3 {
+        let t = Instant::now();
+        let tower = vision::Tower::open(std::path::Path::new(file))?;
+        let open = t.elapsed().as_secs_f64();
+        let e = tower.encode(&px, w, h, &|| false, &mut |_| {})?;
+        eprintln!("run {}: {} tokens, opened in {open:.2}s, encoded in {:.2}s on {} threads", run + 1, e.len() / tower.out, t.elapsed().as_secs_f64() - open, pool::get().size());
+        if let Some(o) = out.filter(|_| run == 0) {
+            std::fs::write(o, e.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn default_workspace() -> std::path::PathBuf {
@@ -1319,6 +1402,16 @@ fn main() {
                     eprintln!("image failed: {e}");
                     std::process::exit(1);
                 }
+            }
+        }
+        Some("vision") => {
+            let (Some(file), Some(rgb), Some(w), Some(h)) = (args.get(1), args.get(2), arg_f(3), arg_f(4)) else {
+                eprintln!("usage: lmx-engine vision <mmproj.gguf> <raw rgb file> <width> <height> [out.f32]");
+                std::process::exit(2);
+            };
+            if let Err(e) = vision_cli(file, rgb, w as usize, h as usize, args.get(5).map(|s| s.as_str())) {
+                eprintln!("vision failed: {e}");
+                std::process::exit(1);
             }
         }
         Some("probe") => {            let h = hw::probe();

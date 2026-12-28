@@ -1,5 +1,6 @@
 use crate::gpu::{self, Gpu, GpuWeight, Push};
 use crate::model::Model;
+use crate::vision::Track;
 use ash::vk;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -58,6 +59,18 @@ pub struct GSession {
     pub pos: usize,
     h1: u32,
     h2: u32,
+    track: Track,
+}
+
+impl GSession {
+    fn pass(&mut self, toks: &[u32]) {
+        for &tok in toks {
+            self.track.step(self.pos, tok);
+            self.h2 = self.h1;
+            self.h1 = tok;
+            self.pos += 1;
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -902,6 +915,9 @@ impl GpuModel {
         if self.cpu.cfg.mla.is_some() {
             return Err("this model keeps no saved start".into());
         }
+        if !sess.track.is_text() {
+            return Err("a start with pictures is not saved".into());
+        }
         let cap = (NB * (self.dm.h + self.dm.ne) * 4) as u64;
         let mut out: Vec<u8> = [sess.pos as u32, sess.h1, sess.h2].iter().flat_map(|v| v.to_le_bytes()).collect();
         for (b, off, n) in self.pieces(sess.pos) {
@@ -940,6 +956,7 @@ impl GpuModel {
         s.pos = pos;
         s.h1 = w(1);
         s.h2 = w(2);
+        s.track = Track::text(pos);
         Ok(s)
     }
 
@@ -951,7 +968,7 @@ impl GpuModel {
         self.release_kv();
         self.reset()?;
         let e = self.cpu.cfg.ple_eos;
-        Ok(GSession { pos: 0, h1: e, h2: e })
+        Ok(GSession { pos: 0, h1: e, h2: e, track: Track::text(0) })
     }
 
     fn reset(&mut self) -> Result<(), String> {
@@ -1690,9 +1707,8 @@ impl GpuModel {
             self.g.copy(src, 0, dst, 0, size);
         }
         self.g.submit_wait()?;
-        sess.pos = before.pos + 1;
-        sess.h2 = before.h1;
-        sess.h1 = first;
+        *sess = before.clone();
+        sess.pass(&[first]);
         Ok(())
     }
 
@@ -1734,14 +1750,8 @@ impl GpuModel {
             self.g.copy(src, size * k as u64, dst, 0, size);
         }
         self.g.barrier();
-        sess.pos = before.pos + k + 1;
-        let (mut h1, mut h2) = (before.h1, before.h2);
-        for &t in &toks[..=k] {
-            h2 = h1;
-            h1 = t;
-        }
-        sess.h1 = h1;
-        sess.h2 = h2;
+        *sess = before.clone();
+        sess.pass(&toks[..=k]);
         Ok(())
     }
 
@@ -2696,18 +2706,21 @@ impl GpuModel {
             return self.forward_pipe(sess, toks, want_logits);
         }
         let defer = n == 1 && self.zs_live() && self.cpu.cfg.ple_layer.is_some() && self.may_defer() && std::env::var("LMX_NODEFER").is_err();
-        self.prologue_ex(toks, pos0, sess.h1, sess.h2, defer);
+        self.prologue_ex(toks, sess, defer);
         self.defer_ple = defer;
         self.ple_req = (toks[0], sess.h1, sess.h2);
         let x = self.s("x");
         self.forward_layers(sess, toks, want_logits, x)
     }
 
-    fn prologue(&mut self, toks: &[u32], pos0: usize, h1: u32, h2: u32) {
-        self.prologue_ex(toks, pos0, h1, h2, false);
+    fn prologue(&mut self, toks: &[u32], sess: &GSession) {
+        self.prologue_ex(toks, sess, false);
     }
 
-    fn prologue_ex(&mut self, toks: &[u32], pos0: usize, h1: u32, h2: u32, defer_ple: bool) {
+    fn prologue_ex(&mut self, toks: &[u32], sess: &GSession, defer_ple: bool) {
+        let (pos0, h1, h2) = (sess.pos, sess.h1, sess.h2);
+        let mut track = sess.track;
+        let places: Vec<[u32; 3]> = toks.iter().enumerate().map(|(t, &tok)| track.step(pos0 + t, tok)).collect();
         let cpu = Arc::clone(&self.cpu);
         let c = &cpu.cfg;
         let dm = self.dm;
@@ -2727,7 +2740,7 @@ impl GpuModel {
         for t in 0..n {
             for i in 0..half {
                 let freq = c.rope_freqs[i];
-                let (sn, cs) = ((pos0 + t) as f64 * freq).sin_cos();
+                let (sn, cs) = (places[t][i % 3] as f64 * freq).sin_cos();
                 rope[t * dm.rd + i] = cs as f32 * c.rope_scale;
                 rope[t * dm.rd + half + i] = sn as f32 * c.rope_scale;
             }
@@ -2741,9 +2754,10 @@ impl GpuModel {
         let (b0, b1) = (pos0 / 4, (pos0 + n) / 4);
         let mut brope = vec![0f32; (b1 - b0) * dm.rd];
         for (k, b) in (b0..b1).enumerate() {
+            let at = if 4 * b >= pos0 { places[4 * b - pos0] } else { sess.track.before(pos0 - 4 * b) };
             for i in 0..half {
                 let freq = c.rope_freqs[i];
-                let (sn, cs) = ((4 * b) as f64 * freq).sin_cos();
+                let (sn, cs) = (at[i % 3] as f64 * freq).sin_cos();
                 brope[k * dm.rd + i] = cs as f32;
                 brope[k * dm.rd + half + i] = sn as f32;
             }
@@ -2876,12 +2890,8 @@ impl GpuModel {
         let na = n / 2;
         let (ta, tb) = (&toks[..na], &toks[na..]);
         let pos0 = sess.pos;
-        let (h1a, h2a) = (sess.h1, sess.h2);
-        let (mut h1b, mut h2b) = (h1a, h2a);
-        for &t in ta {
-            h2b = h1b;
-            h1b = t;
-        }
+        let mut mid = sess.clone();
+        mid.pass(ta);
         self.pipe = true;
         if let Some(z) = self.zs.as_mut() {
             if z.dirty {
@@ -2891,14 +2901,14 @@ impl GpuModel {
                 self.g.barrier();
             }
         }
-        self.prologue(ta, pos0, h1a, h2a);
+        self.prologue(ta, sess);
         self.tap_row = 0;
         let mut al_a = self.layer_pre(0, pos0, na);
         self.layer_readout(na);
         let mut sa = self.g.submit_flip()?;
         self.swap_bank();
         self.g.barrier();
-        self.prologue(tb, pos0 + na, h1b, h2b);
+        self.prologue(tb, &mid);
         self.tap_row = na;
         let mut al_b = self.layer_pre(0, pos0 + na, tb.len());
         self.layer_readout(tb.len());
@@ -2945,11 +2955,7 @@ impl GpuModel {
             self.draft_ctx(pos0, n);
             self.g.submit_wait()?;
         }
-        for &tok in toks {
-            sess.h2 = sess.h1;
-            sess.h1 = tok;
-        }
-        sess.pos += n;
+        sess.pass(toks);
         if !want_logits {
             return Ok(None);
         }
@@ -2973,7 +2979,7 @@ impl GpuModel {
         let dm = self.dm;
         let n = toks.len();
         let pos0 = sess.pos;
-        let before = (sess.pos, sess.h1, sess.h2);
+        let before = sess.clone();
         let zs = n <= ZT && self.zs_live() && (n == 1 || std::env::var("LMX_NOZSN").is_err());
         let mut guarded = false;
         let relayed = zs && self.relayed();
@@ -3035,11 +3041,7 @@ impl GpuModel {
             self.tap_row = 0;
             self.draft_ctx(pos0, n);
         }
-        for &tok in toks {
-            sess.h2 = sess.h1;
-            sess.h1 = tok;
-        }
-        sess.pos += n;
+        sess.pass(toks);
         if !want_logits {
             if zs {
                 self.g.submit()?;
@@ -3081,7 +3083,7 @@ impl GpuModel {
         self.zs.as_ref().map(|z| unsafe { std::ptr::read_volatile((z.mail.2 as *const u32).add(ZS_DOOM)) } == z.seq).unwrap_or(false)
     }
 
-    fn zs_recover(&mut self, sess: &mut GSession, before: (usize, u32, u32), guarded: bool) -> Result<bool, String> {
+    fn zs_recover(&mut self, sess: &mut GSession, before: GSession, guarded: bool) -> Result<bool, String> {
         let Some(z) = self.zs.as_mut() else {
             return Ok(false);
         };
@@ -3100,9 +3102,7 @@ impl GpuModel {
             self.g.copy(guard[i], 0, dst, 0, size);
         }
         self.g.submit_wait()?;
-        sess.pos = before.0;
-        sess.h1 = before.1;
-        sess.h2 = before.2;
+        *sess = before;
         Ok(true)
     }
 

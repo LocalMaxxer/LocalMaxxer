@@ -624,6 +624,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
     let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
     let head = gguf::Gguf::open(&path)?;
     let tok = tokenizer::Tokenizer::from_gguf(&head)?;
+    crate::vision::set_pad(tok.special(crate::vision::MARK));
     if head.get("general.architecture").and_then(|v| v.as_str()) == Some(deepseek::ARCH) {
         let probe = crate::hw::probe();
         let (index, vram) = probe.compute_gpu().map(|g| (g.index, g.usable_vram_bytes())).unwrap_or((0, 0));
@@ -1964,7 +1965,11 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     let mut heard: Vec<bool> = Vec::new();
     if tok.lfm_tools {
         heard.resize(tok.vocab_size(), false);
-        ids.iter().for_each(|t| heard[*t as usize] = true);
+        for t in ids {
+            if let Some(h) = heard.get_mut(*t as usize) {
+                *h = true;
+            }
+        }
         logits = logits.map(|l| weary(&l, &heard));
     }
     let mut next = logits.as_ref().map(|lg| pick(lg, &mut rng, true));
@@ -2128,7 +2133,7 @@ fn parts(tok: &tokenizer::Tokenizer, messages: &[ChatMessage], tools: Option<&st
     let size = |s: &str| if s.is_empty() { 0 } else { tok.encode(s).len() };
     let (mut system, mut calls, mut chat) = (0, 0, wrote);
     for m in messages {
-        let n = size(&m.content) + size(&m.reasoning);
+        let n = size(&m.content) + size(&m.reasoning) + m.images.iter().map(|&s| crate::vision::tokens(s).len() + 2).sum::<usize>();
         match m.role.as_str() {
             "system" => system += n,
             "tool" => calls += n,
@@ -2253,6 +2258,36 @@ pub fn settle(engine: &Engine) {
         std::thread::sleep(std::time::Duration::from_millis(4));
     }
     ipc::log("info", format!("moved {total} experts to match earlier answers in {:.1}s", t0.elapsed().as_secs_f64()));
+}
+
+/// Looks at the pictures of a chat before anything is written, as the encoder and
+/// the text model both want the whole processor.
+pub fn look(engine: &Engine, model: &str, id: &str, messages: &mut [ChatMessage], cancel: &AtomicBool) -> Result<bool, String> {
+    if messages.iter().all(|m| m.images.is_empty()) {
+        return Ok(true);
+    }
+    if engine.tok.style != tokenizer::ChatStyle::Qwen4 || engine.deep.is_some() {
+        messages.iter_mut().for_each(|m| m.images.clear());
+        return Ok(true);
+    }
+    if engine.gpu.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        return Err("Pictures need a graphics card that LocalMaxxer can use.".into());
+    }
+    let slots: Vec<u32> = messages.iter().flat_map(|m| m.images.iter().copied()).collect();
+    let mut last = usize::MAX;
+    let mut tell = |k: usize, of: usize, f: f32| {
+        let pct = (f * 100.0) as usize;
+        if pct != last {
+            last = pct;
+            ipc::send(&Json::obj().set("type", "look_progress").set("id", id).set("image", k + 1).set("images", of).set("percent", pct));
+        }
+    };
+    let _perf = crate::os::perf_hold();
+    match crate::vision::ensure(model, &slots, &|| cancel.load(Ordering::Relaxed), &mut tell) {
+        Ok(()) => Ok(true),
+        Err(e) if e == crate::vision::STOPPED => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
@@ -3493,6 +3528,13 @@ pub fn parse_messages(msg: &Json) -> Vec<ChatMessage> {
                 }
                 let mut cm = ChatMessage::new(role, m.str_of("content").unwrap_or(""));
                 cm.reasoning = m.str_of("reasoning").unwrap_or("").to_string();
+                for p in m.get("images").and_then(|v| v.as_arr()).unwrap_or(&[]) {
+                    let size = |k: &str| p.num_of(k).unwrap_or(0.0) as usize;
+                    match crate::vision::reserve(p.str_of("key").unwrap_or(""), size("w"), size("h")) {
+                        Ok(s) => cm.images.push(s),
+                        Err(e) => ipc::log("error", e),
+                    }
+                }
                 if let Some(calls) = m.get("tool_calls").and_then(|c| c.as_arr()) {
                     for c in calls {
                         let Some(name) = c.str_of("name") else { continue };

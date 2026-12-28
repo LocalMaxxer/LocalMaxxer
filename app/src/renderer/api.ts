@@ -121,6 +121,7 @@ export interface DlState {
   error: string | null;
   dir: string;
   drafter?: boolean;
+  vision?: boolean;
 }
 
 declare global {
