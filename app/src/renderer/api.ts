@@ -42,7 +42,7 @@ export interface LocalDetails {
   message: string;
   canAdd: boolean;
   existing: { id: string; name: string } | null;
-  inModelsFolder: boolean;
+  erasable: boolean;
 }
 
 export interface LocalModel {
@@ -288,6 +288,8 @@ export interface ModelRec {
   short?: string;
   turbo?: boolean;
   runs?: boolean;
+  local?: boolean;
+  problem?: string;
   arch?: string;
   vision?: boolean;
   tools?: boolean;

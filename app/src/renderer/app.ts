@@ -39,7 +39,7 @@ function titlebar(): HTMLElement {
   const nameOf = (id: string | null) => {
     const plan = store.load<Plan | null>('plan', null);
     const m = plan?.models.find((x) => x.id === id);
-    return m?.short ?? m?.name ?? id ?? '';
+    return m?.short ?? m?.name ?? (id?.startsWith('local:') ? 'Your model' : id ?? '');
   };
   const render = () => {
     const on = !!loaded || image;
