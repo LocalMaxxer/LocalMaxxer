@@ -608,7 +608,8 @@ pub fn drafter_dir(id: &str) -> Option<PathBuf> {
 
 fn variant_at(id: &str, path: &Path) -> Option<String> {
     let dir = path.parent()?.file_name()?.to_str()?;
-    crate::catalog::MODELS.iter().find(|m| m.id == id)?.variants.iter().find(|v| v.dir == dir).map(|v| v.id.to_string())
+    let known = crate::catalog::MODELS.iter().find(|m| m.id == id)?.variants.iter().find(|v| v.dir == dir);
+    known.map(|v| v.id.to_string()).or_else(|| (dir != id).then(|| dir.to_string()))
 }
 
 pub fn variant_for(id: &str, prefer: &str) -> Option<String> {
