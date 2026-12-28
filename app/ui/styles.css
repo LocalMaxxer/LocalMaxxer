@@ -208,6 +208,10 @@ button { cursor: pointer; }
 .chat-item:hover .chat-del, .chat-del.confirm { visibility: visible; }
 .chat-del:hover { background: var(--panel-3); color: var(--text); }
 .chat-del.confirm { background: var(--bad); color: #fff; }
+.chat-pin { display: none; flex: none; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
+.chat-item:hover .chat-pin, .chat-item:focus-within .chat-pin { display: grid; }
+.chat-pin:hover { background: var(--panel-3); color: var(--text); }
+.chat-pin.on .icon { fill: currentColor; }
 
 .side-foot { position: relative; display: flex; align-items: center; gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
 .side-foot .dd { flex: 1; min-width: 0; }
