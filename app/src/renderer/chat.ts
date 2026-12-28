@@ -203,6 +203,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let collapsed = store.load<boolean>('sidebarCollapsed', false);
   type Effort = 'off' | 'low' | 'high' | 'xhigh';
   let effort: Effort = store.load<Effort>('effort', store.load<boolean>('thinking', false) ? 'high' : 'off');
+  const EFFORTS: [Effort, string, string][] = [
+    ['xhigh', 'Extra high', 'Thinks the longest. For hard tasks where quality matters most.'],
+    ['high', 'High', 'Thinks step by step first. Good for most tasks.'],
+    ['low', 'Low', 'Thinks only briefly. Faster answers.'],
+    ['off', 'Off', 'Answers right away.'],
+  ];
+  const ON_OFF: [Effort, string, string][] = [['high', 'On', 'Thinks step by step first. Slower, smarter.'], ['off', 'Off', 'Answers right away.']];
+  const effortsOf = (id: string | undefined) => (/^qwen4/i.test(id ?? '') ? EFFORTS : ON_OFF);
+  const effortFor = (id: string | undefined): Effort => (effortsOf(id).some(([v]) => v === effort) ? effort : 'high');
   let toolsOn = false;
   const chatTools = (): boolean => current?.tools ?? toolsOn;
   let permMode = store.load<'bypass' | 'ask'>('permMode', 'bypass');
@@ -542,10 +551,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }],
         })
       : null;
-    const EFFORTS: [Effort, string, string][] = [['high', 'On', 'Thinks step by step first. Slower, smarter.'], ['off', 'Off', 'Answers right away.']];
+    const level = effortFor(m?.id);
+    const levels = effortsOf(m?.id);
     const thinkPop = iconPop({
-      icon: 'brain', tip: effort === 'off' ? 'Thinking: off' : 'Thinking: on', on: effort !== 'off', off: effort === 'off',
-      sections: () => [{ title: 'Thinking', items: EFFORTS.map(([v, label, sub]) => ({ label, sub, checked: (effort === 'off') === (v === 'off'), onClick: () => { effort = v; store.save('effort', v); store.save('thinking', v !== 'off'); renderControls(); } })) }],
+      icon: 'brain', tip: `Thinking: ${(levels.find(([v]) => v === level)?.[1] ?? 'Off').toLowerCase()}`, on: level !== 'off', off: level === 'off',
+      sections: () => [{
+        title: 'Thinking',
+        items: levels.map(([v, label, sub]) => ({ label, sub, checked: level === v, onClick: () => { effort = v; store.save('effort', v); store.save('thinking', v !== 'off'); renderControls(); } })),
+        note: thinkLimit() === 'none' ? undefined : `Stops after at most ${THINK[thinkLimit()].toLocaleString('en-US')} tokens. Change this in Settings under Thinking limit.`,
+      }],
     });
     const turboPop = isDeep(m?.id)
       ? iconPop({
@@ -2489,7 +2503,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (opts.skill?.note) messages.unshift({ role: 'system', content: opts.skill.note });
     const used = chat.messages.some((x) => x.steps?.some((s) => s.t === 'tool' && s.name));
     return {
-      type: 'generate', id, chat: chat.id, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effort, model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
+      type: 'generate', id, chat: chat.id, messages, effort: opts.thinking !== undefined ? (opts.thinking ? 'high' : 'off') : effortFor(m.id), model: m.id, context: roomFor(chat, m), variant: variantOf(m.id) ?? undefined, turbo: turboOf(m.id),
       think_limit: THINK[thinkLimit()], plain: !useTools, ...(opts.wrap ? { summary: true, max_tokens: 500 } : {}),
       agent: usePc ? { workspace: agentCfg?.workspace, bypass: true, pc: true } : useTools ? { workspace: chat.folder ?? agentCfg?.workspace, allow: chat.allow ?? [], bypass: (opts.perm ?? permMode) === 'bypass', research: RESEARCH[research()], video: !!chat.video, skills: opts.skill?.dirs ?? [], used } : undefined,
     };
@@ -3099,10 +3113,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     const video = sideMode === 'video';
-    const key = `${loadedId}|${effort}|${video}`;
+    const level = effortFor(loadedId ?? undefined);
+    const key = `${loadedId}|${level}|${video}`;
     if ((!toolsOn && !video) || !loadedId || (video && !/^qwen/i.test(loadedId)) || primedFor === key || Date.now() - lastBusy < 8000 || document.activeElement === input && input.value.trim()) return;
     primedFor = key;
-    send({ type: 'prime', effort, video });
+    send({ type: 'prime', effort: level, video });
   }, 2000);
 
   function tickJobs() {

@@ -390,7 +390,7 @@ Everything runs on your computer. There's no account, no subscription, and no cl
 <tr><th width="200" align="left">Feature</th><th width="690" align="left">What you get</th></tr>
 <tr><td><b>Live stats</b></td><td>Tokens per second, time to first token and a context ring on every reply</td></tr>
 <tr><td><b>Context</b></td><td>4K up to 1M tokens, as far as your memory allows</td></tr>
-<tr><td><b>Thinking</b></td><td>Off, Low, High or Extra high, with a limit you choose</td></tr>
+<tr><td><b>Thinking</b></td><td>Off, Low, High or Extra high with Qwen 4, on or off with other models, and a limit you choose</td></tr>
 <tr><td><b>Code</b></td><td>Highlighted in C, C++, C#, Java, JavaScript, TypeScript, Rust, Go, Kotlin, Swift, PHP, Python, SQL, HTML, CSS and more</td></tr>
 <tr><td><b>Copy, edit, retry</b></td><td>On any message, at any point in the chat</td></tr>
 <tr><td><b>Attachments</b></td><td>PDF, Word, Excel, PowerPoint, OpenDocument and any text or code file</td></tr>
