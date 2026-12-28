@@ -1,10 +1,10 @@
 import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
-import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
+import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch, setDetail, show as showPictures, type Detail } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
-import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, watch, hasQwen4 } from './downloads.js';
+import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, visionOf, watch, hasQwen4 } from './downloads.js';
 import { VIDEO_VOICES, voiceControl, voiceReady, voiceSettings } from './voices.js';
 import { copyButton, renderMarkdown, linkify } from './markdown.js';
 import { endStream, streamMarkdown } from './stream.js';
@@ -1182,15 +1182,24 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     attachStrip.scrollLeft += e.deltaY;
   }, { passive: false });
   new ResizeObserver(edgeAttach).observe(attachStrip);
-  const sees = () => !!model()?.vision;
+  const canSee = (m: ModelRec | null | undefined): boolean => !!m && (visionOf(m.id) ? visionOf(m.id)!.status === 'done' : !!m.vision);
+  const sees = () => canSee(model()) && !isPcChat();
+  const blind = (): [string, string] => {
+    const m = model();
+    const v = m && !isPcChat() ? visionOf(m.id) : null;
+    if (running(v)) return [`${short(m)} can see images when its vision part is downloaded${v!.total ? ` (${fmt((100 * v!.done) / v!.total)}%)` : ''}`, 'Vision is downloading'];
+    if (isPcChat()) return ['PC Maxxer cannot use attached images', 'Not used by PC Maxxer'];
+    return [`${short(m)} cannot see images`, 'Model cannot see images'];
+  };
+  setDetail(store.load<Detail>('imageDetail', 'full'));
   const attachBtn = h('button', { class: 'attach-btn', type: 'button', onclick: () => void addFiles(window.lmx.pickFiles()) }, icon('plus', 18));
   const renderAttach = () => {
     attachBtn.dataset.tip = sees() ? 'Add files or images' : 'Add files';
     attachRow.classList.toggle('hidden', !pending.length && !attaching);
     attachStrip.replaceChildren(
       ...pending.map((r) => fileChip(r, {
-        note: r.kind === 'image' && !sees() ? `${short(model())} cannot see images` : undefined,
-        sub: 'Model cannot see images',
+        note: r.kind === 'image' && !sees() ? blind()[0] : undefined,
+        sub: blind()[1],
         onRemove: () => {
           pending = pending.filter((x) => x !== r);
           dropFiles([r]);
@@ -1209,6 +1218,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       pending = [...pending, ...refs].slice(0, 20);
       const bad = refs.filter((r) => r.error);
       if (bad.length) toast(`${bad[0].name}: ${bad[0].error}`);
+      const m = model();
+      if (m && sees() && refs.some((r) => r.kind === 'image')) {
+        await prefetch([...new Set([...pending, ...refs])], true);
+        showPictures(m.id, refs.filter((r) => pending.includes(r)).map((r) => r.id));
+      }
     } finally {
       attaching--;
       renderAttach();
@@ -1894,6 +1908,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             { value: 'balanced', label: 'Balanced · 8 lookups, about 4 min' },
             { value: 'deep', label: 'Deep · 16 lookups, about 10 min' },
           ], research(), (v) => store.save('researchLimit', v), { cls: 'sel-plain', width: 290 })),
+          setRow('Image detail', 'How closely Qwen 4 looks at images you attach. Fast takes about half the time, but small text can get lost.', select([
+            { value: 'full', label: 'Full' },
+            { value: 'fast', label: 'Fast' },
+          ], store.load<Detail>('imageDetail', 'full'), (v) => {
+            store.save('imageDetail', v);
+            setDetail(v as Detail);
+          }, { cls: 'sel-plain' })),
           setRow('Thinking limit', 'The most the AI may think before each answer. Steps that use tools get a shorter limit. Lower is faster.', select([
             { value: 'short', label: 'Short · 1,000 tokens' },
             { value: 'medium', label: 'Medium · 3,000 tokens' },
@@ -2459,14 +2480,20 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     chat.ctxUsed = TOOL_ROOM + Math.round(charsOf(historyFor(chat)) * 0.3);
   }
 
-  function historyFor(chat: Chat, upTo = chat.messages.length): EngineMsg[] {
+  const seesIn = (chat: Chat, m = modelFor({}, chat)) => !!m && canSee(m) && !pcRun(chat, m);
+  const sendAsk = (q: { model: string; messages: EngineMsg[]; [k: string]: unknown }) => {
+    showPictures(q.model, q.messages.flatMap((x) => (x.images ?? []).map((p) => p.key)));
+    send(q);
+  };
+
+  function historyFor(chat: Chat, upTo = chat.messages.length, m = modelFor({}, chat)): EngineMsg[] {
     const from = chat.summary ? chat.summaryUpTo ?? 0 : 0;
     const out: EngineMsg[] = [];
     if (chat.summary) out.push({ role: 'system', content: summaryNote(chat.summary, chat.summaryAsk, chat.tools ?? toolsOn) }, ...(chat.summaryKeep ?? []));
     for (const x of chat.messages.slice(from, upTo)) {
       if (x.role === 'assistant' && x.agent && x.steps?.length) out.push(...agentHistory(x.steps, x.text, x.notes));
       else if (x.role === 'user' && x.files?.length) {
-        const fm = forModel(x.text, x.files, sees(), chat.tools ?? toolsOn);
+        const fm = forModel(x.text, x.files, seesIn(chat, m), chat.tools ?? toolsOn);
         out.push(fm.images.length ? { role: 'user', content: fm.content, images: fm.images } : { role: 'user', content: fm.content });
       } else if (x.text || x.role === 'user') out.push({ role: x.role, content: x.text });
     }
@@ -2514,8 +2541,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     const refs = chat.messages.flatMap((x) => x.files ?? []);
-    if (filesMissing(refs)) {
-      void prefetch(refs).then(() => run(chat, opts));
+    if (filesMissing(refs, seesIn(chat, m))) {
+      void prefetch(refs, seesIn(chat, m)).then(() => run(chat, opts));
       return;
     }
     if (!opts.hops && crowded(chat, m) && compact(chat, 'answer', opts)) return;
@@ -2552,7 +2579,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     setBusy(true);
     const name = !chat.named && !chat.jobId && !opts.hops && chat.messages.filter((x) => x.role === 'user').length === 1;
     if (name) naming.set(id, chat);
-    whenFree(() => send({ ...requestFor(chat, m, id, historyFor(chat, chat.messages.indexOf(reply)), opts), fold: !usePc, ...(name ? { name } : {}) }), id);
+    whenFree(() => sendAsk({ ...requestFor(chat, m, id, historyFor(chat, chat.messages.indexOf(reply), m), opts), fold: !usePc, ...(name ? { name } : {}) }), id);
   }
 
   function goOn(chat: Chat, msg: Msg, opts: RunOpts): boolean {
@@ -3154,7 +3181,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const upTo = chat.messages.length - ((!then || then === 'answer') && chat.messages[chat.messages.length - 1]?.role === 'user' ? 1 : 0);
     if (active || !m || !haveModel() || upTo < 1) return false;
     const room = roomFor(chat, m);
-    const list = historyFor(chat, upTo);
+    const refs = chat.messages.flatMap((x) => x.files ?? []);
+    if (filesMissing(refs, seesIn(chat, m))) {
+      void prefetch(refs, seesIn(chat, m)).then(() => compact(chat, then, opts, tries));
+      return true;
+    }
+    const list = historyFor(chat, upTo, m);
     const size = Math.max(1, charsOf(list));
     const rate = chat.ctxUsed ? Math.max(0.2, Math.min(1.5, (chat.ctxUsed - TOOL_ROOM) / size)) : 0.3;
     const left = room - (chat.ctxUsed ?? room) - Math.round(COMPACT_ASK.length / 4) - 60;
@@ -3169,7 +3201,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     setBusy(true);
     renderAll();
     const q = requestFor(chat, m, id, [...(whole ? list : digest(list, plan.notes)), { role: 'user', content: COMPACT_ASK }], opts);
-    whenFree(() => send(pcRun(chat, m) ? { ...q, agent: undefined, effort: 'off', max_tokens: out, summary: true } : { ...q, max_tokens: out, summary: true }), id);
+    whenFree(() => sendAsk(pcRun(chat, m) ? { ...q, agent: undefined, effort: 'off', max_tokens: out, summary: true } : { ...q, max_tokens: out, summary: true }), id);
     return true;
   }
 
@@ -3236,7 +3268,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   };
   function guessParts(c: Chat, used: number): [string, string, number][] {
     const list = historyFor(c).filter((x) => x.role !== 'system');
-    const said = charsOf(list.filter((x) => x.role !== 'tool').map((x) => ({ role: x.role, content: x.content })));
+    const said = charsOf(list.filter((x) => x.role !== 'tool').map((x) => ({ role: x.role, content: x.content, images: x.images })));
     const calls = charsOf(list) - said;
     const scale = Math.min(0.3, used / Math.max(1, said + calls));
     const [talk, work] = [said * scale, calls * scale];
@@ -3381,7 +3413,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const thinkShown = new WeakMap<HTMLElement, string>();
   const WAIT_MS = 2000;
   store.onSaveFailed(() => toast('Your chats could not be saved. Check the free space on this drive.'));
-  const pause = { since: 0, from: 0, read: 0, total: 0, again: false };
+  const pause = { since: 0, from: 0, read: 0, total: 0, again: false, look: null as { at: number; of: number; pct: number } | null };
   const FIX_MS = 1600;
   let fixUntil = 0;
   const waitFill = h('span', { class: 'wait-fill' });
@@ -3391,6 +3423,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     pause.since = on ? performance.now() : 0;
     pause.from = pause.read = pause.total = 0;
     pause.again = false;
+    pause.look = null;
     if (!on) waitBox.remove();
   }
   function drawWait() {
@@ -3408,9 +3441,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const reading = size > 0 && done < size;
     const m = modelFor(a.opts ?? {}, a.chat);
     const n = (x: number) => (x >= 1000 ? `${fmt(x / 1000, 1)}K` : fmt(x));
-    const what = loading ? `Loading ${m ? short(m) : 'the model'}` : fixing || (pause.again && isDeep(m?.id)) ? 'Fixing itself' : pause.again ? 'Rewriting the last part' : reading ? `Reading ${n(done)} of ${n(size)} tokens` : pause.total ? 'Starting the answer' : 'Preparing';
-    waitBox.classList.toggle('sweep', !reading);
-    waitFill.style.width = reading ? `${Math.max(2, (100 * done) / size).toFixed(1)}%` : '';
+    const look = !loading && !pause.total ? pause.look : null;
+    const what = look ? `Looking at ${look.of > 1 ? `image ${look.at} of ${look.of}` : 'the image'}` : loading ? `Loading ${m ? short(m) : 'the model'}` : fixing || (pause.again && isDeep(m?.id)) ? 'Fixing itself' : pause.again ? 'Rewriting the last part' : reading ? `Reading ${n(done)} of ${n(size)} tokens` : pause.total ? 'Starting the answer' : 'Preparing';
+    waitBox.classList.toggle('sweep', !reading && !look);
+    waitFill.style.width = look ? `${Math.max(2, look.pct)}%` : reading ? `${Math.max(2, (100 * done) / size).toFixed(1)}%` : '';
     waitText.textContent = took < WAIT_MS ? what : `${what} · ${Math.round(took / 1000)} s`;
   }
   window.setInterval(drawWait, 250);
@@ -3664,6 +3698,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const now = performance.now();
     if (m.type === 'gen_progress') {
       pause.read = Number(m.read) || 0;
+      return;
+    }
+    if (m.type === 'look_progress') {
+      loading = false;
+      pause.look = { at: Number(m.image) || 1, of: Number(m.images) || 1, pct: Number(m.percent) || 0 };
       return;
     }
     if (m.type === 'gen_start') {

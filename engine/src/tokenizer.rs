@@ -717,6 +717,7 @@ pub struct ChatMessage {
     pub content: String,
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
+    pub images: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1100,6 +1101,40 @@ pub fn close_think(tok: &Tokenizer, ids: &mut Vec<u32>) {
     }
 }
 
+/// Puts each picture where its mark stands in the text. Pictures without a mark go first.
+fn with_pictures(tok: &Tokenizer, head: &str, m: &ChatMessage, ids: &mut Vec<u32>) -> Result<(), String> {
+    if m.images.is_empty() {
+        ids.extend(tok.encode(&format!("{head}{}", m.content)));
+        return Ok(());
+    }
+    let sp = |t: &str| tok.special(t).ok_or(format!("vocabulary has no {t}"));
+    let (open, shut) = (sp("<|vision_start|>")?, sp("<|vision_end|>")?);
+    let marks = m.content.matches(crate::vision::MARK).count().min(m.images.len());
+    let (loose, placed) = m.images.split_at(m.images.len() - marks);
+    let show = |ids: &mut Vec<u32>, s: u32| {
+        ids.push(open);
+        ids.extend(crate::vision::tokens(s));
+        ids.push(shut);
+    };
+    let mut rest = m.content.as_str();
+    let mut text = head.to_string();
+    for &s in loose {
+        ids.extend(tok.encode(&std::mem::take(&mut text)));
+        show(ids, s);
+    }
+    for &s in placed {
+        if let Some((a, b)) = rest.split_once(crate::vision::MARK) {
+            text.push_str(a);
+            rest = b;
+        }
+        ids.extend(tok.encode(&std::mem::take(&mut text)));
+        show(ids, s);
+    }
+    text.push_str(rest);
+    ids.extend(tok.encode(&text));
+    Ok(())
+}
+
 pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {
     if tok.lfm_tools {
         return lfm_prompt(tok, messages, effort, tools, add_gen);
@@ -1157,7 +1192,7 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
         match role {
             "system" | "user" => {
                 ids.push(start);
-                ids.extend(tok.encode(&format!("{role}\n{}", m.content)));
+                with_pictures(tok, &format!("{role}\n"), m, &mut ids)?;
                 ids.push(end);
                 ids.extend(tok.encode("\n"));
             }

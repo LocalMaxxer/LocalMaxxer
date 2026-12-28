@@ -374,7 +374,7 @@ fn layer_norm(x: &mut [f32], d: usize, ln: &Ln) {
     }
 }
 
-fn erf(x: f32) -> f32 {
+pub(crate) fn erf(x: f32) -> f32 {
     let s = x.signum();
     let a = x.abs() as f64;
     let t = 1.0 / (1.0 + 0.327_591_1 * a);

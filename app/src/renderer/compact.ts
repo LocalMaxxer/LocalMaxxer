@@ -1,4 +1,5 @@
 import type { EngineMsg } from './agent.js';
+import { PICTURE_MARK, type Picture } from './files.js';
 
 export const COMPACT_ASK =
   'Write a compact summary of our whole conversation so far, so we can keep going with less context. Keep it under 400 words and start with what is still open. Write plain notes in English, not a reply to me, with these parts: Goal (what I am trying to do and how I want it). Done (what is finished, with exact file names and paths, commands that were run and what came out). Open (what I asked for that is not done yet, and the exact next step; write “nothing” when everything I asked for is finished). Facts (decisions, names, numbers, errors and anything else that is still needed; copy short code exactly, for long code keep its structure and the parts still being changed). Leave out greetings and anything that no longer matters.';
@@ -29,8 +30,17 @@ export function budget(p: Pace, room: number): { write: number; notes: number; k
   };
 }
 
+/** About as many characters as text of the same token count has. */
+const pictureChars = (p: Picture): number => Math.round((p.w * p.h) / 1024 / 0.3);
+
+const withoutPictures = (m: EngineMsg): EngineMsg => {
+  if (!m.images?.length) return m;
+  const { images: _, ...rest } = m;
+  return { ...rest, content: m.content.split(PICTURE_MARK).join('\n(An image was shown here earlier.)\n') };
+};
+
 export const charsOf = (list: EngineMsg[]): number =>
-  list.reduce((n, m) => n + 16 + m.content.length + (m.tool_calls ?? []).reduce((a, c) => a + 40 + c.name.length + Object.entries(c.args ?? {}).reduce((b, [k, v]) => b + k.length + String(v).length + 16, 0), 0), 0);
+  list.reduce((n, m) => n + 16 + m.content.length + (m.images ?? []).reduce((a, p) => a + pictureChars(p), 0) + (m.tool_calls ?? []).reduce((a, c) => a + 40 + c.name.length + Object.entries(c.args ?? {}).reduce((b, [k, v]) => b + k.length + String(v).length + 16, 0), 0), 0);
 
 function cut(text: string, most: number, end = false): string {
   if (text.length <= most) return text;
@@ -40,7 +50,7 @@ function cut(text: string, most: number, end = false): string {
 }
 
 function slim(m: EngineMsg, most: number): EngineMsg {
-  const out: EngineMsg = { role: m.role, content: cut(m.content, most, m.role === 'assistant') };
+  const out: EngineMsg = { role: m.role, content: cut(withoutPictures(m).content, most, m.role === 'assistant') };
   if (m.tool_calls?.length) out.tool_calls = m.tool_calls.map((c) => ({ name: c.name, args: Object.fromEntries(Object.entries(c.args ?? {}).map(([k, v]) => [k, cut(String(v), most)])) }));
   return out;
 }
@@ -52,7 +62,8 @@ export function sound(text: string): boolean {
   return lines.length < 6 || new Set(lines).size / lines.length > 0.7;
 }
 
-export function plainNotes(list: EngineMsg[]): string {
+export function plainNotes(given: EngineMsg[]): string {
+  const list = given.map(withoutPictures);
   const before = list.filter((m) => m.role === 'system').map((m) => cut(m.content, 2400));
   const asked = list.filter((m) => m.role === 'user').slice(-12).map((m) => `- ${cut(m.content.replace(/\s+/g, ' ').trim(), 400)}`);
   const did = [...new Set(list.flatMap((m) => m.tool_calls ?? []).map((c) => `- ${c.name} ${cut(String(c.args?.path ?? c.args?.command ?? c.args?.query ?? c.args?.url ?? ''), 160)}`.trim()))].slice(-20);
@@ -81,7 +92,8 @@ export function thin(list: EngineMsg[]): EngineMsg[] {
 
 const line = (s: string, most: number): string => cut(s.replace(/\s+/g, ' ').trim(), most).replace(/\s+/g, ' ');
 
-export function digest(list: EngineMsg[], most: number): EngineMsg[] {
+export function digest(given: EngineMsg[], most: number): EngineMsg[] {
+  const list = given.map(withoutPictures);
   const old = list.filter((m) => m.role === 'system').map((m) => cut(m.content, most * 0.25));
   const asks = list.filter((m) => m.role === 'user');
   const last = asks[asks.length - 1];
@@ -124,7 +136,8 @@ export function lastPart(list: EngineMsg[], room: number, askMost = 6000): { kee
     left -= charsOf(g);
     if (left <= 0) break;
   }
-  const said = keep.some((m) => m.role === 'user') ? '' : [...list].reverse().find((m) => m.role === 'user')?.content ?? '';
+  const asked = [...list].reverse().find((m) => m.role === 'user');
+  const said = asked && !keep.some((m) => m.role === 'user') ? withoutPictures(asked).content : '';
   return { keep, ask: cut(said, Math.max(400, askMost)) };
 }
 

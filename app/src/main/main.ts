@@ -51,7 +51,7 @@ const MIME: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-const ALLOWED = new Set(['hello', 'probe', 'bench', 'recommend', 'generate', 'cancel', 'load', 'unload', 'memory', 'config', 'tool_decision', 'tool_answer', 'task_stop', 'task_output', 'prime', 'transcribe', 'image', 'image_stop', 'image_status', 'image_load']);
+const ALLOWED = new Set(['hello', 'probe', 'bench', 'recommend', 'generate', 'cancel', 'load', 'unload', 'memory', 'config', 'tool_decision', 'tool_answer', 'task_stop', 'task_output', 'prime', 'transcribe', 'image', 'image_stop', 'image_status', 'image_load', 'picture', 'picture_drop']);
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'lmx', privileges: { standard: true, secure: true, supportFetchAPI: true, codeCache: true, stream: true } },
@@ -727,8 +727,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (typeof model !== 'string' || typeof variant !== 'string' || !downloads.find(model, variant)) return false;
       if (action === 'start') {
         void downloads.start(model, variant);
-        const extra = downloads.drafter(model);
-        if (extra && extra !== variant) void downloads.start(model, extra);
+        for (const extra of downloads.companions(model)) if (extra !== variant) void downloads.start(model, extra);
       }
       else if (action === 'pause') downloads.pause(model, variant);
       else if (action === 'remove') {
@@ -1058,10 +1057,12 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     createWindow();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
-        const extra = downloads.drafter(it.model);
-        if (!extra || it.variant === extra || it.status !== 'done') continue;
-        const t = items.find((x) => x.model === it.model && x.variant === extra);
-        if (!t || (t.status !== 'done' && t.status !== 'downloading')) void downloads.start(it.model, extra);
+        const extras = downloads.companions(it.model);
+        if (extras.includes(it.variant) || it.status !== 'done') continue;
+        for (const extra of extras) {
+          const t = items.find((x) => x.model === it.model && x.variant === extra);
+          if (!t || (t.status !== 'done' && t.status !== 'downloading')) void downloads.start(it.model, extra);
+        }
       }
     }).catch(() => undefined);
   });

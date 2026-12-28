@@ -23,6 +23,7 @@ export interface VariantSpec {
   after?: string;
   spare?: number;
   drafter?: boolean;
+  vision?: boolean;
 }
 
 export const VARIANTS: VariantSpec[] = [
@@ -95,6 +96,7 @@ VARIANTS.push(
 
 VARIANTS.push(
   { model: 'qwen4-35b-a3b', id: 'turbo', drafter: true, label: 'Turbo drafter', note: '790 MB · speculative drafter (DFlash2)', repo: 'RadixArk/Qwen4-35B-A3B-Dflash2', revision: '162f0a55c9d0649a91eaf7d4514df15f6c5c95c8', dir: 'turbo', files: [{ path: 'config.json', bytes: 2072, sha256: '62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f' }, { path: 'model.safetensors', bytes: 790326352, sha256: '50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d' }] },
+  { model: 'qwen4-35b-a3b', id: 'vision', vision: true, label: 'Vision', note: '614 MB · lets Qwen 4 see images', repo: 'ggml-org/Qwen4-35B-A3B-GGUF', revision: 'a13293c9b6e09d4a3d767b3f5cad8e0b8491eb11', dir: 'vision', files: [{ path: 'mmproj-Qwen4-35B-A3B-Q8_0.gguf', bytes: 614194208, sha256: 'a9a7a9f782a7865bf7df063814d0c7914d4c726979c397f9bcad7bd8a79cc491' }] },
 );
 
 VARIANTS.push(
@@ -164,6 +166,7 @@ export interface DlState {
   room: { need: number; free: number } | null;
   dir: string;
   drafter: boolean;
+  vision: boolean;
 }
 
 interface Manifest {
@@ -379,7 +382,7 @@ export class Downloads extends EventEmitter {
   }
 
   private base(v: VariantSpec): DlState {
-    return { model: v.model, variant: v.id, label: v.label, note: v.note, status: 'missing', done: 0, total: total(v), speed: 0, error: null, wait: null, room: null, dir: this.dirOf(v), drafter: !!v.drafter };
+    return { model: v.model, variant: v.id, label: v.label, note: v.note, status: 'missing', done: 0, total: total(v), speed: 0, error: null, wait: null, room: null, dir: this.dirOf(v), drafter: !!v.drafter, vision: !!v.vision };
   }
 
   async scan(v: VariantSpec): Promise<DlState> {
@@ -558,8 +561,9 @@ export class Downloads extends EventEmitter {
     }
   }
 
-  drafter(model: string): string | null {
-    return this.all().find((v) => v.model === model && v.drafter)?.id ?? null;
+  /** Parts that come along with every version of a model. */
+  companions(model: string): string[] {
+    return this.all().filter((v) => v.model === model && (v.drafter || v.vision)).map((v) => v.id);
   }
 
   pause(model: string, variant: string): void {

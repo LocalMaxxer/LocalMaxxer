@@ -41,10 +41,10 @@ export function forModel(model: string | null, prefer?: string | null): DlState 
 export const running = (s: DlState | null | undefined): boolean => !!s && ['downloading', 'checking', 'verifying', 'preparing'].includes(s.status);
 
 export function variantsOf(model: string): DlState[] {
-  return items.filter((x) => x.model === model && !x.drafter);
+  return items.filter((x) => x.model === model && !x.drafter && !x.vision);
 }
 
-export const hasQwen4 = (): boolean => items.some((x) => /^qwen4/i.test(x.model) && !x.drafter && x.status === 'done');
+export const hasQwen4 = (): boolean => items.some((x) => /^qwen4/i.test(x.model) && !x.drafter && !x.vision && x.status === 'done');
 
 export function onDownloads(cb: () => void): void {
   subs.add(cb);
@@ -52,6 +52,10 @@ export function onDownloads(cb: () => void): void {
 
 export function turboOf(model: string): DlState | null {
   return items.find((x) => x.model === model && x.drafter) ?? null;
+}
+
+export function visionOf(model: string): DlState | null {
+  return items.find((x) => x.model === model && x.vision) ?? null;
 }
 
 export function modelsFolder(): string {

@@ -397,6 +397,7 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                 .set("arch", m.arch)
                 .set("runs", m.arch == crate::deepseek::ARCH || crate::model::SUPPORTED.contains(&m.arch))
             .set("tools", matches!(m.arch, "qwen4exp" | "qwen35moe" | "qwen3moe" | "lfm2moe" | "deepseek41"))
+                .set("vision", m.arch == "qwen4exp" && crate::vision::file(m.id).is_some())
                 .set("fits", p.is_some())
                 .set("best", Some(m.id) == best)
                 .set("fastest", Some(m.id) == fastest);

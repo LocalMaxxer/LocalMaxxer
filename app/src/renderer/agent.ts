@@ -1,6 +1,7 @@
 import { h, icon, pcMark, PC } from './dom.js';
 import { copyButton } from './markdown.js';
 import { codePre, liveArgs, liveCode, repaint, stepLines } from './code.js';
+import type { Picture } from './files.js';
 
 export type StepStatus = 'prep' | 'pending' | 'ask' | 'running' | 'done' | 'error' | 'denied' | 'question';
 
@@ -341,7 +342,7 @@ export interface EngineMsg {
   content: string;
   reasoning?: string;
   tool_calls?: { name: string; args: Record<string, string> }[];
-  images?: string[];
+  images?: Picture[];
 }
 
 export interface TurnNote {
