@@ -232,6 +232,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     maxSpeed = p?.maxSpeed !== false;
   });
   let localApi: LocalApi | null = null;
+  let addingToOpencode = false;
   void window.lmx.localApi().then((a) => {
     localApi ??= a;
   });
@@ -1718,11 +1719,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const twice = 'It loads its own copy of a model, so using it while chatting here can need twice the graphics memory and RAM. That copy is unloaded after 15 minutes without requests.';
     const sub = state === 'error' ? `Not running. ${localApi?.error ?? 'It could not start.'} Click the switch to try again.`
       : state === 'starting' ? `Starting… ${twice}`
-      : state === 'on' ? `Running at ${localApi?.url}, for programs on this ${PC} only, without a password. ${twice}`
+      : state === 'on' ? `${localApi?.note ? `${localApi.note} ` : ''}Running at ${localApi?.url}, for programs on this ${PC} only, without a password. ${twice}`
       : `Lets other programs on this ${PC} use your models through an OpenAI-compatible address. ${twice}`;
     // The `local_api` events redraw the row. The reply to this call can be older than them.
     const set = (enabled: boolean) => void window.lmx.localApi({ enabled });
+    const toOpencode = () => {
+      if (addingToOpencode) return;
+      addingToOpencode = true;
+      renderModels();
+      void window.lmx.addToOpencode().then((r) => {
+        if (r) notify(r.message, { kind: r.ok ? 'ok' : 'error', ms: 15_000 });
+      }).finally(() => {
+        addingToOpencode = false;
+        if (view === 'models') renderModels();
+      });
+    };
     return setRow('Allow local API', sub, h('div', { class: 'row-acts' },
+      state === 'on' ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: addingToOpencode, onclick: toOpencode }, 'Add to opencode') : null,
       state === 'error' && localApi?.enabled ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => set(false) }, 'Turn off') : null,
       h('button', { class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), type: 'button', onclick: () => set(!on) }, h('span', { class: 'knob' })),
     ));
@@ -3574,7 +3587,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     if (m.type === 'local_api') {
-      localApi = { enabled: m.enabled, state: m.state, error: m.error, url: m.url };
+      localApi = { enabled: m.enabled, state: m.state, error: m.error, url: m.url, note: m.note };
       if (view === 'models') renderModels();
       return;
     }

@@ -57,6 +57,7 @@ export interface LmxBridge {
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   localApi(patch?: { enabled?: boolean }): Promise<LocalApi | null>;
+  addToOpencode(): Promise<{ ok: boolean; message: string } | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
   hubSearch(q: string): Promise<{ hits?: HubHit[]; error?: string } | null>;
@@ -105,6 +106,7 @@ export interface LocalApi {
   state: 'off' | 'starting' | 'on' | 'error';
   error: string | null;
   url: string;
+  note: string | null;
 }
 
 export interface AgentSettings {
