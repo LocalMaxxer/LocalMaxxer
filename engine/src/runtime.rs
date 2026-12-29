@@ -3,6 +3,7 @@ use crate::gguf;
 use crate::gmodel::{GSession, GpuModel};
 use crate::ipc;
 use crate::json::Json;
+use crate::local;
 use crate::model;
 use crate::tokenizer::{self, ChatMessage, Effort, StreamDecoder};
 use crate::tools;
@@ -16,7 +17,7 @@ pub struct Engine {
     pub gpu: std::sync::Mutex<Option<GpuState>>,
     pub deep: Option<Mutex<Deep>>,
     pub tok: tokenizer::Tokenizer,
-    usage_path: PathBuf,
+    pub usage_path: PathBuf,
     pub turbo: bool,
     pub slow: Option<String>,
 }
@@ -563,6 +564,9 @@ pub fn find_model_file(id: &str) -> Option<PathBuf> {
 }
 
 pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
+    if local::is_local(id) {
+        return local::find(id).ok();
+    }
     let root = models_dir().join(id);
     let mut dirs = Vec::new();
     if let Some(p) = prefer.filter(|p| !p.is_empty() && !p.contains(['/', '\\', ':']) && p != &"..") {
@@ -599,7 +603,7 @@ pub fn find_variant(id: &str, prefer: Option<&str>) -> Option<PathBuf> {
 }
 
 pub fn drafter_dir(id: &str) -> Option<PathBuf> {
-    if std::env::var("LMX_NOTURBO").is_ok() {
+    if std::env::var("LMX_NOTURBO").is_ok() || local::is_local(id) {
         return None;
     }
     let rd = std::fs::read_dir(models_dir().join(id)).ok()?;
@@ -612,16 +616,19 @@ fn variant_at(id: &str, path: &Path) -> Option<String> {
 }
 
 pub fn variant_for(id: &str, prefer: &str) -> Option<String> {
+    if local::is_local(id) {
+        return None;
+    }
     variant_at(id, &find_variant(id, Some(prefer))?)
 }
 
 pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turbo: bool) -> Result<(Engine, Option<String>), String> {
     let tdir = if turbo { drafter_dir(id) } else { None };
     let mut active = false;
-    let path = find_variant(id, prefer).ok_or(format!("{id} is not downloaded yet"))?;
-    let used = variant_at(id, &path);
+    let path = if local::is_local(id) { local::find(id)? } else { find_variant(id, prefer).ok_or(format!("{id} is not downloaded yet"))? };
+    let used = if local::is_local(id) { None } else { variant_at(id, &path) };
     ipc::log("info", format!("loading {}", path.display()));
-    let usage_path = path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin"));
+    let usage_path = if local::is_local(id) { local::usage_path(id, &path) } else { path.parent().map(|p| p.join("expert-usage.bin")).unwrap_or_else(|| PathBuf::from("expert-usage.bin")) };
     let head = gguf::Gguf::open(&path)?;
     let tok = tokenizer::Tokenizer::from_gguf(&head)?;
     if head.get("general.architecture").and_then(|v| v.as_str()) == Some(deepseek::ARCH) {
