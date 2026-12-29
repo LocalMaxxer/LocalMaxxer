@@ -13,6 +13,64 @@ export interface HubRepo {
   variants: { id: string; label: string; note: string; bytes: number; parts: number; status: string }[];
 }
 
+export type LocalCheck = 'unknown' | 'unverified' | 'match' | 'differs';
+
+export interface LocalBuild {
+  id: string;
+  label: string;
+  repo: string;
+  revision: string;
+  license: string;
+}
+
+export interface LocalDetails {
+  path: string;
+  files: { name: string; bytes: number }[];
+  name: string;
+  arch: string;
+  layers: number;
+  context: number;
+  experts: number;
+  expertsUsed: number;
+  tensors: number;
+  bytes: number;
+  tensorBytes: number;
+  perLayerBytes: number;
+  check: LocalCheck;
+  build: LocalBuild | null;
+  differing: string[];
+  message: string;
+  canAdd: boolean;
+  existing: { id: string; name: string } | null;
+  erasable: boolean;
+}
+
+export interface LocalModel {
+  id: string;
+  path: string;
+  name: string;
+  arch: string;
+  context: number;
+  layers: number;
+  bytes: number;
+  sha256: string[] | null;
+  known: string | null;
+  missing: boolean;
+}
+
+export type LocalPickResult = { ok: true; token: string; details: LocalDetails } | { ok: false; error: string; missing: { name: string; published: string | null }[]; incomplete: string[] };
+export type LocalVerifyResult = { ok: true; details: LocalDetails } | { ok: false; cancelled: boolean; error: string };
+export type LocalAddResult = { ok: true; model: LocalModel; updated: boolean } | { ok: false; error: string };
+export type LocalResult = { ok: true } | { ok: false; error: string };
+
+export interface LocalVerifyEvent {
+  type: 'local_verify';
+  token: string;
+  file: string;
+  done: number;
+  total: number;
+}
+
 export interface LockState {
   enabled: boolean;
   unlocked: boolean;
@@ -56,12 +114,24 @@ export interface LmxBridge {
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
+  localApi(patch?: { enabled?: boolean }): Promise<LocalApi | null>;
+  prefsOpen(mine: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+  prefSet(key: string, value: unknown): Promise<boolean>;
+  addToOpencode(): Promise<{ ok: boolean; message: string } | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
   hubSearch(q: string): Promise<{ hits?: HubHit[]; error?: string } | null>;
   modelRepos(model: string): Promise<{ repos: string[]; error?: string } | null>;
   hubRepo(repo: string, model?: string): Promise<HubRepo | null>;
   hubAdd(repo: string, variant: string, model?: string): Promise<{ ok: boolean; model?: string; error?: string }>;
+  localPick(): Promise<LocalPickResult | null>;
+  localVerify(token: string): Promise<LocalVerifyResult>;
+  localCancel(token: string): Promise<boolean>;
+  localAdd(token: string, name: string): Promise<LocalAddResult>;
+  localList(): Promise<{ models: LocalModel[]; error: string | null } | null>;
+  localRename(id: string, name: string): Promise<LocalResult>;
+  localRemove(id: string): Promise<LocalResult>;
+  localReveal(id: string): Promise<boolean>;
   lockState(): Promise<LockState | null>;
   unlock(pin: string): Promise<UnlockResult>;
   lockEnable(pin: string, data: Record<string, unknown>, plain: Record<string, string>): Promise<boolean>;
@@ -97,6 +167,14 @@ export interface LmxBridge {
   blobPut(id: string, data: string): Promise<boolean>;
   blobGet(id: string): Promise<string | null>;
   blobDrop(ids: string[]): Promise<boolean>;
+}
+
+export interface LocalApi {
+  enabled: boolean;
+  state: 'off' | 'starting' | 'on' | 'error';
+  error: string | null;
+  url: string;
+  note: string | null;
 }
 
 export interface AgentSettings {
@@ -222,6 +300,8 @@ export interface ModelRec {
   short?: string;
   turbo?: boolean;
   runs?: boolean;
+  local?: boolean;
+  problem?: string;
   arch?: string;
   vision?: boolean;
   tools?: boolean;

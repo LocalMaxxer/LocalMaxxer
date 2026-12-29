@@ -1,10 +1,11 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, HwReport, LocalApi, ModelRec, Plan, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
-import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, watch, hasQwen4 } from './downloads.js';
+import { running, chooseFolder, downloadPanel, modelsFolder, movedTo, variantsOf, watch, hasQwen4 } from './downloads.js';
+import { uncensoredBuilds } from './uncensored.js';
 import { VIDEO_VOICES, voiceControl, voiceReady, voiceSettings } from './voices.js';
 import { copyButton, renderMarkdown, linkify } from './markdown.js';
 import { endStream, streamMarkdown } from './stream.js';
@@ -17,6 +18,7 @@ import { iconPop } from './popover.js';
 import { Recorder, microphones, transcribe } from './voice.js';
 import { openVersions } from './versions.js';
 import { PaletteItem, openPalette } from './palette.js';
+import { createLocalModels, localNotReady } from './localModels.js';
 import { notify, setNotesRight } from './notes.js';
 import { select } from './select.js';
 import { ThemePref, setThemePref, themePref } from './theme.js';
@@ -231,6 +233,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.perf().then((p) => {
     maxSpeed = p?.maxSpeed !== false;
   });
+  let localApi: LocalApi | null = null;
+  let addingToOpencode = false;
+  void window.lmx.localApi().then((a) => {
+    localApi ??= a;
+  });
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
     renderControls();
@@ -331,7 +338,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const variantOf = (id: string) => store.load<string | null>(`variant.${id}`, null) ?? ctx.plan.models.find((x) => x.id === id)?.plan?.pack ?? null;
   const isDeep = (id: string | undefined): boolean => /^deepseek/i.test(id ?? '');
   const deepTurbo = (): boolean => store.load<boolean>('deepTurbo', true);
-  const turboOf = (id: string): boolean => !isDeep(id) || deepTurbo();
+  const turboOf = (id: string): boolean => !id.startsWith('local:') && (!isDeep(id) || deepTurbo());
   const setDeepTurbo = (on: boolean): void => {
     if (active || on === deepTurbo()) return;
     store.save('deepTurbo', on);
@@ -346,6 +353,51 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     whenFree(() => send({ type: 'load', model: id, context: contextLen(), variant: variantOf(id) ?? undefined, turbo: turboOf(id) }));
   };
   const unloadModel = () => whenFree(() => send({ type: 'unload' }));
+  const localModels = createLocalModels({
+    plan: () => ctx.plan,
+    sharedMemory: () => window.lmx.platform === 'darwin' || primaryGpu(ctx.hw)?.discrete === false,
+    has: (id) => downloaded.has(id),
+    selectedId: () => model()?.id ?? null,
+    loadedId: () => loadedId,
+    locked: () => loading || !!active,
+    use: (id) => selectModel(id),
+    load: (id) => loadModel(id),
+    unload: unloadModel,
+    forget: (id) => forgetModel(id),
+    refresh: () => refreshModels(),
+    rerender: () => { if (view === 'models') renderModels(); },
+    showChat: () => showView('chat'),
+    toast: (t) => toast(t),
+  });
+  function forgetModel(id: string) {
+    ctx.plan.models = ctx.plan.models.filter((m) => m.id !== id);
+    downloaded.delete(id);
+    if (ctx.modelId === id || current?.model === id) {
+      const normal = ctx.plan.models.filter((m) => !m.local && m.runs !== false);
+      const next = (normal.find((m) => m.best && downloaded.has(m.id)) ?? normal.find((m) => downloaded.has(m.id)) ?? ctx.plan.models.find((m) => m.local && m.runs !== false && downloaded.has(m.id)) ?? normal.find((m) => m.best))?.id ?? null;
+      if (ctx.modelId === id) {
+        ctx.modelId = next;
+        store.save('model', next);
+      }
+      if (current?.model === id) {
+        current.model = next ?? undefined;
+        if (current.messages.length) persist();
+      }
+    }
+    store.save('plan', ctx.plan);
+    renderAll();
+  }
+  let movedFolder = false;
+  async function refreshModels() {
+    try {
+      const r = await request<{ plan: Plan }>({ type: 'recommend' }, ['plan']);
+      ctx.plan = r.plan;
+      store.save('plan', r.plan);
+      await request({ type: 'hello' }, ['hello']);
+    } catch {
+    }
+    renderAll();
+  }
 
   let draftSkills: string[] = [];
   const skillMenu = createSkills({
@@ -397,7 +449,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             if (reload) loadModel(m.id);
             else if (loadNow && loadedId !== m.id && !loading && !active) loadModel(m.id);
           },
-        }, h('span', { class: 'ctl-item-name' }, m.name), h('span', { class: 'ctl-item-sub' }, [v?.label, isLoaded ? 'Loaded' : null, m.turbo && turboOf(m.id) ? 'Turbo' : null].filter(Boolean).join(' · ')));
+        }, h('span', { class: 'ctl-item-name' }, m.name), h('span', { class: 'ctl-item-sub' }, [v?.label, isLoaded ? 'Loaded' : null, m.turbo && turboOf(m.id) ? 'Turbo' : null, m.local ? 'Your model' : null].filter(Boolean).join(' · ')));
       });
     });
   }
@@ -435,6 +487,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       head,
       ...(imageRun ? [] : modelList(closeTbMenu, true)),
       ...imageItem,
+      localModels.pickerItem(closeTbMenu),
       h('button', { class: 'ctl-item manage', type: 'button', onclick: () => { closeTbMenu(); openSettingsAt('models'); } }, icon('layers', 14), 'Manage models'),
     );
   }
@@ -470,6 +523,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         ? h('button', { class: 'ctl-item power', type: 'button', disabled: loading || !!active, onclick: () => { closePicker(); if (curOn) unloadModel(); else loadModel(cur.id); } }, icon('power', 14), curOn ? `Unload ${short(cur)}` : `Load ${short(cur)} now`)
         : h('span', null),
       ...modelList(closePicker, false),
+      localModels.pickerItem(closePicker),
       h('button', { class: 'ctl-item manage', type: 'button', onclick: () => { closePicker(); openSettingsAt('models'); } }, icon('layers', 14), 'Manage models'),
     );
     pickerMenu.classList.add('up');
@@ -492,13 +546,35 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     renderAll();
   }
 
+  /** Preferences changed outside this window. The store has them already. */
+  async function followPrefs(values: Record<string, unknown>) {
+    const has = (k: string) => k in values;
+    if (has('effort')) effort = store.load<Effort>('effort', 'off');
+    if (has('idleMins')) sendIdle();
+    const id = store.load<string | null>('model', null);
+    if (has('model') && id !== ctx.modelId) {
+      if (id && !ctx.plan.models.some((x) => x.id === id)) await refreshModels();
+      if (id) selectModel(id);
+      else ctx.modelId = null;
+    }
+    const on = loadedId;
+    const stale = !!on && !loading && ((has(`variant.${on}`) && !!variantOf(on) && variantOf(on) !== loadedVariant) || (has('context') && contextLen() !== loadedCtx) || (has('deepTurbo') && isDeep(on)));
+    if (on && stale && !active) loadModel(on);
+    if (!active) renderAll();
+    else {
+      renderControls();
+      if (view === 'models') renderModels();
+    }
+    renderMic();
+  }
+
   function renderControls() {
     const m = model();
     window.dispatchEvent(new CustomEvent('lmx:picked', { detail: qwenPicked() }));
     const have = haveModel();
     const on = !!m && loadedId === m.id;
     const state = loading ? 'loading' : on ? 'on' : 'off';
-    const modelChip = h('button', { class: `chip ctl-model ${on ? 'live' : ''}`, type: 'button', title: !have ? 'Not downloaded yet' : loading ? 'Loading…' : on ? 'Loaded · click to switch or unload' : 'Not loaded · loads on first message', onclick: () => (pickerMenu.classList.contains('hidden') ? openPicker() : closePicker()) },
+    const modelChip = h('button', { class: `chip ctl-model ${on ? 'live' : ''}`, type: 'button', title: !have ? (m?.local ? localNotReady(m) : 'Not downloaded yet') : loading ? 'Loading…' : on ? 'Loaded · click to switch or unload' : 'Not loaded · loads on first message', onclick: () => (pickerMenu.classList.contains('hidden') ? openPicker() : closePicker()) },
       h('span', { class: `chip-dot ${state}` }), h('span', { class: 'chip-text' }, m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m)), icon('chevron', 13));
     const tooSmall = (s: number) => isVideoChat() && s < VIDEO_MIN_CTX;
     const ctxSel = select(
@@ -635,7 +711,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const pcIc = pcMark(16);
     pcIc.classList.toggle('dim', !pcNow);
     const pcPop = iconPop({
-          icon: pcIc, tip: !hasQwen4() ? 'PC Maxxer needs Qwen 4. Download it in Settings.' : !qwenPicked() ? 'PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.' : pcNow ? 'PC Maxxer (Text): on' : 'PC Maxxer (Text): off', on: pcNow, disabled: !!active || !qwenPicked(), width: 320,
+          icon: pcIc, tip: m?.local ? 'PC Maxxer does not work with your own model files.' : !hasQwen4() ? 'PC Maxxer needs Qwen 4. Download it in Settings.' : !qwenPicked() ? 'PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.' : pcNow ? 'PC Maxxer (Text): on' : 'PC Maxxer (Text): off', on: pcNow, disabled: !!active || !qwenPicked(), width: 320,
           sections: () => [{
             title: 'PC Maxxer (Text)',
             items: [
@@ -1436,6 +1512,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           ? h('p', { class: 'sub' }, `${m ? short(m) : 'The AI'} animates it and saves an MP4 on your ${PC}.`)
           : ready
           ? h('p', { class: 'sub' }, m ? `${short(m)} · running privately on your ${PC}` : 'Pick a model to start')
+          : m.local ? h('p', { class: 'sub' }, localNotReady(m))
           : h('div', { class: 'card dl-card' },
               h('div', { class: 'dl-title' }, `Download ${m.name} to ${isVideoChat() ? 'make videos' : 'start chatting'}`),
               h('div', { class: 'dl-sub' }, `It is saved on this ${PC} and checked for integrity before it is used.`),
@@ -1708,6 +1785,34 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return h('div', { class: 'set-row' }, h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, title), sub ? h('div', { class: 'set-sub' }, sub) : null), control);
   }
 
+  function localApiRow(): HTMLElement {
+    const state = localApi?.state ?? 'off';
+    const on = state === 'starting' || state === 'on';
+    const twice = 'It loads its own copy of a model, so using it while chatting here can need twice the graphics memory and RAM. That copy is unloaded after 15 minutes without requests.';
+    const sub = state === 'error' ? `Not running. ${localApi?.error ?? 'It could not start.'} Click the switch to try again.`
+      : state === 'starting' ? `Starting… ${twice}`
+      : state === 'on' ? `${localApi?.note ? `${localApi.note} ` : ''}Running at ${localApi?.url}, for programs on this ${PC} only, without a password. ${twice}`
+      : `Lets other programs on this ${PC} use your models through an OpenAI-compatible address. ${twice}`;
+    // The `local_api` events redraw the row. The reply to this call can be older than them.
+    const set = (enabled: boolean) => void window.lmx.localApi({ enabled });
+    const toOpencode = () => {
+      if (addingToOpencode) return;
+      addingToOpencode = true;
+      renderModels();
+      void window.lmx.addToOpencode().then((r) => {
+        if (r) notify(r.message, { kind: r.ok ? 'ok' : 'error', ms: 15_000 });
+      }).finally(() => {
+        addingToOpencode = false;
+        if (view === 'models') renderModels();
+      });
+    };
+    return setRow('Allow local API', sub, h('div', { class: 'row-acts' },
+      state === 'on' ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: addingToOpencode, onclick: toOpencode }, 'Add to opencode') : null,
+      state === 'error' && localApi?.enabled ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => set(false) }, 'Turn off') : null,
+      h('button', { class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), type: 'button', onclick: () => set(!on) }, h('span', { class: 'knob' })),
+    ));
+  }
+
   const openTiers = new Set<number>();
   function renderModels() {
     const micSlot = h('div', { class: 'mic-slot' }, h('span', { class: 'set-muted' }, 'Looking for microphones…'));
@@ -1837,7 +1942,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       sec('about', 'info', 'Version & Updates', updateRow()),
       sec('model', 'memory', 'Model & memory',
         h('div', { class: 'card set-card' },
-          setRow(lm ? `${lm.name} is loaded` : loading ? 'Loading…' : 'No model loaded', lm ? `${vlabel(lm.id)} · ${ctxLabel(loadedCtx)} context${lm.turbo ? ' · Turbo on' : ''}` : 'Loads automatically when you send a message.', loadSw),
+          setRow(lm ? `${lm.name} is loaded` : loading ? 'Loading…' : 'No model loaded', lm ? `${lm.local ? 'Your model' : vlabel(lm.id)} · ${ctxLabel(loadedCtx)} context${lm.turbo && !lm.local ? ' · Turbo on' : ''}` : 'Loads automatically when you send a message.', loadSw),
           h('div', { class: 'mem-grid' },
             memBar('RAM', mem.ram_mb, ctx.hw.ram.total_gb, 'Model files and working memory used by the engine'),
             memBar('Graphics memory', mem.vram_mb, g ? g.vram_gb : null, gpuOff ? `Not used: ${gpuOff}` : 'Model layers and the expert cache on the GPU'),
@@ -1846,6 +1951,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             class: `switch ${maxSpeed ? 'on' : ''}`, role: 'switch', 'aria-checked': String(maxSpeed), type: 'button', disabled: !!active,
             onclick: async () => { const p = await window.lmx.perf({ maxSpeed: !maxSpeed }); maxSpeed = !!p?.maxSpeed; toast(maxSpeed ? 'Maximum speed on. The engine restarted.' : 'Maximum speed off. The engine restarted.'); renderModels(); },
           }, h('span', { class: 'knob' }))),
+          localApiRow(),
           setRow('Turn the model off when idle', 'Frees all its memory after a quiet period. It reloads on your next message.',
             select([['0', 'Never'], ['5', 'After 5 min'], ['15', 'After 15 min'], ['30', 'After 30 min'], ['60', 'After 1 hour']].map(([value, label]) => ({ value, label })), String(idleMins()), (v) => {
               store.save('idleMins', Number(v));
@@ -1855,6 +1961,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ),
       sec('models', 'layers', 'Models',
         ...tiers(),
+        localModels.section(),
+        uncensoredBuilds(ctx.plan.models.find((x) => x.id === 'qwen4-35b-a3b'), ctx.hw, (m, vid) => rowActions(m, vid, true)),
       ),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
@@ -1950,7 +2058,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ),
       sec('storage', 'folder', 'Storage',
         h('div', { class: 'card set-card' },
-          setRow('Model files folder', modelsFolder(), h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => { const err = await chooseFolder(); if (err) toast(err); renderModels(); } }, 'Change')),
+          setRow('Model files folder', modelsFolder(), h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => { const was = modelsFolder(); const err = await chooseFolder(); if (err) toast(err); movedFolder = modelsFolder() !== was; renderModels(); } }, 'Change')),
         ),
       ),
       sec('pc', 'cpu', `This ${PC}`,
@@ -2390,7 +2498,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     const m = model();
     if (!m || !haveModel()) {
-      toast(`Download ${short(m)} first — open Settings → Models to get it.`);
+      toast(m?.local ? localNotReady(m) : `Download ${short(m)} first — open Settings → Models to get it.`);
       return;
     }
     if (isPcChat()) {
@@ -2940,7 +3048,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (runJob(j)) return;
       if (active || loading || imageRun) toast('The AI is busy right now. The job can run when it is free.');
       else if ((j.kind ?? 'agent') === 'image') toast('Download the image model in the Image tab first.');
-      else toast('Download the model first.');
+      else {
+        const m = pickedModel();
+        toast(m?.local ? localNotReady(m) : 'Download the model first.');
+      }
     },
     stop: (j: Job) => {
       if (imageRun?.jobId === j.id) send({ type: 'image_stop', id: imageRun.id });
@@ -3012,6 +3123,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function jobModel(kind: string): ModelRec | null {
     const usable = (x: ModelRec | null | undefined): x is ModelRec => !!x && x.runs !== false && x.tools !== false && downloaded.has(x.id) && (kind !== 'video' || canVideo(x));
     const cur = pickedModel();
+    if (kind !== 'video' && cur?.local && !downloaded.has(cur.id)) return null;
     if (usable(cur)) return cur;
     const all = ctx.plan.models.filter(usable);
     return all.find((x) => /qwen/i.test(x.id)) ?? all[0] ?? null;
@@ -3552,9 +3664,38 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       });
       return;
     }
+    if (m.type === 'prefs') {
+      void followPrefs(m.values);
+      return;
+    }
+    if (m.type === 'settings') {
+      maxSpeed = m.maxSpeed !== false;
+      agentCfg = m.agent;
+      if (m.moved) {
+        movedFolder = true;
+        movedTo(m.dir);
+      }
+      renderControls();
+      if (view === 'models') renderModels();
+      return;
+    }
+    if (m.type === 'models_changed') {
+      if (m.removed) forgetModel(m.removed);
+      void refreshModels();
+      return;
+    }
+    if (m.type === 'local_api') {
+      localApi = { enabled: m.enabled, state: m.state, error: m.error, url: m.url, note: m.note };
+      if (view === 'models') renderModels();
+      return;
+    }
     if (m.type === 'engine_status') {
       banner.classList.toggle('hidden', !!m.running);
       banner.textContent = m.running ? '' : m.error ?? 'The engine is not running.';
+      if (m.running && movedFolder) {
+        movedFolder = false;
+        void refreshModels();
+      }
       if (!m.running && m.error) {
         loadedId = null;
         closing = null;

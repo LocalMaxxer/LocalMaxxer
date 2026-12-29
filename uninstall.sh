@@ -6,12 +6,14 @@ say() { printf '  %s\n' "$*"; }
 share="${XDG_DATA_HOME:-$HOME/.local/share}"
 dir="${LMX_INSTALL_DIR:-$share/LocalMaxxer/app}"
 if [ -x "$dir/localmaxxer" ] && [ -d "$dir/resources/app" ]; then
-  pkill -f "$dir/" 2>/dev/null || true
+  for p in $(pgrep -f "$dir/" 2>/dev/null); do [ "$p" = "$$" ] || [ "$p" = "$PPID" ] || kill "$p" 2>/dev/null; done
   sleep 1
   rm -rf "$dir"
 elif [ -e "$dir" ]; then
   say "$dir is not a LocalMaxxer install, so it was left alone."
 fi
+lmx="$HOME/.local/bin/lmx"
+if [ -f "$lmx" ] && grep -q '^# LocalMaxxer lmx launcher$' "$lmx" 2>/dev/null; then rm -f "$lmx"; fi
 rm -f "$HOME/.local/bin/localmaxxer" "$share/applications/localmaxxer.desktop" "$share/icons/hicolor/256x256/apps/localmaxxer.png"
 desk="$(xdg-user-dir DESKTOP 2>/dev/null || echo "$HOME/Desktop")"
 rm -f "$desk/localmaxxer.desktop"

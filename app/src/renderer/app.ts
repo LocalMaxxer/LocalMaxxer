@@ -39,7 +39,7 @@ function titlebar(): HTMLElement {
   const nameOf = (id: string | null) => {
     const plan = store.load<Plan | null>('plan', null);
     const m = plan?.models.find((x) => x.id === id);
-    return m?.short ?? m?.name ?? id ?? '';
+    return m?.short ?? m?.name ?? (id?.startsWith('local:') ? 'Your model' : id ?? '');
   };
   const render = () => {
     const on = !!loaded || image;
@@ -124,9 +124,15 @@ function setWindowIcon(): void {
 async function boot(): Promise<void> {
   const restore = await window.lmx.lsRestore();
   if (restore) store.restorePlain(restore);
+  initEvents();
+  on((m) => {
+    if (m.type !== 'prefs') return;
+    store.follow(m.values);
+    if ('theme' in m.values) applyTheme();
+  });
+  await store.openPrefs();
   applyTheme();
   initTips();
-  initEvents();
   const shell = document.getElementById('shell')!;
   const root = h('div', { class: 'root' });
   shell.append(titlebar(), root);

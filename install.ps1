@@ -77,6 +77,29 @@ function Install-LocalMaxxer {
     }
     Write-Host '  Added LocalMaxxer to the Start menu and the desktop.'
 
+    $bin = Join-Path $dir 'bin'
+    $hasLmx = Test-Path -LiteralPath (Join-Path $bin 'lmx.cmd')
+    if ($hasLmx -and -not $env:LMX_SHORTCUT_DIR) {
+      $reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+      $old = [string]$reg.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+      $kind = if ($reg.GetValueNames() -contains 'Path') { $reg.GetValueKind('Path') } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+      $have = $old -split ';' | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -eq $bin.TrimEnd('\') }
+      if (-not $have) {
+        $new = if ($old.TrimEnd(';')) { $old.TrimEnd(';') + ';' + $bin } else { $bin }
+        $reg.SetValue('Path', $new, $kind)
+        [Environment]::SetEnvironmentVariable('LMX_PATH_CHANGED', '1', 'User')
+        [Environment]::SetEnvironmentVariable('LMX_PATH_CHANGED', $null, 'User')
+      }
+      $reg.Close()
+      $other = Get-Command lmx -ErrorAction SilentlyContinue
+      if (($env:Path -split ';') -notcontains $bin) { $env:Path = $env:Path.TrimEnd(';') + ';' + $bin }
+      if ($other -and $other.Source -and -not $other.Source.StartsWith($dir, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Host "  Another lmx comes first on your PATH ($($other.Source)). LocalMaxxer's lmx is: $bin\lmx.cmd" -ForegroundColor Yellow
+      } else {
+        Write-Host '  Added the lmx command for terminals. Start with: lmx help'
+      }
+    }
+
     if (-not $env:LMX_SHORTCUT_DIR) {
       $ver = (Get-Content (Join-Path $dir 'resources\app\package.json') -Raw | ConvertFrom-Json).version
       $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LocalMaxxer'

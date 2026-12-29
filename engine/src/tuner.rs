@@ -1,6 +1,7 @@
 use crate::catalog::{self, ModelSpec, Pack};
 use crate::hw::{BenchReport, HwReport};
 use crate::json::Json;
+use crate::local;
 
 const GIB: f64 = 1073741824.0;
 
@@ -362,7 +363,21 @@ fn warnings(hw: &HwReport, b: &Budget) -> Vec<Json> {
 pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
     let b = Budget::from(hw, bench);
     let t = tier(hw, &b);
-    let mut models: Vec<(ModelSpec, Option<Plan>)> = catalog::MODELS.iter().map(|m| (*m, best_plan(m, &b))).collect();
+    let list = model_list(&b, &local::items());
+
+    Json::obj()
+        .set("tier", Json::obj().set("gpu_class", t.gpu_class).set("headline", t.headline).set("primary_target", t.primary_target))
+        .set("budget", b.to_json())
+        .set("warnings", warnings(hw, &b))
+        .set("models", list)
+        .set(
+            "estimate_note",
+            "Speeds come from LocalMaxxer's cost model, calibrated on real runs of the engine and scaled by your measured RAM, VRAM and PCIe speeds.",
+        )
+}
+
+pub fn model_list(b: &Budget, own: &[local::Item]) -> Vec<Json> {
+    let mut models: Vec<(ModelSpec, Option<Plan>)> = catalog::MODELS.iter().map(|m| (*m, best_plan(m, b))).collect();
 
     let best = models
         .iter()
@@ -379,9 +394,13 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
 
     models.sort_by(|(ma, pa), (mb, pb)| pb.is_some().cmp(&pa.is_some()).then(mb.smarts.cmp(&ma.smarts)));
 
-    let list: Vec<Json> = models
+    models.extend(own.iter().map(|l| (l.spec(), l.problem.is_none().then(|| plan_variant(&l.spec(), &l.variant, b)).flatten())));
+
+    models
         .iter()
         .map(|(m, p)| {
+            let own = own.iter().find(|l| l.entry.id == m.id);
+            let problem = own.and_then(|l| l.problem.as_deref());
             let mut j = Json::obj()
                 .set("id", m.id)
                 .set("name", m.name)
@@ -395,19 +414,25 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                 .set("mtp", m.has_mtp)
                 .set("turbo", m.arch == crate::deepseek::ARCH || crate::runtime::drafter_dir(m.id).is_some())
                 .set("arch", m.arch)
-                .set("runs", m.arch == crate::deepseek::ARCH || crate::model::SUPPORTED.contains(&m.arch))
+                .set("runs", problem.is_none() && (m.arch == crate::deepseek::ARCH || crate::model::SUPPORTED.contains(&m.arch)))
             .set("tools", matches!(m.arch, "qwen4exp" | "qwen35moe" | "qwen3moe" | "lfm2moe" | "deepseek41"))
                 .set("fits", p.is_some())
                 .set("best", Some(m.id) == best)
                 .set("fastest", Some(m.id) == fastest);
+            if own.is_some() {
+                j.push("local", true);
+            }
+            if let Some(text) = problem {
+                j.push("problem", text);
+            }
             j.push("context_max_model", m.max_context as u64);
-            j.push("context_max", context_max(m, p.as_ref(), &b) as u64);
+            j.push("context_max", context_max(m, p.as_ref(), b) as u64);
             j.push("kv_kb_per_token", m.kv_kb_per_token);
             let vs: Vec<Json> = m
                 .variants
                 .iter()
                 .map(|v| {
-                    let p = plan_variant(m, v, &b);
+                    let p = plan_variant(m, v, b);
                     Json::obj()
                         .set("id", v.id)
                         .set("label", v.label)
@@ -440,17 +465,7 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
             }
             j
         })
-        .collect();
-
-    Json::obj()
-        .set("tier", Json::obj().set("gpu_class", t.gpu_class).set("headline", t.headline).set("primary_target", t.primary_target))
-        .set("budget", b.to_json())
-        .set("warnings", warnings(hw, &b))
-        .set("models", list)
-        .set(
-            "estimate_note",
-            "Speeds come from LocalMaxxer's cost model, calibrated on real runs of the engine and scaled by your measured RAM, VRAM and PCIe speeds.",
-        )
+        .collect()
 }
 
 pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> String {

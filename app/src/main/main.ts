@@ -5,12 +5,15 @@ import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { AgentBrowser, SearchEngine } from './agentBrowser';
+import { AgentBrowser } from './agentBrowser';
+import { Control, ControlHost, createCore, engineEnv } from './control';
 import { DocResult, readDoc, writeDoc } from './docs';
-import { Downloads, VariantSpec } from './downloads';
+import { VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
+import { addToOpencode, apiModels } from './opencode';
 import { PcOverlay } from './pcOverlay';
+import { Settings, cleanPrefs, defaultModelsDir, enginePath, specOf } from './settings';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
 import { VideoMaker, VideoToolResult } from './video';
@@ -75,49 +78,35 @@ function engineRequest(msg: Record<string, unknown>, types: string[], ms: number
 }
 const pcOverlay = new PcOverlay(ORIGIN, (m) => engine?.send(m) ?? false, engineRequest, (m) => toUI(m));
 
-interface Settings {
-  modelsDir?: string;
-  agentBrowser?: 'hidden' | 'visible';
-  agentSearch?: SearchEngine;
-  agentWorkspace?: string;
-  maxSpeed?: boolean;
-}
-
-function settingsFile(): string {
-  return path.join(app.getPath('userData'), 'settings.json');
-}
-
-function loadSettings(): Settings {
-  try {
-    return JSON.parse(fsSync.readFileSync(settingsFile(), 'utf8')) as Settings;
-  } catch {
-    return {};
-  }
-}
-
-function saveSettings(s: Settings): void {
-  try {
-    fsSync.mkdirSync(path.dirname(settingsFile()), { recursive: true });
-    fsSync.writeFileSync(settingsFile(), JSON.stringify(s, null, 2));
-  } catch {
-  }
-}
-
-function defaultModelsDir(): string {
-  if (!app.isPackaged) return process.env.LMX_MODELS ? path.resolve(process.env.LMX_MODELS) : path.resolve(__dirname, '..', '..', '..', 'models');
-  if (process.platform === 'win32') return path.join(process.env.LOCALAPPDATA ?? app.getPath('userData'), 'LocalMaxxer', 'models');
-  if (process.platform === 'darwin') return path.join(app.getPath('home'), 'Library', 'Application Support', 'LocalMaxxer', 'models');
-  return path.join(process.env.XDG_DATA_HOME || path.join(app.getPath('home'), '.local', 'share'), 'LocalMaxxer', 'models');
-}
-
-let settings: Settings = {};
-const fullSpeed = (): boolean => settings.maxSpeed !== false;
-const modelsDir = (): string => settings.modelsDir ?? defaultModelsDir();
-const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData'), 'catalog.json'), {
-  home: () => path.join(app.getPath('userData'), 'downloader'),
-  engine: () => enginePath(),
-  app: () => (app.isPackaged ? process.env.APPIMAGE ?? process.execPath : ''),
+const userData = (): string => app.getPath('userData');
+const core = createCore(userData, app.isPackaged, () => path.join(app.getPath('documents'), 'LocalMaxxer'));
+const { settings, downloads, localModels, api: apiServer } = core;
+const modelsDir = (): string => settings.modelsDir();
+const engineExe = (): string => enginePath(app.isPackaged);
+const answers = new Set<string>();
+const control = new Control(core, {
+  app: true,
+  engine: engineExe,
+  busy: () => (answers.size || ttsWait.size || pcOverlay.running() ? 'LocalMaxxer is working on an answer right now. Try again when it is done.' : null),
+  unload: async (model) => {
+    if (model !== undefined && loadedModel !== model && wantedModel !== model) return;
+    engine?.send({ type: 'unload' });
+    await new Promise((r) => setTimeout(r, 1500));
+  },
+  restartEngine,
+  tell: (msg) => {
+    if (msg.type === 'settings') agentBrowser.engine = settings.get('agentSearch') as Settings['agentSearch'] ?? 'duckduckgo';
+    toUI(msg);
+  },
 });
+const host = new ControlHost(userData, () => {
+  settings.load();
+  downloads.reload();
+  control.tellSettings();
+  toUI({ type: 'prefs', values: settings.prefs() });
+});
+let loadedModel: string | null = null;
+let wantedModel: string | null = null;
 
 const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
   'qwen4-35b-a3b': { repos: ['unsloth/Qwen4-35B-A3B-GGUF', 'ggml-org/Qwen4-35B-A3B-GGUF'] },
@@ -268,14 +257,15 @@ let wiping = false;
 async function panic(): Promise<string[]> {
   const none = { files: [] as string[], empty: [] as string[] };
   const own = await Promise.race([downloads.ownFiles().catch(() => none), new Promise<typeof none>((r) => setTimeout(() => r(none), 5000))]);
-  const job: WipeJob = { trees: [app.getPath('userData')], ...own };
+  const imported = localModels.traces();
+  const job: WipeJob = { trees: [app.getPath('userData')], files: [...own.files, ...imported.files], empty: [...own.empty, ...imported.empty] };
   if (process.platform === 'darwin' && app.isPackaged) {
-    const home = defaultModelsDir();
-    const old = settings.modelsDir ? await downloads.ownFiles(home).catch(() => none) : none;
+    const home = defaultModelsDir(true, userData());
+    const old = settings.data.modelsDir ? await downloads.ownFiles(home).catch(() => none) : none;
     job.files.push(...old.files);
     job.empty.push(...old.empty, home, path.dirname(home));
     job.keep = [home];
-  } else if (!settings.modelsDir && app.isPackaged) job.trees.push(defaultModelsDir());
+  } else if (!settings.data.modelsDir && app.isPackaged) job.trees.push(defaultModelsDir(true, userData()));
   const targets = [...job.trees, ...job.files];
   if (process.env.LMX_PANIC_DRYRUN) {
     console.log(`[panic] dry run, would erase:\n${targets.join('\n')}`);
@@ -283,15 +273,19 @@ async function panic(): Promise<string[]> {
   }
   if (wiping) return targets;
   wiping = true;
+  host.close();
+  control.end();
   downloads.pauseAll();
   vault.lock();
   engine?.stop();
   engine = null;
+  const apiGone = apiServer.stop();
   agentBrowser.close();
   for (const s of [session.defaultSession, session.fromPartition('persist:lmx-agent')]) {
     await Promise.allSettled([s.clearStorageData(), s.clearCache()]);
   }
   scheduleWipe(job);
+  await apiGone;
   const helper = `
 const { spawn } = require('child_process');
 const job = JSON.parse(process.argv[process.argv.length - 1]);
@@ -314,7 +308,8 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   return targets;
 }
 
-function defaultWorkspace(): string {
+function workspace(): string {
+  if (settings.data.agentWorkspace) return settings.get('agentWorkspace') as string;
   const dir = path.join(app.getPath('documents'), 'LocalMaxxer');
   try {
     fsSync.mkdirSync(dir, { recursive: true });
@@ -343,14 +338,6 @@ async function runBrowserTool(m: { id: string; call: string; name: string; args?
   }
   engine?.send({ type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, path: r.path, added: r.added ?? 0, removed: r.removed ?? 0 });
 }
-function enginePath(): string {
-  if (process.env.LMX_ENGINE) return process.env.LMX_ENGINE;
-  const exe = process.platform === 'win32' ? 'lmx-engine.exe' : 'lmx-engine';
-  return app.isPackaged
-    ? path.join(process.resourcesPath, 'engine', exe)
-    : path.resolve(__dirname, '..', '..', '..', 'engine', 'target', 'release', exe);
-}
-
 function toUI(msg: unknown): void {
   if (win && !win.isDestroyed()) win.webContents.send('lmx:event', msg);
 }
@@ -464,9 +451,51 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
   });
 }
 
+const apiInfo = () => ({ enabled: settings.get('localApi') === true, ...apiServer.status });
+
+const apiLog = (): string => path.join(app.getPath('userData'), 'api.log');
+
+function clearApiLog(): void {
+  try {
+    if (!apiServer.running?.alone) fsSync.writeFileSync(apiLog(), '');
+  } catch {
+  }
+}
+
+apiServer.on('port', (port: number) => {
+  settings.patch({ localApiPort: port });
+});
+apiServer.on('status', (s: { state: string }) => {
+  if (s.state === 'starting') clearApiLog();
+  toUI({ type: 'local_api', ...apiInfo() });
+});
+apiServer.on('log', (line: string) => {
+  console.log(`[api] ${line}`);
+  try {
+    if (fsSync.statSync(apiLog()).size < 4_000_000) fsSync.appendFileSync(apiLog(), `[${new Date().toISOString()}] ${line}\n`);
+  } catch {
+  }
+});
+
+function restartEngine(): void {
+  const old = engine;
+  engine = null;
+  old?.removeAllListeners();
+  old?.stop();
+  setTimeout(startEngine, 900);
+}
+
 function startEngine(): void {
-  engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
+  if (wiping) return;
+  answers.clear();
+  engine = new EngineProcess(engineExe(), engineEnv(settings));
+  loadedModel = wantedModel = null;
   engine.on('message', (m) => {
+    if (m && m.type === 'model_state') {
+      loadedModel = m.loaded === true && typeof m.model === 'string' ? m.model : null;
+      wantedModel = null;
+    }
+    if (m && typeof m.id === 'string' && ['done', 'error', 'image_done'].includes(String(m.type))) answers.delete(m.id);
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
       const w = ttsWait.get(m.id);
@@ -520,6 +549,10 @@ function startEngine(): void {
   });
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
+    if (!s.running) {
+      loadedModel = wantedModel = null;
+      answers.clear();
+    }
     if (!s.running && pcOverlay.running()) pcOverlay.close();
     toUI({ type: 'engine_status', ...s });
   });
@@ -560,9 +593,10 @@ if (!gotLock) {
     }
   });
 
-  app.whenReady().then(() => {
-    settings = loadSettings();
-    agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
+  app.whenReady().then(async () => {
+    await host.open();
+    settings.load();
+    agentBrowser.engine = settings.get('agentSearch') as Settings['agentSearch'] ?? 'duckduckgo';
     protocol.handle('lmx', serveUI);
     videoMaker.init();
     ipcMain.handle('lmx:mediaUrl', (e, p: unknown) => (fromOurUI(e.senderFrame?.url) && typeof p === 'string' ? videoMaker.mediaUrl(ORIGIN, p) : null));
@@ -648,6 +682,10 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         }
         delete im.edit_of;
       }
+      if (type === 'load' || type === 'generate') {
+        const id = (msg as { model?: unknown }).model;
+        wantedModel = typeof id === 'string' ? id : null;
+      }
       if (type === 'generate') {
         const g = msg as { id?: unknown; agent?: { pc?: unknown } };
         if (g.agent?.pc === true && typeof g.id === 'string') {
@@ -657,7 +695,10 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         }
       }
       if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
-      return engine?.send(msg) ?? false;
+      const sent = engine?.send(msg) ?? false;
+      const id = (msg as { id?: unknown }).id;
+      if (sent && (type === 'generate' || type === 'image') && typeof id === 'string') answers.add(id);
+      return sent;
     });
 
     ipcMain.handle('lmx:status', (e) => (fromOurUI(e.senderFrame?.url) ? engineStatus : null));
@@ -721,21 +762,56 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       }
     });
 
+    const badPick = (error: string) => ({ ok: false, error, missing: [], incomplete: [] });
+    ipcMain.handle('lmx:localPick', async (e) => {
+      if (!fromOurUI(e.senderFrame?.url) || !win) return badPick('bad request');
+      try {
+        const r = await dialog.showOpenDialog(win, { title: 'Choose a Qwen 4 model file', filters: [{ name: 'GGUF models', extensions: ['gguf'] }], properties: ['openFile'] });
+        if (r.canceled || !r.filePaths[0]) return null;
+        return await localModels.inspect(r.filePaths[0]);
+      } catch (err) {
+        return badPick(err instanceof Error ? err.message : String(err));
+      }
+    });
+    ipcMain.handle('lmx:localVerify', (e, token: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof token !== 'string') return { ok: false, cancelled: false, error: 'bad request' };
+      return localModels.verify(token, (p) => toUI({ type: 'local_verify', ...p }));
+    });
+    ipcMain.handle('lmx:localCancel', (e, token: unknown) => fromOurUI(e.senderFrame?.url) && typeof token === 'string' && localModels.cancel(token));
+    const unloadLocal = async (id: string) => {
+      if (loadedModel !== id && wantedModel !== id) return;
+      engine?.send({ type: 'unload' });
+      await new Promise((r) => setTimeout(r, 1500));
+    };
+    ipcMain.handle('lmx:localAdd', async (e, token: unknown, name: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof token !== 'string') return { ok: false, error: 'bad request' };
+      return localModels.add(token, name, unloadLocal);
+    });
+    ipcMain.handle('lmx:localList', (e) => (fromOurUI(e.senderFrame?.url) ? localModels.list() : null));
+    ipcMain.handle('lmx:localRename', (e, id: unknown, name: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return { ok: false, error: 'bad request' };
+      return localModels.rename(id, name);
+    });
+    ipcMain.handle('lmx:localRemove', async (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return { ok: false, error: 'bad request' };
+      if (localModels.find(id)) await unloadLocal(id);
+      return localModels.remove(id);
+    });
+    ipcMain.handle('lmx:localReveal', (e, id: unknown) => {
+      const m = fromOurUI(e.senderFrame?.url) && typeof id === 'string' ? localModels.find(id) : null;
+      if (!m || !fsSync.existsSync(m.path)) return false;
+      shell.showItemInFolder(m.path);
+      return true;
+    });
+
     ipcMain.handle('lmx:download', async (e, req: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return false;
       const { action, model, variant } = req as { action?: unknown; model?: unknown; variant?: unknown };
       if (typeof model !== 'string' || typeof variant !== 'string' || !downloads.find(model, variant)) return false;
-      if (action === 'start') {
-        void downloads.start(model, variant);
-        const extra = downloads.drafter(model);
-        if (extra && extra !== variant) void downloads.start(model, extra);
-      }
+      if (action === 'start') void control.fetch(model, variant);
       else if (action === 'pause') downloads.pause(model, variant);
-      else if (action === 'remove') {
-        engine?.send({ type: 'unload' });
-        await new Promise((r) => setTimeout(r, 1500));
-        await downloads.remove(model, variant);
-      } else return false;
+      else if (action === 'remove') await control.removeFiles(model, variant);
+      else return false;
       return true;
     });
 
@@ -752,35 +828,66 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
       if (patch && typeof patch === 'object') {
         const p = patch as { browser?: unknown; search?: unknown; workspace?: unknown };
-        if (p.browser === 'hidden' || p.browser === 'visible') settings.agentBrowser = p.browser;
-        if (p.search === 'duckduckgo' || p.search === 'bing' || p.search === 'brave') settings.agentSearch = p.search;
-        if (typeof p.workspace === 'string' && fsSync.existsSync(p.workspace)) settings.agentWorkspace = p.workspace;
-        saveSettings(settings);
+        const next: Settings = {};
+        if (p.browser === 'hidden' || p.browser === 'visible') next.agentBrowser = p.browser;
+        if (p.search === 'duckduckgo' || p.search === 'bing' || p.search === 'brave') next.agentSearch = p.search;
+        if (typeof p.workspace === 'string' && fsSync.existsSync(p.workspace)) next.agentWorkspace = p.workspace;
+        settings.patch(next);
       }
-      agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
-      return { browser: settings.agentBrowser ?? 'hidden', search: settings.agentSearch ?? 'duckduckgo', workspace: settings.agentWorkspace ?? defaultWorkspace() };
+      agentBrowser.engine = settings.get('agentSearch') as Settings['agentSearch'] ?? 'duckduckgo';
+      return { browser: settings.get('agentBrowser'), search: settings.get('agentSearch'), workspace: workspace() };
     });
 
-    ipcMain.handle('lmx:perf', (e, patch: unknown) => {
+    ipcMain.handle('lmx:perf', async (e, patch: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
-      if (patch && typeof patch === 'object' && typeof (patch as { maxSpeed?: unknown }).maxSpeed === 'boolean') {
-        const want = (patch as { maxSpeed: boolean }).maxSpeed;
-        if (want !== fullSpeed()) {
-          settings = { ...settings, maxSpeed: want };
-          saveSettings(settings);
-          const old = engine;
-          engine = null;
-          old?.removeAllListeners();
-          old?.stop();
-          setTimeout(startEngine, 900);
+      const want = (patch as { maxSpeed?: unknown } | null)?.maxSpeed;
+      if (typeof want === 'boolean') await control.apply(specOf('maxSpeed')!, want);
+      return { maxSpeed: settings.get('maxSpeed') };
+    });
+
+    ipcMain.handle('lmx:localApi', async (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const want = (patch as { enabled?: unknown } | null)?.enabled;
+      if (typeof want === 'boolean') await control.switchApi(want);
+      return apiInfo();
+    });
+
+    ipcMain.handle('lmx:prefsOpen', (e, mine: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const had = settings.prefs();
+      const lacks = Object.entries(cleanPrefs(mine)).filter(([k]) => !Object.hasOwn(had, k));
+      if (lacks.length && !wiping) {
+        try {
+          settings.patch({ prefs: Object.fromEntries(lacks) });
+        } catch (err) {
+          console.warn((err as Error).message);
         }
       }
-      return { maxSpeed: fullSpeed() };
+      return settings.prefs();
+    });
+    ipcMain.handle('lmx:prefSet', (e, key: unknown, value: unknown) => {
+      const ok = fromOurUI(e.senderFrame?.url) && !wiping ? cleanPrefs({ [String(key)]: value }) : {};
+      if (!Object.keys(ok).length) return false;
+      if (Object.entries(ok).every(([k, v]) => settings.prefs()[k] === v)) return true;
+      settings.patch({ prefs: ok });
+      return true;
+    });
+
+    ipcMain.handle('lmx:addToOpencode', async (e) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const url = apiServer.status.url;
+      const running = () => apiServer.status.state === 'on' && apiServer.status.url === url;
+      const no = (why: string) => ({ ok: false, changed: false, files: [], backups: [], message: `Nothing was added to opencode. ${why}` });
+      if (!running()) return no('The local API is not running.');
+      const models = await apiModels(url).catch(() => null);
+      if (!running()) return no('The local API stopped or restarted meanwhile. Try again.');
+      if (!models) return no('The local API did not list its models. Try again.');
+      return addToOpencode(url, models, undefined, apiServer.running?.options.context ?? 32768);
     });
 
     ipcMain.handle('lmx:chooseWorkspace', async (e) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return null;
-      const r = await dialog.showOpenDialog(win, { title: 'Choose the folder the agent works in', defaultPath: settings.agentWorkspace ?? defaultWorkspace(), properties: ['openDirectory', 'createDirectory'] });
+      const r = await dialog.showOpenDialog(win, { title: 'Choose the folder the agent works in', defaultPath: workspace(), properties: ['openDirectory', 'createDirectory'] });
       if (r.canceled || !r.filePaths[0]) return null;
       return r.filePaths[0];
     });
@@ -817,7 +924,11 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
     ipcMain.handle('lmx:updateInstall', async (e) => {
       if (!fromOurUI(e.senderFrame?.url) || !lastUpdate) return 'Check for updates first.';
-      return installUpdate(lastUpdate, (done, total) => toUI({ type: 'update_progress', done, total }));
+      const was = process.platform === 'win32' ? apiServer.running : null;
+      if (was?.alone) await apiServer.stop();
+      const error = await installUpdate(lastUpdate, (done, total) => toUI({ type: 'update_progress', done, total }));
+      if (error && was?.alone) await control.restartApi(undefined, was);
+      return error;
     });
 
     ipcMain.handle('lmx:pickFiles', async (e) => {
@@ -859,7 +970,9 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       dropBook();
       fsSync.writeFileSync(RESTORE_FILE(), JSON.stringify(plain && typeof plain === 'object' ? plain : {}));
       fsSync.writeFileSync(PURGE_FLAG(), '1');
-      setTimeout(() => {
+      setTimeout(async () => {
+        host.close();
+        await apiServer.leave();
         app.relaunch();
         app.exit(0);
       }, 1600);
@@ -1033,13 +1146,11 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (downloads.busy()) return { dir: modelsDir(), error: 'Pause downloads before changing the model folder.' };
       const r = await dialog.showOpenDialog(win, { title: 'Choose a folder for model files', defaultPath: modelsDir(), properties: ['openDirectory', 'createDirectory'] });
       if (r.canceled || !r.filePaths[0]) return { dir: modelsDir(), error: null };
-      settings = { ...settings, modelsDir: r.filePaths[0] };
-      saveSettings(settings);
-      const old = engine;
-      engine = null;
-      old?.removeAllListeners();
-      old?.stop();
-      setTimeout(startEngine, 900);
+      try {
+        await control.apply(specOf('modelsDir')!, r.filePaths[0]);
+      } catch (err) {
+        return { dir: modelsDir(), error: (err as Error).message };
+      }
       return { dir: modelsDir(), error: null };
     });
 
@@ -1056,14 +1167,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     startEngine();
     createWindow();
-    void downloads.resume().then(() => downloads.list()).then((items) => {
-      for (const it of items) {
-        const extra = downloads.drafter(it.model);
-        if (!extra || it.variant === extra || it.status !== 'done') continue;
-        const t = items.find((x) => x.model === it.model && x.variant === extra);
-        if (!t || (t.status !== 'done' && t.status !== 'downloading')) void downloads.start(it.model, extra);
-      }
-    }).catch(() => undefined);
+    void host.serve(control);
   });
 
   app.on('web-contents-created', (_e, contents) => {
@@ -1091,7 +1195,11 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
   app.on('before-quit', () => {
     agentBrowser.close();
     engine?.stop();
+    void apiServer.leave();
   });
-  app.on('will-quit', () => engine?.killNow());
+  app.on('will-quit', () => {
+    host.close();
+    engine?.killNow();
+  });
   app.on('window-all-closed', () => app.quit());
 }

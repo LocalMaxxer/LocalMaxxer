@@ -155,20 +155,24 @@ impl Tokenizer {
         out.extend(ids);
     }
 
-    pub fn from_gguf(g: &Gguf) -> Result<Tokenizer, String> {
-        if g.str("tokenizer.ggml.model") == Some("gemma4") {
-            return Self::from_gguf_spm_bpe(g);
-        }
+    pub fn pre_of(g: &Gguf) -> Result<Pre, String> {
         if g.str("tokenizer.ggml.model") != Some("gpt2") {
             return Err(format!("unsupported tokenizer model {:?}", g.str("tokenizer.ggml.model")));
         }
-        let pre = match g.str("tokenizer.ggml.pre").unwrap_or("") {
+        Ok(match g.str("tokenizer.ggml.pre").unwrap_or("") {
             "qwen4" | "qwen35" | "qwen2" => PRE_QWEN,
             "lfm2" | "llama-bpe" | "llama3" | "smaug-bpe" | "glm4" => PRE_LLAMA3,
             "gpt-4o" | "o200k" => PRE_O200K,
             "joyai-llm" => PRE_DS,
             other => return Err(format!("unsupported pre-tokenizer '{other}'")),
-        };
+        })
+    }
+
+    pub fn from_gguf(g: &Gguf) -> Result<Tokenizer, String> {
+        if g.str("tokenizer.ggml.model") == Some("gemma4") {
+            return Self::from_gguf_spm_bpe(g);
+        }
+        let pre = Self::pre_of(g)?;
         let tokens = g.get("tokenizer.ggml.tokens").and_then(|v| v.as_arr()).ok_or("vocabulary missing")?;
         let types = g.get("tokenizer.ggml.token_type").and_then(|v| v.as_arr());
         let map = byte_chars();
@@ -1236,4 +1240,17 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
         }
     }
     Ok(ids)
+}
+
+#[cfg(test)]
+pub fn fake(style: ChatStyle, lfm_tools: bool) -> Tokenizer {
+    let mut pieces: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+    let ranks = pieces.iter().enumerate().map(|(i, p)| (p.clone(), i as u32)).collect();
+    let marks = if style == ChatStyle::DeepSeek { vec![DSML] } else if lfm_tools { vec!["<|tool_call_start|>", "<|tool_call_end|>"] } else { vec!["<tool_call>", "</tool_call>"] };
+    let mut specials_by_text = HashMap::new();
+    for m in ["<think>", "</think>"].into_iter().chain(marks) {
+        specials_by_text.insert(m.to_string(), pieces.len() as u32);
+        pieces.push(m.as_bytes().to_vec());
+    }
+    Tokenizer { style, thinks: true, lfm_tools, pre: PRE_QWEN, bos: None, pieces, ranks, specials_by_text, eos: 256, cache: Mutex::new(HashMap::new()), merges: None, byte_ids: Vec::new(), said: Default::default() }
 }

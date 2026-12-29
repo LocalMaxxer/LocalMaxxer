@@ -12,6 +12,19 @@ foreach ($p in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFol
 }
 Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LocalMaxxer' -Recurse -ErrorAction SilentlyContinue
 
+$bin = (Join-Path $dir 'bin').TrimEnd('\')
+$reg = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
+if ($reg -and $reg.GetValueNames() -contains 'Path') {
+  $old = [string]$reg.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+  $new = @($old -split ';' | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -ne $bin }) -join ';'
+  if ($new -ne $old) {
+    $reg.SetValue('Path', $new, $reg.GetValueKind('Path'))
+    [Environment]::SetEnvironmentVariable('LMX_PATH_CHANGED', '1', 'User')
+    [Environment]::SetEnvironmentVariable('LMX_PATH_CHANGED', $null, 'User')
+  }
+}
+if ($reg) { $reg.Close() }
+
 $data = Join-Path $env:APPDATA 'LocalMaxxer'
 $models = Join-Path $env:LOCALAPPDATA 'LocalMaxxer'
 $custom = $null

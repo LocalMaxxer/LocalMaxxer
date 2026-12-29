@@ -100,6 +100,8 @@ cp "$work/moltenvk/MoltenVK/LICENSE" "$res/engine/LICENSE.MoltenVK.txt"
 cp "$work/electron/LICENSE" "$res/LICENSE.electron.txt"
 cp "$work/electron/LICENSES.chromium.html" "$res/"
 [ -f "$ROOT/LICENSE" ] && cp "$ROOT/LICENSE" "$res/LICENSE.txt"
+mkdir -p "$res/bin"
+install -m 755 "$ROOT/scripts/lmx-macos.sh" "$res/bin/lmx"
 [ -f "$ROOT/uninstall-macos.sh" ] && install -m 755 "$ROOT/uninstall-macos.sh" "$res/uninstall.sh"
 find "$bundle" -name .DS_Store -delete
 xattr -cr "$bundle"

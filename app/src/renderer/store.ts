@@ -1,4 +1,6 @@
 const SECURE = new Set(['chats', 'jobs', 'lastFolder', 'tasksCleared']);
+const SHARED = new Set(['model', 'context', 'idleMins', 'deepTurbo', 'effort', 'thinking', 'researchLimit', 'thinkLimit', 'voice', 'voiceLang', 'theme', 'videoFormat', 'videoLength', 'videoVoice', 'videoSound']);
+const shared = (key: string): boolean => SHARED.has(key) || key.startsWith('variant.');
 let vault: Record<string, unknown> | null = null;
 let pin = false;
 let dirty = false;
@@ -70,10 +72,33 @@ export function save(key: string, value: unknown): void {
     flush();
     return;
   }
+  keep(key, value);
+  if (shared(key)) void window.lmx.prefSet(key, value).catch(() => {});
+}
+
+function keep(key: string, value: unknown): void {
   try {
     localStorage.setItem(`lmx.${key}`, JSON.stringify(value));
   } catch {
   }
+}
+
+/** Takes preferences that were changed outside this window. */
+export function follow(values: Record<string, unknown>): void {
+  for (const [k, v] of Object.entries(values)) if (shared(k)) keep(k, v);
+}
+
+/** The settings file decides. It gets what it does not have yet from this window. */
+export async function openPrefs(): Promise<void> {
+  const mine: Record<string, unknown> = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i)?.replace(/^lmx\./, '') ?? '';
+    if (shared(k) && localStorage.getItem(`lmx.${k}`) !== null) mine[k] = load<unknown>(k, null);
+  }
+  const all = await window.lmx.prefsOpen(mine).catch(() => null);
+  if (!all) return;
+  follow(all);
+  if (['videoLength', 'videoVoice'].some((k) => k in all && all[k] !== mine[k])) keep('videoDefaults2', true);
 }
 
 export function remove(key: string): void {
