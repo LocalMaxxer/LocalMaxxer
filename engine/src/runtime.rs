@@ -716,14 +716,15 @@ pub struct GenParams {
     pub name: bool,
     pub real: bool,
     pub form: Option<Arc<crate::form::Form>>,
+    pub client_tools: Option<Arc<str>>,
 }
 
 impl GenParams {
     pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
         if effort == Effort::Off {
-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
+            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None, client_tools: None }
         } else {
-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
+            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None, client_tools: None }
         }
     }
 }
@@ -762,6 +763,7 @@ struct Turn {
     text: String,
     reasoning: String,
     calls: Vec<tokenizer::ToolCall>,
+    client: Option<(Vec<tokenizer::ToolCall>, bool)>,
     n: usize,
     cancelled: bool,
     full: bool,
@@ -795,7 +797,7 @@ fn least(limit: usize, params: &GenParams) -> usize {
 
 fn filled(id: &str, n: usize) -> Turn {
     ipc::send(&Json::obj().set("type", "gen_start").set("id", id).set("prompt_tokens", n).set("prefilled_tokens", n));
-    Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), n: 0, cancelled: false, full: true, prompt: n, reused: n, ttft_ms: 0.0, secs: 0.0 }
+    Turn { text: String::new(), reasoning: String::new(), calls: Vec::new(), client: None, n: 0, cancelled: false, full: true, prompt: n, reused: n, ttft_ms: 0.0, secs: 0.0 }
 }
 
 fn context_of(engine: &Engine) -> usize {
@@ -889,6 +891,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
     let mut cancelled = false;
     let mut looks = 0;
     let mut turns = 0;
+    let mut forced: Option<usize> = None;
     match first_logits {
         Err(e) if e == deepseek::STOPPED => cancelled = true,
         Err(e) => return Err(e),
@@ -941,11 +944,12 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
                 if let Some(end) = out.think_end.filter(|_| params.think_limit > 0 && out.thinking && out.think_n >= params.think_limit) {
                     w.force(end);
                 }
+                forced = forced.filter(|at| *at < out.said.len());
                 let body = out.call.as_ref().and_then(|c| crate::form::Form::body(c)).filter(|b| b.kind.is_some());
                 w.call(out.call.is_some(), body.as_ref().and_then(|b| b.kind.map(|k| (k, b.text))));
                 let twin = out.call.as_deref().and_then(crate::form::Form::twin);
                 let naming = out.call.as_deref().map(|c| c.ends_with(" invoke name=\"")).unwrap_or(false);
-                let bound = body.as_ref().and_then(|b| b.open()).map(|t| (t, 100.0));
+                let bound = body.as_ref().filter(|_| params.client_tools.is_none()).and_then(|b| b.open()).map(|t| (t, 100.0));
                 let copy = bound.or_else(|| twin.filter(|_| params.twice).map(|(rest, done)| (rest, if done == 0 { 6.0 } else { 2.0 })));
                 w.vary(out.call.as_deref().map(crate::form::Form::newer).unwrap_or(false), !params.refused.is_empty() || params.twice, params.refused.iter().filter(|_| naming).flat_map(|n| (1..=n.len()).map(move |i| (&n[..i], 50.0))).chain(copy).filter_map(|(rest, much)| {
                     let near = rest.char_indices().nth(40).map(|x| x.0).unwrap_or(rest.len());
@@ -953,9 +957,10 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
                     tokenizer::encode_marked(tok, &rest[..near], &mut first);
                     first.first().map(|k| (*k, much))
                 }).collect());
-                let told = body.as_ref().filter(|_| !w.filling()).and_then(|b| b.turns());
+                let told = body.as_ref().filter(|_| !w.filling() && params.client_tools.is_none()).and_then(|b| b.turns());
                 if turbo && out.call.is_some() && !w.filling() && (rounds >= 8 || w.full() || told.is_some()) {
                     cuts.extend(told.map(|at| (out.calls.len(), at)));
+                    forced = forced.or(Some(out.said.len()));
                     rounds = 0;
                     w.pass(false);
                     let mut list = Vec::new();
@@ -972,7 +977,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
                 for t in got {
                     out.push(t);
                 }
-                if let Some(next) = params.form.as_ref().filter(|_| !w.filling()).zip(out.call.as_ref()).and_then(|(f, c)| f.next(c)) {
+                if let Some(next) = out.call.as_deref().filter(|_| !w.filling()).and_then(|c| form_fill(params, c)) {
                     let mut list = Vec::new();
                     tokenizer::encode_marked(tok, &next, &mut list);
                     w.fill(list);
@@ -1481,6 +1486,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
                     let (keep, len) = out.spots.iter().rev().find(|s| s.1 <= at).copied()?;
                     (keep >= given).then(|| (keep, format!("{}<{}", &out.raw[len..at], tokenizer::DSML), "call".to_string()))
                 });
+                let hole = hole.filter(|_| out.call.is_none() || params.client_tools.is_none());
                 let hole = loose.or(outline).or(shut).or(reopen).or(hole).or(chain).or(onward).or(retread).or_else(|| balk.as_ref().filter(|b| !b.1.is_empty()).map(|b| (b.0, b.1.clone(), "balk".to_string())));
                 let balk = balk.filter(|b| b.1.is_empty() && renamed.len() < RENAMES).map(|b| (b.0, 0.0));
                 let shard = Some(()).filter(|_| params.form.is_some() && !out.thinking && !aside && out.call.is_none() && !w.building() && renamed.len() < RENAMES).and_then(|_| {
@@ -1668,9 +1674,11 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
     if !out.thinking && out.call.is_none() {
         tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
     }
-    if let Some(buf) = out.call.take() {
-        out.calls.extend(parse_dsml(&buf));
-    }
+    let client = out.end();
+    let client = match forced.filter(|at| client.is_some() && *at < out.said.len()) {
+        Some(at) => replay(fresh(), &out.said[..at]).end(),
+        None => client,
+    };
     let n = out.n;
     if let Some(r) = report {
         eprintln!("CARD over {} steps\n{r}", st.trips);
@@ -1698,7 +1706,7 @@ fn deep_turn(engine: &Engine, deep: &Mutex<Deep>, id: &str, ids: &[u32], params:
     } else {
         text
     };
-    Ok(Turn { text, reasoning: out.reasoning, calls: out.calls, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs })
+    Ok(Turn { text, reasoning: out.reasoning, calls: out.calls, client, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs })
 }
 
 fn deep_prime(deep: &Mutex<Deep>, ids: &[u32], stop: Box<dyn Fn() -> bool + Send>) -> Result<usize, String> {
@@ -2113,15 +2121,9 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     if tok.style == tokenizer::ChatStyle::Qwen4 && !out.thinking && out.call.is_none() {
         tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
     }
-    if let Some(buf) = out.call.take() {
-        if out.lfm {
-            out.calls.extend(parse_lfm_calls(&buf));
-        } else if let Some(c) = parse_call(&buf) {
-            out.calls.push(c);
-        }
-    }
+    let client = out.end();
     let n = out.n;
-    Ok(Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() }))
+    Ok(Ok(Turn { text: out.raw, reasoning: out.reasoning, calls: out.calls, client, n, cancelled, full: !cancelled && n >= max_tokens && max_tokens < params.max_tokens, prompt: ids.len(), reused, ttft_ms, secs: first.elapsed().as_secs_f64() }))
 }
 
 fn parts(tok: &tokenizer::Tokenizer, messages: &[ChatMessage], tools: Option<&str>, wrote: usize) -> Json {
@@ -2148,6 +2150,21 @@ fn done_json(t: &Turn, total_n: usize, secs: f64, ttft: f64) -> Json {
         .set("tok_s", if total_n > 1 { (total_n - 1) as f64 / secs.max(1e-9) } else { 0.0 })
         .set("prompt_tokens", t.prompt)
         .set("prefilled_tokens", t.reused)
+}
+
+fn client_done(done: Json, text: &str, calls: &[tokenizer::ToolCall], cut: bool) -> Json {
+    let pair = |a: &(String, String)| Json::Arr(vec![Json::from(&a.0), Json::from(&a.1)]);
+    let calls: Vec<Json> = calls.iter().map(|c| Json::obj().set("name", &c.name).set("args", c.args.iter().map(pair).collect::<Vec<_>>())).collect();
+    done.set("calls", calls).set("text", text).set("cut", cut)
+}
+
+fn client_params(params: &mut GenParams, deep: bool) -> Option<Arc<str>> {
+    let tools = params.client_tools.clone()?;
+    params.tools = true;
+    params.no_tools = false;
+    params.plain = false;
+    params.form = deep.then(|| Arc::new(crate::form::Form::new(&tools)));
+    Some(tools)
 }
 
 pub static PRIME_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2257,14 +2274,15 @@ pub fn settle(engine: &Engine) {
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
     let _perf = crate::os::perf_hold();
+    let client = client_params(&mut params, engine.deep.is_some());
     let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
     if noted {
         messages.insert(0, ChatMessage::new("system", &plain_note(&engine, params.effort, params.plain)));
     }
-    if engine.deep.is_none() {
+    if engine.deep.is_none() && !(client.is_some() && engine.tok.lfm_tools) {
         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     }
-    let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
+    let mut ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, client.as_deref()) {
         Ok(ids) => ids,
         Err(e) => {
             ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
@@ -2278,14 +2296,22 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     let base = if noted { plain_base(&engine, params.effort) } else { Vec::new() };
     let base_len = if ids.starts_with(&base) { base.len() } else { 0 };
     if params.name && engine.deep.is_none() {
-        name_chat(&engine, &id, &messages, params.effort, None, base_len, stop_with(&cancel));
+        name_chat(&engine, &id, &messages, params.effort, client.as_deref(), base_len, stop_with(&cancel));
     }
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
-            ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n))));
+            let done = Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, client.as_deref(), t.n)));
+            ipc::send(&match &t.client {
+                Some((calls, cut)) => client_done(done, &t.text, calls, *cut),
+                None => done,
+            });
             if params.name && engine.deep.is_some() {
-                messages.push(ChatMessage::new("assistant", t.text.trim()));
-                name_chat(&engine, &id, &messages, params.effort, None, 0, idle_stop());
+                let mut said = ChatMessage::new("assistant", t.text.trim());
+                if let Some((calls, _)) = t.client {
+                    said.tool_calls = calls;
+                }
+                messages.push(said);
+                name_chat(&engine, &id, &messages, params.effort, client.as_deref(), 0, idle_stop());
             }
         }
         Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
@@ -3063,11 +3089,32 @@ struct Out<'a> {
     lfm: bool,
     dsml: Option<u32>,
     drafting: bool,
+    client: Option<Vec<(String, Vec<String>)>>,
+    blocks: Vec<(String, bool)>,
 }
 
+const DSML_OPEN: &str = "<｜DSML｜";
+const DSML_SHUT: &str = "</｜DSML｜";
 const DSML_END: [&str; 2] = ["</｜DSML｜ calls>", "</｜DSML｜calls>"];
 const DSML_DONE: [&str; 2] = ["</｜DSML｜ invoke>", "</｜DSML｜invoke>"];
 const DSML_CALL: [&str; 2] = ["<｜DSML｜ invoke name=\"", "<｜DSML｜invoke name=\""];
+
+fn replay<'a>(mut o: Out<'a>, said: &[u32]) -> Out<'a> {
+    o.mute = true;
+    let from = o.said.len();
+    said[from..].iter().for_each(|t| o.push(*t));
+    o
+}
+
+fn in_value(call: &str) -> bool {
+    let Some((at, _)) = call.rmatch_indices(DSML_OPEN).find(|m| dsml_tag(&call[m.0..], "<", "parameter name=\"").is_some()) else { return false };
+    let Some(e) = call[at..].find('>') else { return false };
+    !call[at + e..].match_indices(DSML_SHUT).any(|m| dsml_tag(&call[at + e + m.0..], "</", "parameter>").is_some())
+}
+
+fn form_fill(params: &GenParams, call: &str) -> Option<String> {
+    params.form.as_ref().filter(|_| params.client_tools.is_none() || !in_value(call))?.next(call)
+}
 
 fn mark_at(s: &str, marks: &[&str]) -> Option<(usize, usize)> {
     marks.iter().filter_map(|m| s.find(m).map(|i| (i, i + m.len()))).min()
@@ -3107,6 +3154,8 @@ impl<'a> Out<'a> {
             lfm: tok.lfm_tools,
             dsml: if tok.style == tokenizer::ChatStyle::DeepSeek { tok.special(tokenizer::DSML) } else { None },
             drafting: false,
+            client: params.client_tools.as_deref().map(client_order),
+            blocks: Vec::new(),
         }
     }
 
@@ -3273,6 +3322,45 @@ impl<'a> Out<'a> {
         self.last_flush = Instant::now();
     }
 
+    fn open_block(&mut self, start: &str) {
+        if self.client.is_some() {
+            self.blocks.push((start.to_string(), false));
+        }
+    }
+
+    fn client_calls(&self) -> Option<(Vec<tokenizer::ToolCall>, bool)> {
+        let order = self.client.as_ref()?;
+        let mut calls = Vec::new();
+        for (text, shut) in &self.blocks {
+            let (got, cut) = if self.tok.style == tokenizer::ChatStyle::DeepSeek {
+                strict_dsml(text)
+            } else {
+                let got = if !shut { None } else if self.lfm { strict_lfm(text, order) } else { strict_calls(text) };
+                let cut = got.is_none();
+                (got.unwrap_or_default(), cut)
+            };
+            calls.extend(got);
+            if cut {
+                return Some((calls, true));
+            }
+        }
+        Some((calls, false))
+    }
+
+    fn end(&mut self) -> Option<(Vec<tokenizer::ToolCall>, bool)> {
+        let client = self.client_calls();
+        if let Some(buf) = self.call.take() {
+            if self.tok.style == tokenizer::ChatStyle::DeepSeek {
+                self.calls.extend(parse_dsml(&buf));
+            } else if self.lfm {
+                self.calls.extend(parse_lfm_calls(&buf));
+            } else if let Some(c) = parse_call(&buf) {
+                self.calls.push(c);
+            }
+        }
+        client
+    }
+
     fn open_dsml(&mut self) {
         let text = if self.thinking { &mut self.reasoning } else { &mut self.raw };
         if text.ends_with('<') {
@@ -3287,6 +3375,7 @@ impl<'a> Out<'a> {
             self.flush();
         }
         self.call = Some(format!("<{}", tokenizer::DSML));
+        self.open_block(DSML_OPEN);
         self.call_sent = 0;
         self.drafting = false;
         self.told = self.n.saturating_sub(1);
@@ -3295,6 +3384,9 @@ impl<'a> Out<'a> {
 
     fn push_dsml(&mut self, t: u32) {
         let piece = if Some(t) == self.dsml { tokenizer::DSML.to_string() } else { self.dec.push(self.tok, t) };
+        if let Some(b) = self.blocks.last_mut() {
+            b.0.push_str(&piece);
+        }
         let Some(mut buf) = self.call.take() else { return };
         buf.push_str(&piece);
         if !self.drafting {
@@ -3350,6 +3442,7 @@ impl<'a> Out<'a> {
         if self.tc.0.is_some() && Some(t) == self.tc.0 {
             self.flush();
             self.call = Some(String::new());
+            self.open_block("");
             self.call_sent = 0;
             self.told = self.n;
             self.last_flush = Instant::now();
@@ -3360,6 +3453,9 @@ impl<'a> Out<'a> {
             if Some(t) == self.tc.1 {
                 let s = std::mem::take(buf);
                 self.call = None;
+                if let Some(b) = self.blocks.last_mut() {
+                    b.1 = true;
+                }
                 if self.lfm {
                     self.calls.extend(parse_lfm_calls(&s));
                 } else if let Some(c) = parse_call(&s) {
@@ -3368,7 +3464,11 @@ impl<'a> Out<'a> {
                 ipc::send(&Json::obj().set("type", "tool_prep").set("id", self.id).set("state", "end").set("count", self.n - self.told));
                 return;
             }
-            buf.push_str(&self.dec.push(self.tok, t));
+            let piece = self.dec.push(self.tok, t);
+            buf.push_str(&piece);
+            if let Some(b) = self.blocks.last_mut() {
+                b.0.push_str(&piece);
+            }
             if self.last_flush.elapsed().as_millis() >= 50 {
                 let name = if self.lfm {
                     let b = buf.trim_start().trim_start_matches('[').trim_start();
@@ -3838,4 +3938,555 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
         args = loose_args(rest[e + 1..].split("</function>").next().unwrap_or(""));
     }
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
+}
+
+fn client_order(tools: &str) -> Vec<(String, Vec<String>)> {
+    tools
+        .lines()
+        .filter_map(|l| crate::json::parse(l).ok())
+        .filter_map(|j| {
+            let f = j.get("function")?;
+            let keys = match f.get("parameters").and_then(|p| p.get("properties")) {
+                Some(Json::Obj(props)) => props.iter().map(|p| p.0.clone()).collect(),
+                _ => Vec::new(),
+            };
+            Some((f.str_of("name")?.to_string(), keys))
+        })
+        .collect()
+}
+
+fn strict_calls(s: &str) -> Option<Vec<tokenizer::ToolCall>> {
+    let mut out = Vec::new();
+    let mut s = s.trim_start();
+    while !s.is_empty() {
+        let (name, mut body) = s.strip_prefix("<function=")?.split_once('>')?;
+        let mut args: Vec<(String, String)> = Vec::new();
+        loop {
+            body = body.trim_start();
+            if let Some(r) = body.strip_prefix("</function>") {
+                s = r.trim_start();
+                break;
+            }
+            let (key, r) = body.strip_prefix("<parameter=")?.split_once('>')?;
+            let (at, after) = r.match_indices("</parameter>").map(|m| (m.0, &r[m.0 + m.1.len()..])).find(|m| (!r.starts_with(['\r', '\n']) || r[..m.0].ends_with('\n')) && ["<parameter=", "</function>"].iter().any(|t| m.1.trim_start().starts_with(t)))?;
+            let v = &r[..at];
+            let v = v.strip_prefix("\r\n").or_else(|| v.strip_prefix('\n')).unwrap_or(v);
+            let v = v.strip_suffix("\r\n").or_else(|| v.strip_suffix('\n')).unwrap_or(v);
+            let key = key.trim();
+            if key.is_empty() || args.iter().any(|a| a.0 == key) {
+                return None;
+            }
+            args.push((key.to_string(), v.to_string()));
+            body = after;
+        }
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        out.push(tokenizer::ToolCall { name: name.to_string(), args });
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn dsml_tag<'a>(s: &'a str, open: &str, word: &str) -> Option<&'a str> {
+    let r = s.strip_prefix(open)?.strip_prefix(tokenizer::DSML)?;
+    r.strip_prefix(' ').unwrap_or(r).strip_prefix(word)
+}
+
+fn dsml_call(s: &str) -> Option<(tokenizer::ToolCall, &str)> {
+    let (name, mut s) = s.split_once("\">")?;
+    let name = name.trim();
+    let mut args: Vec<(String, String)> = Vec::new();
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = dsml_tag(s, "</", "invoke>") {
+            return (!name.is_empty() && !name.contains('"')).then(|| (tokenizer::ToolCall { name: name.to_string(), args }, rest));
+        }
+        let (key, r) = dsml_tag(s, "<", "parameter name=\"")?.split_once('"')?;
+        let (kind, r) = r.split_once('>')?;
+        let ends = |m: &(usize, &str)| {
+            let after = dsml_tag(&r[m.0..], "</", "parameter>")?.trim_start();
+            dsml_tag(after, "<", "parameter name=\"").or_else(|| dsml_tag(after, "</", "invoke>")).map(|_| (m.0, after))
+        };
+        let (at, after) = r.match_indices(DSML_SHUT).find_map(|m| ends(&m))?;
+        let key = key.trim();
+        if key.is_empty() || !["", "string=\"true\"", "string=\"false\""].contains(&kind.trim()) || args.iter().any(|a| a.0 == key) {
+            return None;
+        }
+        if !(kind.contains("false") && r[..at].trim() == "null") {
+            args.push((key.to_string(), r[..at].to_string()));
+        }
+        s = after;
+    }
+}
+
+fn strict_dsml(s: &str) -> (Vec<tokenizer::ToolCall>, bool) {
+    let mut out = Vec::new();
+    let mut s = dsml_tag(s, "<", "calls>").unwrap_or(s).trim_start();
+    while let Some(r) = dsml_tag(s, "<", "invoke name=\"") {
+        let Some((call, rest)) = dsml_call(r) else { return (out, true) };
+        out.push(call);
+        s = rest.trim_start();
+    }
+    let shut = s.is_empty() || dsml_tag(s, "</", "calls>").is_some() || s.len() > 1 && DSML_END.iter().any(|e| e.starts_with(s));
+    if !shut && !s.starts_with(DSML_OPEN) && !DSML_OPEN.starts_with(s) {
+        out.pop();
+    }
+    let cut = !shut || out.is_empty();
+    (out, cut)
+}
+
+#[derive(Clone)]
+enum Lit {
+    Str(String),
+    Word(String),
+    List(Vec<Lit>),
+    Dict(Vec<(String, Lit)>),
+}
+
+impl Lit {
+    fn json(&self) -> String {
+        match self {
+            Lit::Str(s) => Json::from(s).to_string(),
+            Lit::Word(w) => w.clone(),
+            Lit::List(v) => format!("[{}]", v.iter().map(Lit::json).collect::<Vec<_>>().join(", ")),
+            Lit::Dict(v) => format!("{{{}}}", v.iter().map(|(k, v)| format!("{}: {}", Json::from(k), v.json())).collect::<Vec<_>>().join(", ")),
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Lit> {
+        match self {
+            Lit::Dict(v) => v.iter().find(|x| x.0 == key).map(|x| &x.1),
+            _ => None,
+        }
+    }
+}
+
+fn plain_number(s: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let s = s.strip_prefix('-').unwrap_or(s);
+    let (s, e) = s.split_once(['e', 'E']).map(|(s, e)| (s, Some(e))).unwrap_or((s, None));
+    let (s, f) = s.split_once('.').map(|(s, f)| (s, Some(f))).unwrap_or((s, None));
+    digits(s) && (s == "0" || !s.starts_with('0')) && f.map(digits).unwrap_or(true) && e.map(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e))).unwrap_or(true)
+}
+
+struct Strict<'a> {
+    p: Py<'a>,
+    json: bool,
+}
+
+impl Strict<'_> {
+    fn eat(&mut self, c: u8) -> bool {
+        self.p.ws();
+        let hit = self.p.peek() == Some(c);
+        self.p.i += hit as usize;
+        hit
+    }
+
+    fn next(&mut self, end: u8) -> Option<()> {
+        (self.eat(b',') || self.p.peek() == Some(end)).then_some(())
+    }
+
+    fn hex(&self, at: usize, n: usize) -> Option<u32> {
+        let h = self.p.b.get(at..at + n).filter(|h| h.iter().all(u8::is_ascii_hexdigit))?;
+        u32::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok()
+    }
+
+    fn escape(&mut self, out: &mut Vec<u8>) -> Option<()> {
+        let e = self.p.peek()?;
+        self.p.i += 1;
+        match e {
+            b'n' => out.push(b'\n'),
+            b't' => out.push(b'\t'),
+            b'r' => out.push(b'\r'),
+            b'\\' | b'\'' | b'"' => out.push(e),
+            b'\n' => {}
+            b'/' if self.json => out.push(b'/'),
+            b'b' if self.json => out.push(8),
+            b'f' if self.json => out.push(12),
+            b'0' => {
+                let mut v = 0;
+                for _ in 0..2 {
+                    let Some(d) = self.p.peek().filter(|d| (b'0'..=b'7').contains(d)) else { break };
+                    v = v * 8 + d - b'0';
+                    self.p.i += 1;
+                }
+                out.push(v);
+            }
+            b'x' | b'u' | b'U' => {
+                let n = match e {
+                    b'x' => 2,
+                    b'u' => 4,
+                    _ => 8,
+                };
+                let i = self.p.i;
+                let hi = self.hex(i, n);
+                let lo = hi.filter(|h| n == 4 && (0xD800..0xDC00).contains(h) && self.p.b[i + 4..].starts_with(b"\\u")).and_then(|_| self.hex(i + 6, 4)).filter(|l| (0xDC00..0xE000).contains(l));
+                let (code, n) = match (hi, lo) {
+                    (Some(h), Some(l)) => (Some(0x10000 + ((h - 0xD800) << 10) + (l - 0xDC00)), 10),
+                    _ => (hi, n),
+                };
+                match code.and_then(char::from_u32) {
+                    Some(c) => {
+                        self.p.i += n;
+                        out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
+                    None => out.extend_from_slice(&[b'\\', e]),
+                }
+            }
+            _ => out.extend_from_slice(&[b'\\', e]),
+        }
+        Some(())
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let raw = matches!(self.p.peek()?, b'r' | b'R');
+        self.p.i += raw as usize;
+        let q = [self.p.peek().filter(|c| matches!(c, b'\'' | b'"'))?; 3];
+        let q = if self.p.b[self.p.i..].starts_with(&q) { &q[..] } else { &q[..1] };
+        self.p.i += q.len();
+        let mut out = Vec::new();
+        loop {
+            let c = self.p.peek()?;
+            if self.p.b[self.p.i..].starts_with(q) {
+                self.p.i += q.len();
+                return String::from_utf8(out).ok();
+            }
+            self.p.i += 1;
+            if c != b'\\' {
+                out.push(c);
+            } else if raw {
+                out.extend([c, self.p.peek()?]);
+                self.p.i += 1;
+            } else {
+                self.escape(&mut out)?;
+            }
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<Lit> {
+        if depth > 60 {
+            return None;
+        }
+        self.p.ws();
+        let c = self.p.peek()?;
+        if matches!(c, b'\'' | b'"') || matches!(c, b'r' | b'R') && matches!(self.p.b.get(self.p.i + 1), Some(b'\'' | b'"')) {
+            return self.string().map(Lit::Str);
+        }
+        if self.eat(b'[') {
+            let mut list = Vec::new();
+            while !self.eat(b']') {
+                list.push(self.value(depth + 1)?);
+                self.next(b']')?;
+            }
+            return Some(Lit::List(list));
+        }
+        if self.eat(b'{') {
+            let mut dict: Vec<(String, Lit)> = Vec::new();
+            while !self.eat(b'}') {
+                self.p.ws();
+                let key = self.string()?;
+                if !self.eat(b':') || dict.iter().any(|d| d.0 == key) {
+                    return None;
+                }
+                dict.push((key, self.value(depth + 1)?));
+                self.next(b'}')?;
+            }
+            return Some(Lit::Dict(dict));
+        }
+        let from = self.p.i;
+        while matches!(self.p.peek(), Some(c) if c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.' | b'_')) {
+            self.p.i += 1;
+        }
+        let word = std::str::from_utf8(&self.p.b[from..self.p.i]).ok()?;
+        Some(Lit::Word(match word {
+            "True" | "true" => "true".to_string(),
+            "False" | "false" => "false".to_string(),
+            "None" | "null" => "null".to_string(),
+            n if plain_number(n) => n.to_string(),
+            _ => return None,
+        }))
+    }
+
+    fn call(&mut self, order: &[(String, Vec<String>)]) -> Option<tokenizer::ToolCall> {
+        self.p.ws();
+        let name = self.p.ident();
+        if name.is_empty() || !self.eat(b'(') {
+            return None;
+        }
+        let keys = order.iter().find(|t| t.0 == name).map(|t| &t.1[..]).unwrap_or(&[]);
+        let mut args: Vec<(String, Lit)> = Vec::new();
+        let mut named = false;
+        while !self.eat(b')') {
+            let save = self.p.i;
+            let mut key = self.p.ident();
+            if !key.is_empty() && self.eat(b'=') {
+                named = true;
+            } else {
+                self.p.i = save;
+                key = keys.get(args.len()).filter(|_| !named)?.clone();
+            }
+            if args.iter().any(|a| a.0 == key) {
+                return None;
+            }
+            args.push((key, self.value(0)?));
+            self.next(b')')?;
+        }
+        Some(tokenizer::ToolCall { name, args: lit_args(args) })
+    }
+}
+
+fn lit_args(args: Vec<(String, Lit)>) -> Vec<(String, String)> {
+    args.into_iter()
+        .filter_map(|(k, v)| match v {
+            Lit::Str(s) => Some((k, s)),
+            Lit::Word(w) if w == "null" => None,
+            v => Some((k, v.json())),
+        })
+        .collect()
+}
+
+fn lit_call(v: &Lit) -> Option<tokenizer::ToolCall> {
+    let f = v.get("function").filter(|f| matches!(f, Lit::Dict(_))).unwrap_or(v);
+    let Some(Lit::Str(name)) = f.get("name").filter(|n| !matches!(n, Lit::Str(s) if s.is_empty())) else { return None };
+    let own;
+    let args = match f.get("arguments").or_else(|| f.get("parameters")).or_else(|| f.get("args")) {
+        Some(Lit::Str(s)) => {
+            own = strict_json(s)?;
+            Some(&own)
+        }
+        a => a,
+    };
+    let args = match args {
+        Some(Lit::Dict(d)) => d.clone(),
+        Some(_) => return None,
+        None => Vec::new(),
+    };
+    Some(tokenizer::ToolCall { name: name.clone(), args: lit_args(args) })
+}
+
+fn strict_json(s: &str) -> Option<Lit> {
+    let mut p = Strict { p: Py { b: s.as_bytes(), i: 0 }, json: true };
+    let v = p.value(0)?;
+    p.p.ws();
+    p.p.peek().is_none().then_some(v)
+}
+
+fn strict_lfm(s: &str, order: &[(String, Vec<String>)]) -> Option<Vec<tokenizer::ToolCall>> {
+    let s = s.trim();
+    if s.strip_prefix('[').unwrap_or(s).trim_start().starts_with('{') {
+        return match strict_json(s)? {
+            Lit::List(v) => v.iter().map(lit_call).collect(),
+            v => Some(vec![lit_call(&v)?]),
+        };
+    }
+    let mut p = Strict { p: Py { b: s.as_bytes(), i: 0 }, json: false };
+    let listed = p.eat(b'[');
+    let mut out = vec![p.call(order)?];
+    while p.eat(b',') {
+        p.p.ws();
+        if p.p.peek().map(|c| c == b']').unwrap_or(true) {
+            break;
+        }
+        out.push(p.call(order)?);
+    }
+    let shut = !listed || p.eat(b']');
+    (shut && p.p.i == s.len()).then_some(out)
+}
+
+#[cfg(test)]
+pub mod client_tests {
+    use super::*;
+    use crate::tokenizer::{fake, ChatStyle};
+
+    pub const TOOLS: &str = "{\"type\": \"function\", \"function\": {\"name\": \"write\", \"parameters\": {\"type\": \"object\", \"properties\": {\"filePath\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"filePath\", \"content\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"todoread\"}}\n{\"type\": \"function\", \"function\": {\"name\": \"save\", \"parameters\": {\"type\": \"object\", \"properties\": {\"path\": {\"type\": \"string\"}, \"content\": {\"type\": \"string\"}}, \"required\": [\"path\", \"content\"]}}}\n";
+    const QWEN: (ChatStyle, bool) = (ChatStyle::Qwen4, false);
+    const LFM: (ChatStyle, bool) = (ChatStyle::QwenPlain, true);
+    const DEEP: (ChatStyle, bool) = (ChatStyle::DeepSeek, false);
+
+    fn ids(tok: &tokenizer::Tokenizer, text: &str) -> Vec<u32> {
+        let marks = ["<tool_call>", "</tool_call>", "<|tool_call_start|>", "<|tool_call_end|>", tokenizer::DSML];
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some((at, m, id)) = marks.iter().filter_map(|m| Some((rest.find(m)?, m, tok.special(m)?))).min() {
+            out.extend(tok.encode(&rest[..at]));
+            out.push(id);
+            rest = &rest[at + m.len()..];
+        }
+        out.extend(tok.encode(rest));
+        out
+    }
+
+    fn params(tools: &str, deep: bool) -> GenParams {
+        let mut p = GenParams::for_effort(Effort::Off, 100);
+        p.no_tools = true;
+        p.plain = true;
+        p.client_tools = Some(tools.into());
+        client_params(&mut p, deep);
+        p
+    }
+
+    pub fn done_of((style, lfm): (ChatStyle, bool), tools: &str, text: &str) -> Json {
+        let tok = fake(style, lfm);
+        let mut out = Out::new("x", &tok, &params(tools, style == ChatStyle::DeepSeek), &[]);
+        ids(&tok, text).into_iter().for_each(|t| out.push(t));
+        out.finish();
+        let (calls, cut) = out.end().unwrap();
+        client_done(Json::obj().set("type", "done").set("stats", Json::obj().set("tokens", 5usize)), &out.raw, &calls, cut)
+    }
+
+    fn shown(calls: &[tokenizer::ToolCall]) -> String {
+        calls.iter().map(|c| format!("{}({})", c.name, c.args.iter().map(|a| format!("{}={:?}", a.0, a.1)).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join(" ")
+    }
+
+    fn got(family: (ChatStyle, bool), text: &str) -> (String, bool) {
+        let j = done_of(family, TOOLS, text);
+        let calls = j.get("calls").and_then(|c| c.as_arr()).unwrap().iter().map(|c| {
+            let args = c.get("args").and_then(|a| a.as_arr()).unwrap().iter().map(|a| match a.as_arr() {
+                Some([Json::Str(k), Json::Str(v)]) => (k.clone(), v.clone()),
+                _ => panic!("{c}"),
+            }).collect();
+            tokenizer::ToolCall { name: c.str_of("name").unwrap().to_string(), args }
+        }).collect::<Vec<_>>();
+        (shown(&calls), j.bool_of("cut").unwrap())
+    }
+
+    fn check(family: (ChatStyle, bool), text: &str, calls: &str, cut: bool) {
+        assert_eq!(got(family, text), (calls.to_string(), cut), "{text}");
+    }
+
+    fn qwen(body: &str) -> String {
+        format!("<tool_call>\n{body}\n</tool_call>")
+    }
+
+    fn write(content: &str) -> String {
+        format!("<function=write>\n<parameter=filePath>\na\n</parameter>\n<parameter=content>\n{content}\n</parameter>\n</function>")
+    }
+
+    fn lfm(body: &str) -> String {
+        format!("<|tool_call_start|>{body}<|tool_call_end|>")
+    }
+
+    fn invoke(content: &str) -> String {
+        format!("<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"filePath\" string=\"true\">a</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">{content}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n")
+    }
+
+    fn deep(body: &str) -> String {
+        format!("<｜DSML｜ calls>\n{body}</｜DSML｜ calls>")
+    }
+
+    const NASTY: [&str; 14] = ["", "f(\"</parameter><parameter=x>\");\nb", "f(\"</parameter></function>\");\nb", "\n", "\n  x\r\ny\n\n", "it's \"here\", and more", "a\\nb \\d+ \\\\ \\", "s.push_str(\"</parameter>\\n\");\nlet b = 2;", "x </function> y", "</parameter> </parameter>", "[('True', None)], b=1)]", "const D: &str = \"｜DSML｜\";\n", "x </｜DSML｜ invoke> y", "ünï 😀 </｜DSML｜ parameter> z"];
+
+    #[test]
+    fn client_values_survive_unchanged() {
+        for v in NASTY {
+            let want = format!("write(filePath=\"a\", content={v:?})");
+            check(QWEN, &qwen(&write(v)), &want, false);
+            check(DEEP, &deep(&invoke(v)), &want, false);
+            check(DEEP, &deep(&invoke(v)).replace("｜DSML｜ calls", "｜DSML｜calls").replace("<｜DSML｜ p", "<｜DSML｜p").replace("<｜DSML｜ i", "<｜DSML｜i"), &want, false);
+            let call = tokenizer::ToolCall { name: "write".into(), args: vec![("filePath".into(), "a".into()), ("content".into(), v.into())] };
+            check(LFM, &lfm(&tokenizer::lfm_call_text(&[call])), &want, false);
+        }
+    }
+
+    #[test]
+    fn client_calls_of_qwen() {
+        let todo = "<function=todoread>\n</function>";
+        check(QWEN, "Hi", "", false);
+        check(QWEN, &format!("Hi\n{}\n{}", qwen(todo), qwen(&write("x"))), "todoread() write(filePath=\"a\", content=\"x\")", false);
+        check(QWEN, &qwen(&format!("{}\n{todo}", write("x"))), "write(filePath=\"a\", content=\"x\") todoread()", false);
+        for bad in ["<function=write>\n<parameter=content>\nhalf a fi", "{\"name\": \"write\", \"arguments\": {}}", "", "write a file", "<function=>\n</function>", "<function=write>\n<parameter=content>\nx\n</parameter>", &write("x\n</parameter>\n</function>\ny"), "<function=write>\nx\n</function>", "<function=write>\n<parameter=content>\na\n</parameter>\n<parameter=content>\nb\n</parameter>\n</function>"] {
+            check(QWEN, &qwen(bad), "", true);
+            check(QWEN, &format!("{}{}{}", qwen(todo), qwen(bad), qwen(todo)), "todoread()", true);
+        }
+        for open in ["<tool_call>", "<tool_call>\n<function=write>\n<parameter=content>\nha", &format!("<tool_call>\n{todo}\n")] {
+            check(QWEN, &format!("{}{open}", qwen(todo)), "todoread()", true);
+        }
+        check(QWEN, &format!("<tool_call>\n{}", qwen(todo)), "", true);
+    }
+
+    #[test]
+    fn client_calls_of_lfm() {
+        check(LFM, &lfm("[write('a', 'b'), todoread(), write(content='x', filePath=\"\"\"y\"\"\",)]"), "write(filePath=\"a\", content=\"b\") todoread() write(content=\"x\", filePath=\"y\")", false);
+        check(LFM, &lfm("write('a', content='b')"), "write(filePath=\"a\", content=\"b\")", false);
+        check(LFM, &lfm("[f(a=['True story', 'None of it', 'it\\'s done', None, True], b={'n': 9007199254740993, 'x': [1.50, -2e+5,]}, c=12345678901234567890, d=None, e=False)]"), "f(a=\"[\\\"True story\\\", \\\"None of it\\\", \\\"it's done\\\", null, true]\", b=\"{\\\"n\\\": 9007199254740993, \\\"x\\\": [1.50, -2e+5]}\", c=\"12345678901234567890\", e=\"false\")", false);
+        check(LFM, &lfm("[f(a='\\x41\\u00e9\\ud83d\\ude00\\033[1m\\d\\u+041', b=r'\\bfoo\\n')]"), &format!("f(a={:?}, b={:?})", "Aé😀\u{1b}[1m\\d\\u+041", "\\bfoo\\n"), false);
+        for json in ["{\"name\": \"write\", \"arguments\": {\"filePath\": \"a\\/b\", \"n\": 9007199254740993, \"z\": null}}", "[{\"type\": \"function\", \"function\": {\"name\": \"write\", \"arguments\": \"{\\\"filePath\\\": \\\"a/b\\\", \\\"n\\\": 9007199254740993}\"}}]"] {
+            check(LFM, &lfm(json), "write(filePath=\"a/b\", n=\"9007199254740993\")", false);
+        }
+        for bad in ["[write(filePath='a.txt', content='it's here, and more')]", "[write(filePath='a.txt', content='half a fi", "[write(filePath='a.txt'", "[write(filePath='a.txt')", "write filePath a", "", "[]", "[write(filePath='a', 'b')]", "[write('a', filePath='b')]", "[write('a', 'b', 'c')]", "[todoread('a')]", "[nope('a')]", "[write(filePath='a' 'b')]", "[write(filePath='a'), b')]", "[write(filePath='a')] x", "[write(filePath=a b)]", "[write(filePath='a',, content='b')]", "[write(content=[1, 2)]", "[write(content={'a': 1, 'a': 2})]", "{\"name\": \"write\", \"arguments\": {\"a\": 1}", "{\"arguments\": {}}", "{\"name\": \"write\", \"arguments\": [1]}"] {
+            check(LFM, &lfm(bad), "", true);
+            check(LFM, &format!("{}{}{}", lfm("[todoread()]"), lfm(bad), lfm("[todoread()]")), "todoread()", true);
+        }
+        check(LFM, "<|tool_call_start|>[todoread()]", "", true);
+        assert!(strict_lfm(&format!("[f(a={})]", "[".repeat(100_000)), &[]).is_none());
+    }
+
+    #[test]
+    fn client_calls_of_deepseek() {
+        let todo = "<｜DSML｜ invoke name=\"todoread\">\n\n</｜DSML｜ invoke>\n";
+        let both = "write(filePath=\"a\", content=\"x\") todoread()";
+        check(DEEP, &format!("Hi\n\n{}", deep(&format!("{}{todo}", invoke("x")))), both, false);
+        for end in ["", "</｜DSML｜", "</｜DSML｜ ca"] {
+            check(DEEP, &format!("<｜DSML｜ calls>\n{}{todo}{end}", invoke("x")), both, false);
+        }
+        check(DEEP, &deep("<｜DSML｜ invoke name=\"f\">\n<｜DSML｜ parameter name=\"n\" string=\"false\">9007199254740993</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"z\" string=\"false\">null</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"), "f(n=\"9007199254740993\")", false);
+        for open in ["<｜DSML｜ inv", "<｜DSML｜ invoke name=\"wr", "<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">half", "<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">x</｜DSML｜ parameter>\n"] {
+            check(DEEP, &format!("<｜DSML｜ calls>\n{todo}{open}"), "todoread()", true);
+            check(DEEP, &format!("<｜DSML｜ calls>\n{open}"), "", true);
+        }
+        check(DEEP, &deep(""), "", true);
+        check(DEEP, &deep(&format!("{todo}{}", invoke("x</｜DSML｜ parameter>\n</｜DSML｜ invoke>\ny"))), "todoread()", true);
+        check(DEEP, &format!("{}\n{}", deep(""), deep(todo)), "", true);
+    }
+
+    #[test]
+    fn client_calls_the_engine_ended_are_cut() {
+        let tok = fake(ChatStyle::DeepSeek, false);
+        let p = params(TOOLS, true);
+        let mut out = Out::new("x", &tok, &p, &[]);
+        ids(&tok, "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"todoread\">\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">a.css</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">a {}").into_iter().for_each(|t| out.push(t));
+        let at = out.said.len();
+        ids(&tok, &crate::form::Form::end(out.call.as_deref().unwrap())).into_iter().for_each(|t| out.push(t));
+        assert_eq!(out.client_calls().map(|c| (c.0.len(), c.1)), Some((2, false)));
+        let (calls, cut) = replay(Out::new("x", &tok, &p, &[]), &out.said[..at]).end().unwrap();
+        assert_eq!((shown(&calls).as_str(), cut), ("todoread()", true));
+    }
+
+    #[test]
+    fn client_values_get_no_text_from_the_form() {
+        let own = GenParams { client_tools: None, ..params(TOOLS, true) };
+        let client = params(TOOLS, true);
+        let start = |path: &str| format!("<｜DSML｜ invoke name=\"save\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">{path}</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"content\" string=\"true\">");
+        for (call, fill) in [(start("a.html"), "<!DOCTYPE html>\n<html"), (start("a.html") + "<html></html>", "</｜DSML｜ parameter>\n"), (start("a.md") + "# A\n</", "｜DSML｜ parameter>\n"), (start("a.rs") + "</｜DSML｜", " parameter>\n")] {
+            assert_eq!(form_fill(&own, &call).as_deref(), Some(fill));
+            assert_eq!(form_fill(&client, &call), None, "{call}");
+        }
+        let (open, close) = (start("a.md"), start("a.md") + "x</｜DSML｜ parameter>");
+        for call in [&open[..open.rfind("<｜").unwrap()], &open[..open.rfind(" string").unwrap()], &close] {
+            assert!(form_fill(&client, call).is_some(), "{call}");
+            assert_eq!(form_fill(&client, call), form_fill(&own, call));
+        }
+    }
+
+    #[test]
+    fn client_params_turn_tools_on() {
+        let p = params(TOOLS, true);
+        assert!(p.tools && !p.no_tools && !p.plain && p.form.is_some());
+        assert!(params(TOOLS, false).form.is_none());
+        let mut p = GenParams::for_effort(Effort::Off, 100);
+        p.no_tools = true;
+        assert!(client_params(&mut p, true).is_none() && p.no_tools && !p.tools && p.form.is_none());
+    }
+
+    #[test]
+    fn client_free_turns_keep_the_lenient_calls() {
+        for ((style, lfm), text, calls) in [(QWEN, "<tool_call>\n<function=write>\n<parameter=content>\nhalf a fi", "write(content=\"half a fi\")"), (LFM, "<|tool_call_start|>[read('a.txt', 5), shell('ls'), write(content='x', path='b", "read(path=\"a.txt\", offset=\"5\") shell(command=\"ls\") write(content=\"x\")"), (DEEP, "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"write\">\n<｜DSML｜ parameter name=\"content\" string=\"true\">half", "write(content=\"half\")")] {
+            let tok = fake(style, lfm);
+            let mut out = Out::new("x", &tok, &GenParams::for_effort(Effort::Off, 100), &[]);
+            ids(&tok, text).into_iter().for_each(|t| out.push(t));
+            assert!(out.end().is_none() && out.blocks.is_empty());
+            assert_eq!(shown(&out.calls), calls);
+        }
+    }
 }
