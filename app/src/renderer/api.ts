@@ -115,6 +115,8 @@ export interface LmxBridge {
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   localApi(patch?: { enabled?: boolean }): Promise<LocalApi | null>;
+  prefsOpen(mine: Record<string, unknown>): Promise<Record<string, unknown> | null>;
+  prefSet(key: string, value: unknown): Promise<boolean>;
   addToOpencode(): Promise<{ ok: boolean; message: string } | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;

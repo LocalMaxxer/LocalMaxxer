@@ -1225,29 +1225,14 @@ fn main() {
             serve(pid);
         }
         Some("api") => {
-            let mut port: u16 = std::env::var("LMX_API_PORT").ok().and_then(|v| v.parse().ok()).unwrap_or(8787);
-            let mut model = std::env::var("LMX_API_MODEL").ok().filter(|s| !s.is_empty());
-            let mut context = DEFAULT_CONTEXT;
-            let mut idle: u64 = std::env::var("LMX_API_IDLE_MINS").ok().and_then(|v| v.parse().ok()).unwrap_or(15);
-            let mut it = args.iter().skip(1);
-            while let Some(a) = it.next() {
-                match a.as_str() {
-                    "--port" => port = it.next().and_then(|v| v.parse().ok()).unwrap_or(port),
-                    "--model" => model = it.next().cloned().filter(|s| !s.is_empty()),
-                    "--context" => context = it.next().and_then(|v| v.parse().ok()).unwrap_or(context).clamp(2048, 1 << 20),
-                    "--idle-mins" => idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(idle),
-                    "--parent-pid" => {
-                        if let Some(pid) = it.next().and_then(|v| v.parse().ok()) {
-                            spawn_parent_watch(pid);
-                        }
-                    }
-                    other => {
-                        eprintln!("usage: lmx-engine api [--port 8787] [--model <id>] [--context N] [--idle-mins 15] [--parent-pid N] (unknown '{other}')");
-                        std::process::exit(2);
-                    }
-                }
+            let o = api::options(&args[1..], |name| std::env::var(name).ok()).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
+            if let Some(pid) = o.parent {
+                spawn_parent_watch(pid);
             }
-            api::run(port, model.as_deref(), context, idle.saturating_mul(60));
+            api::run(&o);
         }
         Some("pc") => {
             desktop::arm();

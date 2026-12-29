@@ -17,11 +17,12 @@ export interface OpencodeResult {
 }
 
 const ID = 'localmaxxer';
-const MODELS: Record<string, { name: string; context: number }> = {
-  'qwen4-35b-a3b': { name: 'Qwen 4 35B-A3B', context: 32768 },
-  'lfm2.5-8b-a1b': { name: 'LFM2.5 8B-A1B', context: 32768 },
+/** `context` is what the api gives without being asked, `most` what it can always give. */
+const MODELS: Record<string, { name: string; context: number; most: number }> = {
+  'qwen4-35b-a3b': { name: 'Qwen 4 35B-A3B', context: 32768, most: 1048576 },
+  'lfm2.5-8b-a1b': { name: 'LFM2.5 8B-A1B', context: 32768, most: 128000 },
   // The api may give DeepSeek as little as this, see "Limits" in the README.
-  'deepseek-v4.1-flash': { name: 'DeepSeek V4.1 Flash', context: 16384 },
+  'deepseek-v4.1-flash': { name: 'DeepSeek V4.1 Flash', context: 16384, most: 16384 },
 };
 
 type Obj = Record<string, unknown>;
@@ -59,13 +60,14 @@ export async function apiModels(baseURL: string): Promise<string[]> {
   return list.data.filter((m) => m.downloaded).map((m) => m.id);
 }
 
-const limit = (id: string): Obj => ({ context: MODELS[id].context, output: 8192 });
+const contextOf = (id: string, asked?: number): number => (asked ? Math.min(asked, MODELS[id].most) : MODELS[id].context);
+const limit = (id: string, asked?: number): Obj => ({ context: contextOf(id, asked), output: Math.min(8192, Math.floor(contextOf(id, asked) / 2)) });
 const media = (): Obj => ({ input: ['text'], output: ['text'] });
 /** A model in OpenCode 2's `providers` form. */
-const model2 = (id: string): Obj => ({ name: MODELS[id].name, capabilities: { tools: true, ...media() }, limit: limit(id) });
+const model2 = (id: string, context?: number): Obj => ({ name: MODELS[id].name, capabilities: { tools: true, ...media() }, limit: limit(id, context) });
 
-function entry(baseURL: string, ids: string[]): Obj {
-  const models = ids.map((id) => [id, { name: MODELS[id].name, tool_call: true, modalities: media(), limit: limit(id) }]);
+function entry(baseURL: string, ids: string[], context?: number): Obj {
+  const models = ids.map((id) => [id, { name: MODELS[id].name, tool_call: true, modalities: media(), limit: limit(id, context) }]);
   return { npm: '@ai-sdk/openai-compatible', name: 'LocalMaxxer', options: { baseURL }, models: Object.fromEntries(models) };
 }
 
@@ -142,8 +144,8 @@ function fill(text: string, keys: string[], want: Obj): string {
   return text;
 }
 
-/** Sets a string, creating the objects on the way. */
-function put(text: string, keys: string[], value: string): string {
+/** Sets a value, creating the objects on the way. */
+function put(text: string, keys: string[], value: unknown): string {
   let obj = parseJsonc(text);
   for (const [i, k] of keys.entries()) {
     const next = member(obj, k);
@@ -153,7 +155,22 @@ function put(text: string, keys: string[], value: string): string {
   return obj.value === value ? text : replaceValue(text, obj, value);
 }
 
-function edit(text: string, baseURL: string, ids: string[]): string {
+/** Sets the context of the models that are there already, and an output that would fill it. The rest stays as it is. */
+function resize(text: string, ids: string[], context: number): string {
+  for (const form of ['provider', 'providers'])
+    for (const id of ids) {
+      const keys = [form, ID, 'models', id, 'limit'];
+      const limits = at(parseJsonc(text), keys)?.value as { context?: unknown; output?: unknown } | undefined;
+      if (typeof limits?.context !== 'number') continue;
+      const next = contextOf(id, context);
+      text = put(text, [...keys, 'context'], next);
+      if (typeof limits.output === 'number' && limits.output >= next) text = put(text, [...keys, 'output'], Math.floor(next / 2));
+    }
+  return text;
+}
+
+function edit(text: string, baseURL: string, ids: string[], context?: number): string {
+  if (context) text = resize(text, ids, context);
   const root = parseJsonc(text);
   const v1 = at(root, ['provider', ID]);
   const v2 = at(root, ['providers', ID]);
@@ -163,11 +180,11 @@ function edit(text: string, baseURL: string, ids: string[]): string {
   if (!v1 && v2 && member(v2, 'models')) {
     for (const id of ids) {
       const models = at(parseJsonc(text), ['providers', ID, 'models'])!;
-      if (!member(models, id)) text = addProperty(text, models, id, model2(id));
+      if (!member(models, id)) text = addProperty(text, models, id, model2(id, context));
     }
     return text;
   }
-  text = fill(text, [], { provider: { [ID]: entry(baseURL, ids) } });
+  text = fill(text, [], { provider: { [ID]: entry(baseURL, ids, context) } });
   return put(text, ['provider', ID, 'options', 'baseURL'], baseURL);
 }
 
@@ -268,9 +285,10 @@ function hidden(configs: [string, string][]): string {
 
 /**
  * Writes the entry into the config in `dir`. `downloaded` holds the ids of the models
- * on disk, as the api names them. Never throws.
+ * on disk, as the api names them, `context` the size the api was started with if it is
+ * not the usual one. Never throws.
  */
-export function addToOpencode(baseURL: string, downloaded: string[], dir: string = opencodeDir()): OpencodeResult {
+export function addToOpencode(baseURL: string, downloaded: string[], dir: string = opencodeDir(), context?: number): OpencodeResult {
   try {
     const ids = downloaded.filter((id) => Object.hasOwn(MODELS, id));
     if (!ids.length) throw new Refused('No model is downloaded yet. Download one in LocalMaxxer first, then try again.');
@@ -287,8 +305,8 @@ export function addToOpencode(baseURL: string, downloaded: string[], dir: string
     if (blank(main)) {
       const fresh = JSON.stringify({ $schema: 'https://opencode.ai/config.json' }, null, 2);
       const lead = old && !/[\r\n]$/.test(old) ? `${old}\n` : old;
-      next = `${lead}${edit(fresh, baseURL, ids)}\n`;
-    } else next = edit(old, baseURL, ids);
+      next = `${lead}${edit(fresh, baseURL, ids, context)}\n`;
+    } else next = edit(old, baseURL, ids, context);
     const changes: [Config, string][] = next === old ? [] : [[main, next]];
 
     // A `providers` entry in the other file would still bring its old port.

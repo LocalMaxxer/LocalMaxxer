@@ -92,6 +92,30 @@ build_from_source() {
   built=1
 }
 
+ours_lmx() { [ -f "$1" ] && grep -q '^# LocalMaxxer lmx launcher$' "$1" 2>/dev/null; }
+quoted() { printf "'"; printf '%s' "$1" | sed "s/'/'\\\\''/g"; printf "'"; }
+
+install_lmx() {
+  lmx=""
+  [ -f "$dir/resources/app/dist/main/cli.js" ] || return 0
+  printf '#!/bin/sh\n# LocalMaxxer lmx launcher\nexport ELECTRON_RUN_AS_NODE=1\nexec %s %s "$@"\n' "$(quoted "$dir/localmaxxer")" "$(quoted "$dir/resources/app/dist/main/cli.js")" >"$dir/lmx"
+  chmod 755 "$dir/lmx"
+  if { [ -e "$bin/lmx" ] || [ -L "$bin/lmx" ]; } && ! ours_lmx "$bin/lmx"; then
+    lmx="$dir/lmx"
+    warn "$bin/lmx is another program, so it was left alone. LocalMaxxer's lmx is: $lmx"
+    return 0
+  fi
+  rm -f "$bin/lmx"
+  cp "$dir/lmx" "$bin/lmx"
+  chmod 755 "$bin/lmx"
+  lmx=lmx
+  found="$(command -v lmx 2>/dev/null || true)"
+  if [ -n "$found" ] && [ "$found" != "$bin/lmx" ]; then
+    lmx="$bin/lmx"
+    warn "Another lmx comes first on your PATH ($found). LocalMaxxer's lmx is: $lmx"
+  fi
+}
+
 install_linux() {
   share="${XDG_DATA_HOME:-$HOME/.local/share}"
   dir="${LMX_INSTALL_DIR:-$share/LocalMaxxer/app}"
@@ -147,6 +171,7 @@ install_linux() {
   mkdir -p "$bin"
   printf '#!/bin/sh\nexec "%s/localmaxxer"%s ${DISPLAY:+--ozone-platform=x11} "$@"\n' "$dir" "$flags" >"$bin/localmaxxer"
   chmod 755 "$bin/localmaxxer"
+  install_lmx
   icons="$share/icons/hicolor/256x256/apps"
   apps="$share/applications"
   mkdir -p "$icons" "$apps"
@@ -182,6 +207,7 @@ EOF
   echo
   printf '  \033[32mInstalled to %s\033[0m\n' "$dir"
   say "Open it from the app menu, the desktop icon, or the localmaxxer command."
+  [ -z "$lmx" ] || say "In a terminal, $lmx does the same jobs. Start with: $lmx help"
   case ":$PATH:" in *":$bin:"*) ;; *) note "(~/.local/bin is not on your PATH yet; it will be after you log in again.)" ;; esac
   say "Uninstall any time with: sh \"$dir/uninstall.sh\""
   echo
@@ -189,6 +215,38 @@ EOF
     say "Opening LocalMaxxer..."
     (cd "$HOME" && nohup "$bin/localmaxxer" >/dev/null 2>&1 &)
   fi
+}
+
+mac_lmx_link() { [ -L "$1" ] && case "$(readlink "$1")" in *LocalMaxxer*.app/Contents/Resources/bin/lmx) true ;; *) false ;; esac; }
+
+link_lmx() {
+  target="$1/Contents/Resources/bin/lmx"
+  lmx=""
+  [ -x "$target" ] || return 0
+  to=""
+  for d in /opt/homebrew/bin /usr/local/bin "$HOME/.local/bin"; do
+    if mac_lmx_link "$d/lmx"; then to="$d"; break; fi
+  done
+  if [ -z "$to" ]; then
+    for d in /opt/homebrew/bin /usr/local/bin; do
+      case ":$PATH:" in *":$d:"*) [ -d "$d" ] && [ -w "$d" ] && { to="$d"; break; } ;; esac
+    done
+  fi
+  [ -n "$to" ] || to="$HOME/.local/bin"
+  if { [ -e "$to/lmx" ] || [ -L "$to/lmx" ]; } && ! mac_lmx_link "$to/lmx"; then
+    lmx="$target"
+    warn "$to/lmx is another program, so it was left alone. LocalMaxxer's lmx is: $lmx"
+    return 0
+  fi
+  if ! { mkdir -p "$to" && ln -sfn "$target" "$to/lmx"; } 2>/dev/null; then
+    lmx="$target"
+    warn "Could not add lmx to $to. LocalMaxxer's lmx is: $lmx"
+    return 0
+  fi
+  case ":$PATH:" in
+    *":$to:"*) lmx=lmx ;;
+    *) lmx="$to/lmx"; note "($to is not on your PATH. Add it to use lmx by its name.)" ;;
+  esac
 }
 
 install_macos() {
@@ -233,6 +291,8 @@ install_macos() {
   mv "$tmp/LocalMaxxer.app" "$dest" || { [ -e "$tmp/old.app" ] && mv "$tmp/old.app" "$dest"; die "Could not write to $(dirname "$dest")."; }
   echo
   printf '  \033[32mInstalled to %s\033[0m\n' "$dest"
+  link_lmx "$dest"
+  [ -z "$lmx" ] || say "In a terminal, start with: $lmx help"
   say "Uninstall any time with: bash \"$dest/Contents/Resources/uninstall.sh\""
   echo
   if [ -z "${LMX_NO_LAUNCH:-}" ]; then

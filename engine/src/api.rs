@@ -20,17 +20,67 @@ const TICK: Duration = Duration::from_millis(250);
 // The runtime may start an answer over while it has at most this many tokens (`Out::strays`).
 const HOLD: usize = 72;
 
+/// What `lmx-engine api` was asked for.
+#[derive(Debug, PartialEq)]
+pub struct Options {
+    pub port: u16,
+    pub model: Option<String>,
+    /// The version of `model` to load. None leaves the choice to the engine.
+    pub variant: Option<String>,
+    pub context: usize,
+    pub idle_mins: u64,
+    pub parent: Option<u32>,
+}
+
+pub fn options(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Options, String> {
+    let text = |name: &str| env(name).filter(|s| !s.is_empty());
+    let mut o = Options {
+        port: env("LMX_API_PORT").and_then(|v| v.parse().ok()).unwrap_or(8787),
+        model: text("LMX_API_MODEL"),
+        variant: None,
+        context: crate::DEFAULT_CONTEXT,
+        idle_mins: env("LMX_API_IDLE_MINS").and_then(|v| v.parse().ok()).unwrap_or(15),
+        parent: None,
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--port" => o.port = it.next().and_then(|v| v.parse().ok()).unwrap_or(o.port),
+            "--model" => o.model = it.next().cloned().filter(|s| !s.is_empty()),
+            "--variant" => o.variant = it.next().cloned().filter(|s| !s.is_empty()),
+            "--context" => o.context = it.next().and_then(|v| v.parse().ok()).unwrap_or(o.context).clamp(2048, 1 << 20),
+            "--idle-mins" => o.idle_mins = it.next().and_then(|v| v.parse().ok()).unwrap_or(o.idle_mins),
+            "--parent-pid" => o.parent = it.next().and_then(|v| v.parse().ok()).or(o.parent),
+            other => return Err(format!("usage: lmx-engine api [--port 8787] [--model <id>] [--variant <id>] [--context N] [--idle-mins 15] [--parent-pid N] (unknown '{other}')")),
+        }
+    }
+    // The variable belongs to LMX_API_MODEL, not to another model from the command line.
+    if o.variant.is_none() && text("LMX_API_MODEL").is_none_or(|m| Some(m) == o.model) {
+        o.variant = text("LMX_API_VARIANT");
+    }
+    if o.variant.is_some() && o.model.is_none() {
+        return Err("a version (--variant or LMX_API_VARIANT) needs a model (--model or LMX_API_MODEL)".into());
+    }
+    Ok(o)
+}
+
 pub struct Api {
     state: crate::Shared,
     model: Option<String>,
+    variant: Option<String>,
     context: usize,
     busy: Mutex<bool>,
     freed: Condvar,
 }
 
 impl Api {
-    fn new(model: Option<&str>, context: usize) -> Api {
-        Api { state: Arc::new(Mutex::new(crate::State::default())), model: model.map(str::to_string), context, busy: Mutex::new(false), freed: Condvar::new() }
+    fn new(model: Option<&str>, variant: Option<&str>, context: usize) -> Api {
+        Api { state: Arc::new(Mutex::new(crate::State::default())), model: model.map(str::to_string), variant: variant.map(str::to_string), context, busy: Mutex::new(false), freed: Condvar::new() }
+    }
+
+    /// The version that was asked for, if it was asked for this model.
+    fn variant_of(&self, model: &str) -> Option<&str> {
+        self.variant.as_deref().filter(|_| self.model.as_deref() == Some(model))
     }
 
     fn busy(&self) -> MutexGuard<'_, bool> {
@@ -38,15 +88,16 @@ impl Api {
     }
 }
 
-pub fn run(port: u16, model: Option<&str>, context: usize, idle_secs: u64) {
+pub fn run(o: &Options) {
+    let port = o.port;
     crate::ipc::API.store(true, Ordering::Relaxed);
-    if let Some(Err(f)) = model.map(usable) {
+    if let Some(Err(f)) = o.model.as_deref().map(|m| usable(m).and_then(|_| installed(m, o.variant.as_deref()))) {
         eprintln!("{}", f.message);
         std::process::exit(1);
     }
     crate::pool::init(crate::compute_threads());
-    let api = Arc::new(Api::new(model, context));
-    crate::lock(&api.state).idle_unload_secs = idle_secs;
+    let api = Arc::new(Api::new(o.model.as_deref(), o.variant.as_deref(), o.context));
+    crate::lock(&api.state).idle_unload_secs = o.idle_mins.saturating_mul(60);
     crate::spawn_idle_watch(Arc::clone(&api.state));
     crate::ensure_hw(&api.state);
     let listener = TcpListener::bind(("127.0.0.1", port)).unwrap_or_else(|e| {
@@ -278,6 +329,15 @@ fn usable(id: &str) -> Result<(), Fail> {
         return Ok(());
     };
     Err(Fail { code: Some("model_not_found"), ..fail(404, format!("the model '{id}' {why}")) })
+}
+
+/// A version goes by its catalog id or by its folder, as the app names one added from Hugging Face.
+fn installed(id: &str, variant: Option<&str>) -> Result<(), Fail> {
+    let folder = |v: &str| runtime::find_variant(id, Some(v)).is_some_and(|p| p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == v));
+    match variant {
+        Some(v) if runtime::variant_for(id, v).as_deref() != Some(v) && !folder(v) => Err(fail(404, format!("the model '{id}' has no downloaded version '{v}'"))),
+        _ => Ok(()),
+    }
 }
 
 struct Ask {
@@ -781,7 +841,7 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
 
     // Keeps the idle watch away until the generation is listed in `gens`.
     crate::lock(&api.state).last_activity = Instant::now();
-    crate::load(&api.state, &model, api.context, None, true).map_err(|e| fail(500, e))?;
+    crate::load(&api.state, &model, api.context, api.variant_of(&model), true).map_err(|e| fail(500, e))?;
     if gone(stream) {
         return Ok(()); // loading cannot be interrupted
     }
@@ -860,6 +920,77 @@ fn answer(stream: &mut TcpStream, rx: &Receiver<Json>, mut reply: Reply, streami
 }
 
 #[cfg(test)]
+mod option_tests {
+    use super::*;
+
+    fn read(args: &str, env: &[(&str, &str)]) -> Result<Options, String> {
+        let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+        options(&args, |name| env.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string()))
+    }
+
+    fn pick(args: &str, env: &[(&str, &str)]) -> (Option<String>, Option<String>) {
+        let o = read(args, env).unwrap();
+        (o.model, o.variant)
+    }
+
+    #[test]
+    fn options_come_from_arguments_then_variables() {
+        assert_eq!(read("", &[]).unwrap(), Options { port: 8787, model: None, variant: None, context: 32768, idle_mins: 15, parent: None });
+        let all = read("--port 9000 --model a --variant q4 --context 1 --idle-mins 0 --parent-pid 7", &[("LMX_API_PORT", "1"), ("LMX_API_MODEL", "b"), ("LMX_API_VARIANT", "q8"), ("LMX_API_IDLE_MINS", "3")]).unwrap();
+        assert_eq!(all, Options { port: 9000, model: Some("a".into()), variant: Some("q4".into()), context: 2048, idle_mins: 0, parent: Some(7) });
+        assert!(read("--nope", &[]).unwrap_err().contains("[--variant <id>]"));
+    }
+
+    #[test]
+    fn a_version_belongs_to_its_model() {
+        let some = |s: &str| Some(s.to_string());
+        let env = [("LMX_API_MODEL", "a"), ("LMX_API_VARIANT", "q4")];
+        assert_eq!(pick("", &env), (some("a"), some("q4")));
+        assert_eq!(pick("--model a", &env), (some("a"), some("q4")));
+        assert_eq!(pick("--model b", &env), (some("b"), None));
+        assert_eq!(pick("--variant q8", &env), (some("a"), some("q8")));
+        assert_eq!(pick("--model b", &env[1..]), (some("b"), some("q4")));
+        assert!(read("--variant q4", &[]).unwrap_err().contains("needs a model"));
+        assert!(read("", &env[1..]).unwrap_err().contains("needs a model"));
+        let api = Api::new(Some("a"), Some("q4"), 4096);
+        assert_eq!((api.variant_of("a"), api.variant_of("b")), (Some("q4"), None));
+        assert_eq!(Api::new(Some("a"), None, 4096).variant_of("a"), None);
+    }
+
+    /// Runs itself again, because the models folder is a variable of the whole process.
+    #[test]
+    fn only_a_downloaded_version_is_taken() {
+        const NAME: &str = "api::option_tests::only_a_downloaded_version_is_taken";
+        const ID: &str = "qwen4-35b-a3b";
+        if std::env::var("LMX_VARIANT_TEST").is_ok() {
+            let dir_of = |v: &str| runtime::find_variant(ID, Some(v)).unwrap().parent().unwrap().file_name().unwrap().to_str().unwrap().to_string();
+            assert_eq!(dir_of(""), "ggml-org-Q8_0");
+            for (v, dir) in [("q4_k_m", "ggml-org-Q4_K_M"), ("q8_0", "ggml-org-Q8_0"), ("ggml-org-Q4_K_M", "ggml-org-Q4_K_M"), ("someone-Uncensored-Q4", "someone-Uncensored-Q4")] {
+                assert!(installed(ID, Some(v)).is_ok(), "{v}");
+                assert_eq!(dir_of(v), dir);
+            }
+            for v in ["ud_q5_k_m", "nope", "empty", "..", "unsloth-UD-Q5_K_M"] {
+                assert!(installed(ID, Some(v)).unwrap_err().message.contains(&format!("no downloaded version '{v}'")));
+            }
+            assert!(installed(ID, None).is_ok());
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("lmx-variant-{}", std::process::id()));
+        let model = root.join(ID);
+        for dir in ["ggml-org-Q4_K_M", "ggml-org-Q8_0", "someone-Uncensored-Q4", "empty"] {
+            std::fs::create_dir_all(model.join(dir)).unwrap();
+            if dir != "empty" {
+                std::fs::write(model.join(dir).join("m.gguf"), [&b"GGUF"[..], &3u32.to_le_bytes(), &[0; 16]].concat()).unwrap();
+            }
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", NAME]).env("LMX_VARIANT_TEST", "1").env("LMX_MODELS", &root).output().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::mpsc::{channel, Sender};
@@ -876,7 +1007,7 @@ mod tests {
 
     fn served() -> TcpStream {
         let (client, server) = pair();
-        std::thread::spawn(move || handle_conn(server, &Arc::new(Api::new(None, 4096))));
+        std::thread::spawn(move || handle_conn(server, &Arc::new(Api::new(None, None, 4096))));
         client
     }
 
@@ -1186,7 +1317,7 @@ mod tests {
 
     #[test]
     fn one_slot() {
-        let api = Arc::new(Api::new(None, 4096));
+        let api = Arc::new(Api::new(None, None, 4096));
         let (client, mut server) = pair();
         let slot = take_slot(&api, &mut server, Duration::ZERO).unwrap().unwrap();
         assert_eq!(take_slot(&api, &mut server, Duration::from_millis(20)).err().unwrap().status, 503);
@@ -1226,7 +1357,7 @@ mod tests {
     #[test]
     fn panic_in_the_engine_frees_everything() {
         let _one = engine();
-        let api = Arc::new(Api::new(None, 4096));
+        let api = Arc::new(Api::new(None, None, 4096));
         let (_client, mut server) = pair();
         let id = new_id("test-");
         let running = Running { id: id.clone(), slot: take_slot(&api, &mut server, Duration::ZERO).unwrap().unwrap() };

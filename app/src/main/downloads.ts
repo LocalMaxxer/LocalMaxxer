@@ -4,6 +4,7 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { KNOWN_BUILDS } from './knownBuilds';
+import { writeAtomic } from './settings';
 
 export interface FileSpec {
   path: string;
@@ -295,10 +296,22 @@ export class Downloads extends EventEmitter {
 
   private saveExtras(): void {
     try {
-      fs.mkdirSync(path.dirname(this.catalogFile()), { recursive: true });
-      fs.writeFileSync(this.catalogFile(), JSON.stringify(this.extras(), null, 1));
+      writeAtomic(this.catalogFile(), JSON.stringify(this.extras(), null, 1));
     } catch {
     }
+  }
+
+  /** Forgets what was read before, for when another process may have changed the files. */
+  reload(): void {
+    this.extra = null;
+    this.states.clear();
+  }
+
+  /** Stops following the downloads. They go on by themselves. */
+  release(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.timer = null;
+    this.live.clear();
   }
 
   all(): VariantSpec[] {
@@ -441,8 +454,42 @@ export class Downloads extends EventEmitter {
     }
   }
 
+  /** True while a downloader works on this job, no matter who started it. */
+  private held(v: VariantSpec): boolean {
+    try {
+      const age = Date.now() - fs.statSync(this.jobOf(v)).mtimeMs;
+      const r = this.report(v);
+      return r ? RUNNING.includes(r.status) && alive(r.pid) && Date.now() - r.beat < 6 * SILENT_MS : age < SILENT_MS;
+    } catch {
+      return false;
+    }
+  }
+
+  working(): boolean {
+    return this.live.size > 0 || this.all().some((v) => this.held(v));
+  }
+
+  /** The state of a download, read from its files. Changes nothing on disk. */
+  async peek(v: VariantSpec): Promise<DlState> {
+    const now = this.live.get(key(v));
+    if (now) return { ...now.state };
+    const s = { ...(await this.scan(v)) };
+    const r = this.report(v);
+    if (this.held(v)) return r ? { ...s, status: r.status, done: r.done, total: r.total, speed: r.speed, wait: r.note, error: null } : { ...s, status: 'checking', error: null };
+    return r?.status === 'error' && s.status !== 'done' ? { ...s, status: 'error', error: r.error ?? STOPPED } : s;
+  }
+
+  /** Waits until the downloader of a new job has reported, so that others can see that it runs. */
+  async reported(model: string, variant: string, ms: number): Promise<void> {
+    const v = this.find(model, variant);
+    const until = Date.now() + ms;
+    while (v && this.live.has(key(v)) && !this.report(v) && Date.now() < until) await new Promise((r) => setTimeout(r, 50));
+  }
+
   private clear(v: VariantSpec): void {
-    for (const end of ['', '.status', '.stop', '.new', '.status.new', '.lock']) {
+    const r = this.report(v);
+    const free = !!r && (!RUNNING.includes(r.status) || !alive(r.pid));
+    for (const end of ['', '.status', '.stop', '.new', '.status.new', ...(free ? ['.lock'] : [])]) {
       try {
         fs.rmSync(this.jobOf(v) + end, { force: true });
       } catch {
@@ -476,6 +523,7 @@ export class Downloads extends EventEmitter {
   private launch(l: Live): void {
     const env = { ...process.env };
     if (env.APPIMAGE) delete env.LD_LIBRARY_PATH;
+    delete env.ELECTRON_RUN_AS_NODE;
     const child = spawn(this.helper(), ['download', this.jobOf(l.variant)], { detached: true, stdio: 'ignore', windowsHide: true, cwd: this.paths.home(), env });
     child.on('error', () => {
       l.tries = 99;
@@ -556,13 +604,15 @@ export class Downloads extends EventEmitter {
       const r = this.report(v);
       if (r && (r.status === 'done' || r.status === 'paused' || r.status === 'error')) {
         this.clear(v);
-        this.tell(await this.scan(v));
+        const s = await this.scan(v);
+        if (r.status === 'error' && s.status !== 'done') Object.assign(s, { status: 'error', error: r.error ?? STOPPED });
+        this.tell(s);
         continue;
       }
       const s = { ...(await this.scan(v)), status: 'checking' as DlStatus, error: null };
       const l = this.track(v, s);
       this.tell(s);
-      if (r && Date.now() - r.beat < SILENT_MS && alive(r.pid)) continue;
+      if (this.held(v)) continue;
       try {
         this.launch(l);
       } catch {
@@ -585,6 +635,23 @@ export class Downloads extends EventEmitter {
     }
   }
 
+  /** Pauses a download that this process may not follow yet. False when there is none. */
+  async halt(model: string, variant: string): Promise<boolean> {
+    const v = this.find(model, variant);
+    if (!v) return false;
+    if (!this.live.has(key(v))) {
+      if (!fs.existsSync(this.jobOf(v))) return false;
+      if (!this.held(v)) {
+        this.clear(v);
+        return true;
+      }
+      this.track(v, { ...(await this.scan(v)), status: 'checking', error: null });
+    }
+    this.pause(model, variant);
+    await this.stopped(key(v));
+    return true;
+  }
+
   pauseAll(): void {
     for (const l of [...this.live.values()]) this.pause(l.variant.model, l.variant.id);
   }
@@ -600,11 +667,10 @@ export class Downloads extends EventEmitter {
     }
   }
 
-  async remove(model: string, variant: string): Promise<void> {
+  async remove(model: string, variant: string): Promise<DlState | null> {
     const v = this.find(model, variant);
-    if (!v) return;
-    this.pause(model, variant);
-    await this.stopped(key(v));
+    if (!v) return null;
+    await this.halt(model, variant);
     const dir = this.dirOf(v);
     let failed = false;
     const drop = async (target: string) => {
@@ -629,6 +695,7 @@ export class Downloads extends EventEmitter {
       s.error = 'Some files are still in use. Turn the model off, then try again.';
     }
     this.tell(s);
+    return s;
   }
 
   async start(model: string, variant: string, recheck = false): Promise<void> {
@@ -637,6 +704,11 @@ export class Downloads extends EventEmitter {
     this.states.delete(key(v));
     const s = await this.scan(v);
     if (this.live.has(key(v))) return;
+    if (this.held(v)) {
+      const l = this.track(v, { ...s, status: 'checking', error: null });
+      this.tell(l.state);
+      return;
+    }
     if (s.status === 'done' && !recheck) {
       this.tell(s);
       return;

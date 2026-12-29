@@ -67,6 +67,8 @@ $engDst = Join-Path $stage 'resources\engine'
 New-Item -ItemType Directory -Force $engDst | Out-Null
 Copy-Item $engineExe $engDst
 Copy-Item (Join-Path $Repo 'LICENSE') (Join-Path $stage 'LICENSE.txt')
+New-Item -ItemType Directory -Force (Join-Path $stage 'bin') | Out-Null
+Copy-Item (Join-Path $PSScriptRoot 'lmx.cmd') (Join-Path $stage 'bin')
 $uninstall = Join-Path $Repo 'uninstall.ps1'
 
 New-Item -ItemType Directory -Force $Out | Out-Null

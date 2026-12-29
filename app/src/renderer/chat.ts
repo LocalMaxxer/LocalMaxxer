@@ -4,7 +4,7 @@ import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, mi
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
-import { running, chooseFolder, downloadPanel, modelsFolder, variantsOf, watch, hasQwen4 } from './downloads.js';
+import { running, chooseFolder, downloadPanel, modelsFolder, movedTo, variantsOf, watch, hasQwen4 } from './downloads.js';
 import { uncensoredBuilds } from './uncensored.js';
 import { VIDEO_VOICES, voiceControl, voiceReady, voiceSettings } from './voices.js';
 import { copyButton, renderMarkdown, linkify } from './markdown.js';
@@ -544,6 +544,28 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     if (loadedId && loadedId !== id && downloaded.has(id) && !active) loadModel(id);
     renderAll();
+  }
+
+  /** Preferences changed outside this window. The store has them already. */
+  async function followPrefs(values: Record<string, unknown>) {
+    const has = (k: string) => k in values;
+    if (has('effort')) effort = store.load<Effort>('effort', 'off');
+    if (has('idleMins')) sendIdle();
+    const id = store.load<string | null>('model', null);
+    if (has('model') && id !== ctx.modelId) {
+      if (id && !ctx.plan.models.some((x) => x.id === id)) await refreshModels();
+      if (id) selectModel(id);
+      else ctx.modelId = null;
+    }
+    const on = loadedId;
+    const stale = !!on && !loading && ((has(`variant.${on}`) && !!variantOf(on) && variantOf(on) !== loadedVariant) || (has('context') && contextLen() !== loadedCtx) || (has('deepTurbo') && isDeep(on)));
+    if (on && stale && !active) loadModel(on);
+    if (!active) renderAll();
+    else {
+      renderControls();
+      if (view === 'models') renderModels();
+    }
+    renderMic();
   }
 
   function renderControls() {
@@ -3640,6 +3662,26 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (val) val.textContent = mb === null ? '—' : `${fmt(mb / 1024, 1)} GB`;
         if (fill && total && mb !== null) fill.style.setProperty('width', `${Math.min(100, (100 * mb) / 1024 / total).toFixed(1)}%`);
       });
+      return;
+    }
+    if (m.type === 'prefs') {
+      void followPrefs(m.values);
+      return;
+    }
+    if (m.type === 'settings') {
+      maxSpeed = m.maxSpeed !== false;
+      agentCfg = m.agent;
+      if (m.moved) {
+        movedFolder = true;
+        movedTo(m.dir);
+      }
+      renderControls();
+      if (view === 'models') renderModels();
+      return;
+    }
+    if (m.type === 'models_changed') {
+      if (m.removed) forgetModel(m.removed);
+      void refreshModels();
       return;
     }
     if (m.type === 'local_api') {

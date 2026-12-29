@@ -54,6 +54,11 @@ export function turboOf(model: string): DlState | null {
   return items.find((x) => x.model === model && x.drafter) ?? null;
 }
 
+export function movedTo(dir: string): void {
+  folder = dir;
+  void refresh();
+}
+
 export function modelsFolder(): string {
   return folder;
 }

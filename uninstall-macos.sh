@@ -59,6 +59,10 @@ if [ -f "$data/settings.json" ]; then
 fi
 [ "$custom" = "$models" ] && custom=""
 
+for l in /opt/homebrew/bin/lmx /usr/local/bin/lmx "$HOME/.local/bin/lmx"; do
+  if [ -L "$l" ] && [ "$(readlink "$l")" = "$app/Contents/Resources/bin/lmx" ]; then rm -f "$l" 2>/dev/null || say "Could not remove $l."; fi
+done
+
 if is_app "$app"; then
   if pgrep -f "$app/Contents/" >/dev/null 2>&1; then
     say 'Closing LocalMaxxer...'
