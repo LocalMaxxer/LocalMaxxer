@@ -6,6 +6,7 @@ import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { AgentBrowser, SearchEngine } from './agentBrowser';
+import { ApiServer } from './apiServer';
 import { DocResult, readDoc, writeDoc } from './docs';
 import { Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
@@ -81,6 +82,7 @@ interface Settings {
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
   maxSpeed?: boolean;
+  localApi?: boolean;
 }
 
 function settingsFile(): string {
@@ -287,6 +289,7 @@ async function panic(): Promise<string[]> {
   vault.lock();
   engine?.stop();
   engine = null;
+  void apiServer.stop();
   agentBrowser.close();
   for (const s of [session.defaultSession, session.fromPartition('persist:lmx-agent')]) {
     await Promise.allSettled([s.clearStorageData(), s.clearCache()]);
@@ -464,8 +467,35 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
   });
 }
 
+const engineEnv = (): Record<string, string> => ({ LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
+
+const apiServer = new ApiServer();
+const apiInfo = () => ({ enabled: settings.localApi === true, ...apiServer.status });
+
+const apiLog = (): string => path.join(app.getPath('userData'), 'api.log');
+
+function restartApi(): void {
+  if (!settings.localApi || wiping) return;
+  try {
+    fsSync.writeFileSync(apiLog(), '');
+  } catch {
+  }
+  void apiServer.start(enginePath(), engineEnv());
+}
+
+apiServer.on('status', () => {
+  toUI({ type: 'local_api', ...apiInfo() });
+});
+apiServer.on('log', (line: string) => {
+  console.log(`[api] ${line}`);
+  try {
+    if (fsSync.statSync(apiLog()).size < 4_000_000) fsSync.appendFileSync(apiLog(), `[${new Date().toISOString()}] ${line}\n`);
+  } catch {
+  }
+});
+
 function startEngine(): void {
-  engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
+  engine = new EngineProcess(enginePath(), engineEnv());
   engine.on('message', (m) => {
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
@@ -733,8 +763,13 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       else if (action === 'pause') downloads.pause(model, variant);
       else if (action === 'remove') {
         engine?.send({ type: 'unload' });
+        await apiServer.stop();
         await new Promise((r) => setTimeout(r, 1500));
-        await downloads.remove(model, variant);
+        try {
+          await downloads.remove(model, variant);
+        } finally {
+          restartApi();
+        }
       } else return false;
       return true;
     });
@@ -773,9 +808,21 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
           old?.removeAllListeners();
           old?.stop();
           setTimeout(startEngine, 900);
+          restartApi();
         }
       }
       return { maxSpeed: fullSpeed() };
+    });
+
+    ipcMain.handle('lmx:localApi', (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      if (patch && typeof patch === 'object' && typeof (patch as { enabled?: unknown }).enabled === 'boolean') {
+        settings = { ...settings, localApi: (patch as { enabled: boolean }).enabled };
+        saveSettings(settings);
+        if (settings.localApi) restartApi();
+        else void apiServer.stop();
+      }
+      return apiInfo();
     });
 
     ipcMain.handle('lmx:chooseWorkspace', async (e) => {
@@ -859,7 +906,8 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       dropBook();
       fsSync.writeFileSync(RESTORE_FILE(), JSON.stringify(plain && typeof plain === 'object' ? plain : {}));
       fsSync.writeFileSync(PURGE_FLAG(), '1');
-      setTimeout(() => {
+      setTimeout(async () => {
+        await apiServer.stop();
         app.relaunch();
         app.exit(0);
       }, 1600);
@@ -1040,6 +1088,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       old?.removeAllListeners();
       old?.stop();
       setTimeout(startEngine, 900);
+      restartApi();
       return { dir: modelsDir(), error: null };
     });
 
@@ -1055,6 +1104,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     startEngine();
+    restartApi();
     createWindow();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
@@ -1091,6 +1141,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
   app.on('before-quit', () => {
     agentBrowser.close();
     engine?.stop();
+    void apiServer.stop();
   });
   app.on('will-quit', () => engine?.killNow());
   app.on('window-all-closed', () => app.quit());

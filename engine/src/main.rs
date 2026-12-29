@@ -666,7 +666,8 @@ fn spawn_idle_watch(state: Shared) {
 fn spawn_parent_watch(pid: u32) {
     std::thread::spawn(move || {
         os::wait_for_process_exit(pid);
-        ipc::log("info", "app process exited; engine shutting down");
+        // Not `ipc::log`: the app took stderr with it, and a panic here would keep the engine alive.
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"[info] app process exited; engine shutting down\n");
         std::process::exit(0);
     });
 }
@@ -1228,8 +1229,13 @@ fn main() {
                     "--model" => model = it.next().cloned().filter(|s| !s.is_empty()),
                     "--context" => context = it.next().and_then(|v| v.parse().ok()).unwrap_or(context).clamp(2048, 1 << 20),
                     "--idle-mins" => idle = it.next().and_then(|v| v.parse().ok()).unwrap_or(idle),
+                    "--parent-pid" => {
+                        if let Some(pid) = it.next().and_then(|v| v.parse().ok()) {
+                            spawn_parent_watch(pid);
+                        }
+                    }
                     other => {
-                        eprintln!("usage: lmx-engine api [--port 8787] [--model <id>] [--context N] [--idle-mins 15] (unknown '{other}')");
+                        eprintln!("usage: lmx-engine api [--port 8787] [--model <id>] [--context N] [--idle-mins 15] [--parent-pid N] (unknown '{other}')");
                         std::process::exit(2);
                     }
                 }

@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, HwReport, LocalApi, ModelRec, Plan, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -230,6 +230,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let maxSpeed = true;
   void window.lmx.perf().then((p) => {
     maxSpeed = p?.maxSpeed !== false;
+  });
+  let localApi: LocalApi | null = null;
+  void window.lmx.localApi().then((a) => {
+    localApi ??= a;
   });
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
@@ -1708,6 +1712,22 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return h('div', { class: 'set-row' }, h('div', { class: 'set-text' }, h('div', { class: 'set-title' }, title), sub ? h('div', { class: 'set-sub' }, sub) : null), control);
   }
 
+  function localApiRow(): HTMLElement {
+    const state = localApi?.state ?? 'off';
+    const on = state === 'starting' || state === 'on';
+    const twice = 'It loads its own copy of a model, so using it while chatting here can need twice the graphics memory and RAM. That copy is unloaded after 15 minutes without requests.';
+    const sub = state === 'error' ? `Not running. ${localApi?.error ?? 'It could not start.'} Click the switch to try again.`
+      : state === 'starting' ? `Starting… ${twice}`
+      : state === 'on' ? `Running at ${localApi?.url}, for programs on this ${PC} only, without a password. ${twice}`
+      : `Lets other programs on this ${PC} use your models through an OpenAI-compatible address. ${twice}`;
+    // The `local_api` events redraw the row. The reply to this call can be older than them.
+    const set = (enabled: boolean) => void window.lmx.localApi({ enabled });
+    return setRow('Allow local API', sub, h('div', { class: 'row-acts' },
+      state === 'error' && localApi?.enabled ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => set(false) }, 'Turn off') : null,
+      h('button', { class: `switch ${on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(on), type: 'button', onclick: () => set(!on) }, h('span', { class: 'knob' })),
+    ));
+  }
+
   const openTiers = new Set<number>();
   function renderModels() {
     const micSlot = h('div', { class: 'mic-slot' }, h('span', { class: 'set-muted' }, 'Looking for microphones…'));
@@ -1846,6 +1866,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             class: `switch ${maxSpeed ? 'on' : ''}`, role: 'switch', 'aria-checked': String(maxSpeed), type: 'button', disabled: !!active,
             onclick: async () => { const p = await window.lmx.perf({ maxSpeed: !maxSpeed }); maxSpeed = !!p?.maxSpeed; toast(maxSpeed ? 'Maximum speed on. The engine restarted.' : 'Maximum speed off. The engine restarted.'); renderModels(); },
           }, h('span', { class: 'knob' }))),
+          localApiRow(),
           setRow('Turn the model off when idle', 'Frees all its memory after a quiet period. It reloads on your next message.',
             select([['0', 'Never'], ['5', 'After 5 min'], ['15', 'After 15 min'], ['30', 'After 30 min'], ['60', 'After 1 hour']].map(([value, label]) => ({ value, label })), String(idleMins()), (v) => {
               store.save('idleMins', Number(v));
@@ -3550,6 +3571,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (val) val.textContent = mb === null ? '—' : `${fmt(mb / 1024, 1)} GB`;
         if (fill && total && mb !== null) fill.style.setProperty('width', `${Math.min(100, (100 * mb) / 1024 / total).toFixed(1)}%`);
       });
+      return;
+    }
+    if (m.type === 'local_api') {
+      localApi = { enabled: m.enabled, state: m.state, error: m.error, url: m.url };
+      if (view === 'models') renderModels();
       return;
     }
     if (m.type === 'engine_status') {

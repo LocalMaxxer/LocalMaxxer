@@ -287,6 +287,7 @@ struct Ask {
     temp: Option<f64>,
     top_p: Option<f64>,
     stream: bool,
+    include_usage: bool,
     tools: Option<Tools>,
 }
 
@@ -320,6 +321,7 @@ fn ask_of(body: &Json) -> Result<Ask, Fail> {
         temp: num("temperature")?,
         top_p: num("top_p")?,
         stream: field(body, "stream", "true or false", Json::as_bool)?.unwrap_or(false),
+        include_usage: body.get("stream_options").and_then(|o| o.bool_of("include_usage")).unwrap_or(false),
         tools: tools_of(body)?,
     })
 }
@@ -588,6 +590,7 @@ struct Reply {
     sent: usize,
     finish: Option<&'static str>,
     usage: Json,
+    include_usage: bool,
     schemas: Vec<(String, Json)>,
     calls: Vec<Json>,
 }
@@ -595,7 +598,7 @@ struct Reply {
 impl Reply {
     /// `hold`: how many tokens the engine may still take back. A stream cannot, so it waits for more.
     fn new(id: &str, model: &str, max_tokens: usize, hold: usize) -> Reply {
-        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new() }
+        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new(), include_usage: false }
     }
 
     fn take(&mut self, ev: &Json) -> Result<(), Fail> {
@@ -673,6 +676,10 @@ impl Reply {
                 out.push_str(&self.chunk(delta, None));
             }
             out.push_str(&self.chunk(Json::obj(), self.finish));
+            if self.include_usage {
+                let body = Json::obj().set("id", &self.id).set("object", "chat.completion.chunk").set("created", self.created).set("model", &self.model).set("choices", Vec::<Json>::new()).set("usage", self.usage.clone());
+                out.push_str(&format!("data: {body}\n\n"));
+            }
             out.push_str("data: [DONE]\n\n");
         }
         out
@@ -788,7 +795,8 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
     };
     let running = Running { id: id.clone(), slot };
     let max_tokens = ask.max_tokens.min(api.context);
-    let (params, reply) = begin(&id, &model, max_tokens, engine.deep.is_some(), (ask.temp, ask.top_p), ask.tools);
+    let (params, mut reply) = begin(&id, &model, max_tokens, engine.deep.is_some(), (ask.temp, ask.top_p), ask.tools);
+    reply.include_usage = ask.include_usage;
     let rx = crate::ipc::subscribe(&id);
     let (messages, flag) = (ask.messages, Arc::clone(&cancel.0));
     let run = move || {
@@ -1243,6 +1251,26 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
         let ids: std::collections::BTreeSet<String> = (0..1000).map(|_| new_id("x-")).collect();
         assert_eq!(ids.len(), 1000);
+    }
+
+    #[test]
+    fn stream_sends_usage_only_when_asked() {
+        for (options, asked) in [("", false), (r#","stream_options":{"include_usage":false}"#, false), (r#","stream_options":{"include_usage":true}"#, true)] {
+            let ask = ask_of(&ev(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"stream":true{options}}}"#))).unwrap();
+            assert_eq!(ask.include_usage, asked);
+            let mut reply = Reply::new("id", "m", 100, 0);
+            reply.include_usage = ask.include_usage;
+            reply.take(&ev(r#"{"type":"done","stats":{"prompt_tokens":3,"tokens":2}}"#)).unwrap();
+            let out = reply.chunks();
+            assert!(out.ends_with("data: [DONE]\n\n"));
+            let chunks: Vec<Json> = out.split("\n\n").filter_map(|l| l.strip_prefix("data: ")).filter(|d| *d != "[DONE]").map(ev).collect();
+            assert_eq!(chunks.len(), if asked { 2 } else { 1 });
+            let last = chunks.last().unwrap();
+            assert_eq!(last.get("usage").and_then(|u| u.num_of("total_tokens")), asked.then_some(5.0));
+            if asked {
+                assert!(last.get("choices").and_then(Json::as_arr).unwrap().is_empty());
+            }
+        }
     }
 }
 
