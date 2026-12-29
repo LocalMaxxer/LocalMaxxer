@@ -1237,3 +1237,16 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
     }
     Ok(ids)
 }
+
+#[cfg(test)]
+pub fn fake(style: ChatStyle, lfm_tools: bool) -> Tokenizer {
+    let mut pieces: Vec<Vec<u8>> = (0..=255u8).map(|b| vec![b]).collect();
+    let ranks = pieces.iter().enumerate().map(|(i, p)| (p.clone(), i as u32)).collect();
+    let marks = if style == ChatStyle::DeepSeek { vec![DSML] } else if lfm_tools { vec!["<|tool_call_start|>", "<|tool_call_end|>"] } else { vec!["<tool_call>", "</tool_call>"] };
+    let mut specials_by_text = HashMap::new();
+    for m in ["<think>", "</think>"].into_iter().chain(marks) {
+        specials_by_text.insert(m.to_string(), pieces.len() as u32);
+        pieces.push(m.as_bytes().to_vec());
+    }
+    Tokenizer { style, thinks: true, lfm_tools, pre: PRE_QWEN, bos: None, pieces, ranks, specials_by_text, eos: 256, cache: Mutex::new(HashMap::new()), merges: None, byte_ids: Vec::new(), said: Default::default() }
+}
