@@ -287,6 +287,7 @@ struct Ask {
     temp: Option<f64>,
     top_p: Option<f64>,
     stream: bool,
+    tools: Option<Tools>,
 }
 
 /// A missing or null field is None, a wrong type is an error.
@@ -319,6 +320,7 @@ fn ask_of(body: &Json) -> Result<Ask, Fail> {
         temp: num("temperature")?,
         top_p: num("top_p")?,
         stream: field(body, "stream", "true or false", Json::as_bool)?.unwrap_or(false),
+        tools: tools_of(body)?,
     })
 }
 
@@ -330,6 +332,8 @@ fn messages_of(body: &Json) -> Result<Vec<ChatMessage>, Fail> {
         return Err(fail(400, "'messages' is missing or empty"));
     }
     let mut out = Vec::new();
+    // Call ids of the last assistant message, and the places of the results that follow it.
+    let (mut asked, mut ranks) = (Vec::new(), Vec::new());
     for m in list {
         let role = match m.str_of("role") {
             Some("developer") => "system",
@@ -346,6 +350,7 @@ fn messages_of(body: &Json) -> Result<Vec<ChatMessage>, Fail> {
             Some(_) => return Err(fail(400, "'content' must be a string or a list of text parts")),
         };
         let mut cm = ChatMessage::new(role, content);
+        let mut ids = Vec::new();
         for c in m.get("tool_calls").and_then(|c| c.as_arr()).unwrap_or(&[]) {
             let Some(func) = c.get("function") else { continue };
             let Some(name) = func.str_of("name") else { continue };
@@ -354,15 +359,181 @@ fn messages_of(body: &Json) -> Result<Vec<ChatMessage>, Fail> {
                 for (k, v) in kv {
                     args.push((k, match v {
                         Json::Str(s) => s,
-                        other => other.to_string(),
+                        other => spaced(&other),
                     }));
                 }
             }
             cm.tool_calls.push(tokenizer::ToolCall { name: name.to_string(), args });
+            ids.push(c.str_of("id"));
         }
-        out.push(cm);
+        if role == "tool" {
+            // The engine matches results to calls by position only.
+            let rank = m.str_of("tool_call_id").and_then(|id| asked.iter().position(|a| *a == Some(id))).unwrap_or(usize::MAX);
+            let at = ranks.partition_point(|r| *r <= rank);
+            out.insert(out.len() - ranks.len() + at, cm);
+            ranks.insert(at, rank);
+        } else {
+            (asked, ranks) = (ids, Vec::new());
+            out.push(cm);
+        }
     }
     Ok(out)
+}
+
+// ---------- tools ----------
+
+/// The client's tools: the lines for the model, and the parameter schemas that type its calls.
+struct Tools {
+    lines: Arc<str>,
+    schemas: Vec<(String, Json)>,
+}
+
+/// Json with `, ` and `: ` as Python's `json.dumps` writes it, the form models are trained on.
+fn spaced(j: &Json) -> String {
+    match j {
+        Json::Arr(a) => format!("[{}]", a.iter().map(spaced).collect::<Vec<_>>().join(", ")),
+        Json::Obj(m) => object(m.iter().map(|(k, v)| (k.as_str(), spaced(v)))),
+        other => other.to_string(),
+    }
+}
+
+/// A spaced object from values that are JSON text already.
+fn object<'a>(pairs: impl Iterator<Item = (&'a str, String)>) -> String {
+    format!("{{{}}}", pairs.map(|(k, v)| format!("{}: {v}", Json::from(k))).collect::<Vec<_>>().join(", "))
+}
+
+fn tools_of(body: &Json) -> Result<Option<Tools>, Fail> {
+    let (mut lines, mut schemas) = (String::new(), Vec::new());
+    for t in field(body, "tools", "a list", Json::as_arr)?.unwrap_or(&[]) {
+        let func = t.get("function").filter(|_| t.str_of("type") == Some("function"));
+        let named = func.and_then(|f| f.str_of("name").filter(|n| !n.is_empty()).map(|n| (f, n)));
+        let Some((func, name)) = named else { return Err(fail(400, "every tool needs the type 'function' and a function with a name")) };
+        let kept = ["name", "description", "parameters"].iter().filter_map(|k| Some((k.to_string(), func.get(k).filter(|v| **v != Json::Null)?.clone()))).collect();
+        lines.push_str(&spaced(&Json::obj().set("type", "function").set("function", Json::Obj(kept))));
+        lines.push('\n');
+        schemas.push((name.to_string(), func.get("parameters").cloned().unwrap_or(Json::Null)));
+    }
+    let off = match body.get("tool_choice") {
+        None | Some(Json::Null) => false,
+        Some(Json::Str(s)) if s == "auto" => false,
+        Some(Json::Str(s)) if s == "none" => true,
+        Some(c) if c.as_str() == Some("required") || c.str_of("type") == Some("function") && c.get("function").and_then(|f| f.str_of("name")).is_some() => {
+            log("'tool_choice' cannot force a call and was treated as 'auto'");
+            false
+        }
+        Some(_) => return Err(fail(400, "'tool_choice' must be 'none', 'auto', 'required' or name a function")),
+    };
+    Ok((!off && !lines.is_empty()).then(|| Tools { lines: lines.into(), schemas }))
+}
+
+/// The types a parameter's schema allows.
+fn types_of<'a>(schema: &'a Json, out: &mut Vec<&'a str>) {
+    match schema.get("type") {
+        Some(Json::Str(t)) => out.push(t),
+        Some(Json::Arr(a)) => out.extend(a.iter().filter_map(Json::as_str)),
+        _ => {}
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        schema.get(key).and_then(Json::as_arr).unwrap_or(&[]).iter().for_each(|s| types_of(s, out));
+    }
+}
+
+/// The parser also takes `007`, `1.` and `-.5`, which a client's would not.
+fn strict_numbers(json: &str) -> bool {
+    let b = json.as_bytes();
+    let digit = |i: usize| b.get(i).map(u8::is_ascii_digit).unwrap_or(false);
+    let (mut quoted, mut escaped) = (false, false);
+    b.iter().enumerate().all(|(i, &c)| {
+        if quoted {
+            quoted = escaped || c != b'"';
+            escaped = !escaped && c == b'\\';
+            return true;
+        }
+        quoted = c == b'"';
+        let before = |n: usize| i.checked_sub(n).map(|j| b[j]);
+        let starts = match before(1) {
+            Some(b'-') => !matches!(before(2), Some(b'e' | b'E')),
+            Some(p) => !(p.is_ascii_digit() || matches!(p, b'.' | b'e' | b'E' | b'+')),
+            None => true,
+        };
+        match c {
+            b'.' => i > 0 && digit(i - 1) && digit(i + 1),
+            b'-' => digit(i + 1),
+            b'0' => !(starts && digit(i + 1)),
+            _ => true,
+        }
+    })
+}
+
+/// The parser also takes `\u+041`.
+fn strict_escapes(json: &str) -> bool {
+    let b = json.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            if b.get(i + 1) == Some(&b'u') && !b.get(i + 2..i + 6).map(|h| h.iter().all(u8::is_ascii_hexdigit)).unwrap_or(false) {
+                return false;
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `raw` as JSON text, kept as written where it can be: an f64 would round long integers.
+fn json_text(raw: &str) -> Option<(Json, String)> {
+    let raw = raw.trim();
+    let v = crate::json::parse(raw).ok().filter(|_| strict_escapes(raw))?;
+    let text = if strict_numbers(raw) { raw.to_string() } else { spaced(&v) };
+    Some((v, text))
+}
+
+/// One argument as JSON text. The model wrote a raw string, the schema says what it stands for.
+fn arg_json(raw: &str, schema: Option<&Json>) -> String {
+    let string = || Json::from(raw).to_string();
+    let Some(schema) = schema else { return string() };
+    let mut types = Vec::new();
+    types_of(schema, &mut types);
+    let allows = |t: &str| types.contains(&t);
+    if allows("string") {
+        if raw == "null" && allows("null") {
+            return raw.to_string();
+        }
+        return match json_text(raw) {
+            Some((Json::Obj(_), text)) if allows("object") => text,
+            Some((Json::Arr(_), text)) if allows("array") => text,
+            _ => string(),
+        };
+    }
+    if types.is_empty() && schema.get("enum").and_then(Json::as_arr).unwrap_or(&[]).iter().any(|v| v.as_str() == Some(raw)) {
+        return string();
+    }
+    let word = raw.trim().to_ascii_lowercase();
+    if allows("boolean") && matches!(word.as_str(), "true" | "false") {
+        return word;
+    }
+    json_text(raw).map(|(_, text)| text).unwrap_or_else(string)
+}
+
+/// The engine's `calls` as OpenAI `tool_calls`.
+fn calls_of(done: &Json, schemas: &[(String, Json)]) -> Vec<Json> {
+    let calls = done.get("calls").and_then(Json::as_arr).unwrap_or(&[]);
+    let one = |c: &Json| {
+        let name = c.str_of("name")?;
+        let props = schemas.iter().find(|s| s.0 == name).and_then(|s| s.1.get("properties"));
+        let mut args: Vec<(&str, &str)> = Vec::new();
+        for pair in c.get("args").and_then(Json::as_arr).unwrap_or(&[]) {
+            let Some([Json::Str(k), Json::Str(v)]) = pair.as_arr() else { continue };
+            match args.iter_mut().find(|a| a.0 == k) {
+                Some(a) => a.1 = v,
+                None => args.push((k, v)),
+            }
+        }
+        let args = object(args.into_iter().map(|(k, v)| (k, arg_json(v, props.and_then(|p| p.get(k))))));
+        Some(Json::obj().set("id", new_id("call_")).set("type", "function").set("function", Json::obj().set("name", name).set("arguments", args)))
+    };
+    calls.iter().filter_map(one).collect()
 }
 
 // ---------- reply ----------
@@ -417,12 +588,14 @@ struct Reply {
     sent: usize,
     finish: Option<&'static str>,
     usage: Json,
+    schemas: Vec<(String, Json)>,
+    calls: Vec<Json>,
 }
 
 impl Reply {
     /// `hold`: how many tokens the engine may still take back. A stream cannot, so it waits for more.
     fn new(id: &str, model: &str, max_tokens: usize, hold: usize) -> Reply {
-        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, finish: None, usage: Json::Null }
+        Reply { id: id.to_string(), model: model.to_string(), created: now(), max_tokens, hold, begun: false, seen: 0, text: String::new(), sent: 0, finish: None, usage: Json::Null, schemas: Vec::new(), calls: Vec::new() }
     }
 
     fn take(&mut self, ev: &Json) -> Result<(), Fail> {
@@ -442,7 +615,18 @@ impl Reply {
                 self.seen += ev.num_of("count").unwrap_or(0.0) as usize;
             }
             "done" => {
-                self.finish = Some(finish_of(ev, self.max_tokens)?);
+                // The final version of the answer. What a stream has sent must still be its start.
+                if let Some(t) = ev.str_of("text").filter(|t| t.starts_with(&self.text[..self.sent])) {
+                    self.text = t.to_string();
+                }
+                let mut finish = finish_of(ev, self.max_tokens)?;
+                self.calls = calls_of(ev, &self.schemas);
+                if !self.calls.is_empty() {
+                    finish = "tool_calls";
+                } else if ev.bool_of("cut").unwrap_or(false) && finish != "length" {
+                    return Err(fail(500, "the model's tool call was incomplete or unreadable"));
+                }
+                self.finish = Some(finish);
                 self.usage = usage_of(ev);
             }
             "error" => return Err(engine_fail(ev.str_of("message").unwrap_or("the engine failed"))),
@@ -457,9 +641,14 @@ impl Reply {
         format!("data: {body}\n\n")
     }
 
+    /// Only white space beside calls is no answer.
+    fn blank(&self, text: &str) -> bool {
+        !self.calls.is_empty() && text.trim().is_empty()
+    }
+
     fn chunks(&mut self) -> String {
         let mut out = String::new();
-        if self.text.len() > self.sent && (self.seen > self.hold || self.finish.is_some()) {
+        if self.text.len() > self.sent && !self.blank(&self.text[self.sent..]) && (self.seen > self.hold || self.finish.is_some()) {
             let mut delta = Json::obj();
             if self.sent == 0 {
                 delta.push("role", "assistant");
@@ -469,6 +658,20 @@ impl Reply {
             out.push_str(&self.chunk(delta, None));
         }
         if self.finish.is_some() {
+            if !self.calls.is_empty() {
+                let mut delta = Json::obj();
+                if self.sent == 0 {
+                    delta.push("role", "assistant");
+                }
+                let mut calls = self.calls.clone();
+                for (i, c) in calls.iter_mut().enumerate() {
+                    if let Json::Obj(m) = c {
+                        m.insert(0, ("index".to_string(), i.into()));
+                    }
+                }
+                delta.push("tool_calls", calls);
+                out.push_str(&self.chunk(delta, None));
+            }
             out.push_str(&self.chunk(Json::obj(), self.finish));
             out.push_str("data: [DONE]\n\n");
         }
@@ -476,7 +679,11 @@ impl Reply {
     }
 
     fn whole(&self) -> String {
-        let message = Json::obj().set("role", "assistant").set("content", &self.text);
+        let content = Some(&self.text).filter(|t| !self.blank(t));
+        let mut message = Json::obj().set("role", "assistant").set("content", content);
+        if !self.calls.is_empty() {
+            message.push("tool_calls", self.calls.clone());
+        }
         let choice = Json::obj().set("index", 0).set("message", message).set("finish_reason", self.finish);
         Json::obj().set("id", &self.id).set("object", "chat.completion").set("created", self.created).set("model", &self.model).set("choices", vec![choice]).set("usage", self.usage.clone()).to_string()
     }
@@ -538,6 +745,25 @@ impl Drop for Cancel {
     }
 }
 
+/// What the engine gets, and the reply that reads its events.
+fn begin(id: &str, model: &str, max_tokens: usize, deep: bool, (temp, top_p): (Option<f64>, Option<f64>), tools: Option<Tools>) -> (runtime::GenParams, Reply) {
+    let mut params = runtime::GenParams::for_effort(tokenizer::Effort::Off, max_tokens);
+    if let Some(t) = temp {
+        params.temp = t.clamp(0.0, 2.0) as f32;
+    }
+    if let Some(p) = top_p {
+        params.top_p = p.clamp(0.0, 1.0) as f32;
+    }
+    params.no_tools = true;
+    // DeepSeek may rewrite any part of its answer until the end.
+    let mut reply = Reply::new(id, model, max_tokens, if deep { usize::MAX } else { HOLD });
+    if let Some(t) = tools {
+        params.client_tools = Some(t.lines);
+        reply.schemas = t.schemas;
+    }
+    (params, reply)
+}
+
 fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail> {
     let text = std::str::from_utf8(body).map_err(|_| fail(400, "the body is not UTF-8"))?;
     let ask = ask_of(&crate::json::parse(text).map_err(|e| fail(400, format!("bad json: {e}")))?)?;
@@ -562,16 +788,7 @@ fn chat(stream: &mut TcpStream, body: &[u8], api: &Arc<Api>) -> Result<(), Fail>
     };
     let running = Running { id: id.clone(), slot };
     let max_tokens = ask.max_tokens.min(api.context);
-    let mut params = runtime::GenParams::for_effort(tokenizer::Effort::Off, max_tokens);
-    if let Some(t) = ask.temp {
-        params.temp = t.clamp(0.0, 2.0) as f32;
-    }
-    if let Some(p) = ask.top_p {
-        params.top_p = p.clamp(0.0, 1.0) as f32;
-    }
-    params.no_tools = true;
-    // DeepSeek may rewrite any part of its answer until the end.
-    let reply = Reply::new(&id, &model, max_tokens, if engine.deep.is_some() { usize::MAX } else { HOLD });
+    let (params, reply) = begin(&id, &model, max_tokens, engine.deep.is_some(), (ask.temp, ask.top_p), ask.tools);
     let rx = crate::ipc::subscribe(&id);
     let (messages, flag) = (ask.messages, Arc::clone(&cancel.0));
     let run = move || {
@@ -1026,5 +1243,288 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
         let ids: std::collections::BTreeSet<String> = (0..1000).map(|_| new_id("x-")).collect();
         assert_eq!(ids.len(), 1000);
+    }
+}
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    const TOOLS: &str = r#""tools":[{"type":"function","function":{"name":"read","description":"Read a file.","strict":true,"parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}}}]"#;
+
+    fn parse(s: &str) -> Json {
+        crate::json::parse(s).unwrap()
+    }
+
+    fn ask(extra: &str) -> Result<Ask, Fail> {
+        ask_of(&parse(&format!(r#"{{"messages":[{{"role":"user","content":"hi"}}]{extra}}}"#)))
+    }
+
+    fn done(calls: &str, text: &str, cut: bool, tokens: usize) -> Json {
+        parse(&format!(r#"{{"type":"done","cancelled":false,"stats":{{"tokens":{tokens}}},"calls":{calls},"text":{},"cut":{cut}}}"#, Json::from(text)))
+    }
+
+    fn reply(hold: usize) -> Reply {
+        let mut r = Reply::new("id", "m", 100, hold);
+        r.schemas = ask(&format!(",{TOOLS}")).unwrap().tools.unwrap().schemas;
+        r
+    }
+
+    fn say(r: &mut Reply, text: &str) {
+        r.take(&Json::obj().set("type", "tokens").set("text", text).set("count", 5)).unwrap();
+    }
+
+    fn choices(sse: &str) -> Vec<Json> {
+        sse.lines().filter_map(|l| l.strip_prefix("data: ")).filter(|l| *l != "[DONE]").map(|l| parse(l).get("choices").unwrap().as_arr().unwrap()[0].clone()).collect()
+    }
+
+    fn message(r: &Reply) -> Json {
+        parse(&r.whole()).get("choices").unwrap().as_arr().unwrap()[0].get("message").unwrap().clone()
+    }
+
+    fn arguments(call: &Json) -> &str {
+        call.get("function").unwrap().str_of("arguments").unwrap()
+    }
+
+    const TWO: &str = r#"[{"name":"read","args":[["path","a.rs"],["limit","5"]]},{"name":"nope","args":[]}]"#;
+
+    #[test]
+    fn tool_lines_are_exact() {
+        let t = ask(&format!(",{TOOLS}")).unwrap().tools.unwrap();
+        assert_eq!(&*t.lines, concat!(r#"{"type": "function", "function": {"name": "read", "description": "Read a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}}}"#, "\n"));
+        let t = ask(r#","tools":[{"type":"function","function":{"name":"a"}},{"type":"function","function":{"parameters":{},"name":"b"}}]"#).unwrap().tools.unwrap();
+        assert_eq!(&*t.lines, "{\"type\": \"function\", \"function\": {\"name\": \"a\"}}\n{\"type\": \"function\", \"function\": {\"name\": \"b\", \"parameters\": {}}}\n");
+    }
+
+    #[test]
+    fn tools_and_their_errors() {
+        for none in ["", r#","tools":null"#, r#","tools":[]"#] {
+            assert!(ask(none).unwrap().tools.is_none());
+        }
+        for bad in [r#"{}"#, r#"[{}]"#, r#"[{"type":"web","function":{"name":"a"}}]"#, r#"[{"type":"function"}]"#, r#"[{"type":"function","function":{"name":""}}]"#, r#"[{"type":"function","function":{"name":1}}]"#] {
+            assert_eq!(ask(&format!(r#","tools":{bad}"#)).err().map(|f| f.status), Some(400), "{bad}");
+        }
+    }
+
+    #[test]
+    fn tool_choice() {
+        let with = |c: &str| ask(&format!(r#",{TOOLS},"tool_choice":{c}"#));
+        for c in ["null", r#""auto""#, r#""required""#, r#"{"type":"function","function":{"name":"read"}}"#] {
+            assert!(with(c).unwrap().tools.is_some(), "{c}");
+        }
+        assert!(with(r#""none""#).unwrap().tools.is_none());
+        for c in [r#""any""#, "1", "{}", r#"{"type":"function"}"#] {
+            assert_eq!(with(c).err().map(|f| f.status), Some(400), "{c}");
+        }
+    }
+
+    #[test]
+    fn spaced_is_like_python() {
+        let j = parse(r#"{"a":[1,2.5,true,null,{}],"b c":"x,y:\n\"ü\"","d":[]}"#);
+        assert_eq!(spaced(&j), r#"{"a": [1, 2.5, true, null, {}], "b c": "x,y:\n\"ü\"", "d": []}"#);
+    }
+
+    #[test]
+    fn arguments_get_their_types_from_the_schema() {
+        let typed = |schema: &str, raw: &str| arg_json(raw, Some(&parse(schema)));
+        let q = |s: &str| Json::from(s).to_string();
+        for raw in ["5", "null", "true", r#"{"a":1}"#, " x "] {
+            assert_eq!(typed(r#"{"type":"string"}"#, raw), q(raw));
+        }
+        let some = r#"{"type":["string","null","object"]}"#;
+        assert_eq!(typed(some, "null"), "null");
+        assert_eq!(typed(some, r#"{"a": 1}"#), r#"{"a": 1}"#);
+        assert_eq!(typed(some, "[1]"), q("[1]"));
+        assert_eq!(typed(some, "5"), q("5"));
+        let any = r#"{"anyOf":[{"type":"string"},{"type":"array"}]}"#;
+        assert_eq!(typed(any, "[1, 2]"), "[1, 2]");
+        assert_eq!(typed(any, "null"), q("null"));
+        assert_eq!(typed(r#"{"oneOf":[{"type":"integer"},{"type":"null"}]}"#, "null"), "null");
+        assert_eq!(typed(r#"{"type":"integer"}"#, "42"), "42");
+        assert_eq!(typed(r#"{"type":"integer"}"#, "many"), q("many"));
+        assert_eq!(typed(r#"{"type":"number"}"#, "-0.5e-05"), "-0.5e-05");
+        assert_eq!(typed(r#"{"type":"object"}"#, r#"{"a":"007"}"#), r#"{"a":"007"}"#);
+        assert_eq!(typed(r#"{"type":"boolean"}"#, "True"), "true");
+        assert_eq!(typed(r#"{"type":["boolean","null"]}"#, "FALSE"), "false");
+        assert_eq!(typed(r#"{"type":"boolean"}"#, "yes"), q("yes"));
+        let pick = r#"{"enum":["1","b"]}"#;
+        assert_eq!(typed(pick, "1"), q("1"));
+        assert_eq!(typed(pick, "2"), "2");
+        for bare in ["{}", "true", r##"{"$ref":"#/x"}"##] {
+            assert_eq!(typed(bare, "[3]"), "[3]");
+            assert_eq!(typed(bare, "a b"), q("a b"));
+        }
+        assert_eq!(arg_json("5", None), q("5"));
+    }
+
+    #[test]
+    fn long_and_odd_numbers() {
+        let int = parse(r#"{"type":"integer"}"#);
+        assert_eq!(arg_json("12345678901234567890", Some(&int)), "12345678901234567890");
+        assert_eq!(arg_json("[9007199254740993]", Some(&parse("{}"))), "[9007199254740993]");
+        for (raw, out) in [("007", "7"), ("1.", "1"), ("-.5", "-0.5"), ("-01", "-1"), ("[1,02]", "[1, 2]")] {
+            assert_eq!(arg_json(raw, Some(&int)), out);
+        }
+        assert!(["0", "-0", "10", "0.05", "1e05", "1E+05", r#"{"a\"01":100}"#].iter().all(|s| strict_numbers(s)));
+    }
+
+    #[test]
+    fn calls_are_typed_by_name_and_key() {
+        let calls = calls_of(&done(r#"[{"name":"read","args":[["path","1"],["limit","3"],["extra","4"],["limit","7"]]},{"name":"nope","args":[["limit","3"]]},{"name":"read","args":[]}]"#, "", false, 1), &reply(0).schemas);
+        assert_eq!(calls.iter().map(arguments).collect::<Vec<_>>(), [r#"{"path": "1", "limit": 7, "extra": "4"}"#, r#"{"limit": "3"}"#, "{}"]);
+        assert!(calls.iter().all(|c| c.str_of("type") == Some("function") && c.str_of("id").unwrap().starts_with("call_")));
+        assert_ne!(calls[0].str_of("id"), calls[1].str_of("id"));
+    }
+
+    #[test]
+    fn stream_with_text_and_two_calls() {
+        let mut r = reply(0);
+        say(&mut r, "Let me");
+        let mut sse = r.chunks();
+        r.take(&done(TWO, "Let me look.", false, 9)).unwrap();
+        sse.push_str(&r.chunks());
+        assert!(sse.ends_with("data: [DONE]\n\n"));
+        let c = choices(&sse);
+        assert_eq!(c.len(), 4);
+        assert_eq!(c[0].get("delta").unwrap().str_of("role"), Some("assistant"));
+        assert_eq!(c[0].get("delta").unwrap().str_of("content"), Some("Let me"));
+        assert_eq!(c[1].get("delta").unwrap().str_of("content"), Some(" look."));
+        let delta = c[2].get("delta").unwrap();
+        assert!(delta.get("role").is_none());
+        let calls = delta.get("tool_calls").unwrap().as_arr().unwrap();
+        assert_eq!(calls.iter().map(|c| c.num_of("index")).collect::<Vec<_>>(), [Some(0.0), Some(1.0)]);
+        assert_eq!(arguments(&calls[0]), r#"{"path": "a.rs", "limit": 5}"#);
+        assert_eq!(c[3].str_of("finish_reason"), Some("tool_calls"));
+    }
+
+    #[test]
+    fn stream_without_text() {
+        for blank in ["", "\n\n"] {
+            let mut r = reply(HOLD);
+            say(&mut r, blank);
+            assert_eq!(r.chunks(), "");
+            r.take(&done(TWO, blank, false, 9)).unwrap();
+            let c = choices(&r.chunks());
+            assert_eq!(c.len(), 2);
+            assert_eq!(c[0].get("delta").unwrap().str_of("role"), Some("assistant"));
+            assert!(c[0].get("delta").unwrap().get("content").is_none());
+            assert_eq!(c[1].str_of("finish_reason"), Some("tool_calls"));
+        }
+    }
+
+    #[test]
+    fn whole_reply_with_and_without_text() {
+        let mut r = reply(0);
+        r.take(&done(TWO, "Looking.", false, 100)).unwrap();
+        assert_eq!(r.finish, Some("tool_calls"));
+        assert_eq!(message(&r).str_of("content"), Some("Looking."));
+        assert!(message(&r).get("tool_calls").unwrap().as_arr().unwrap().iter().all(|c| c.get("index").is_none()));
+        let mut r = reply(0);
+        say(&mut r, "\n");
+        r.take(&done(TWO, "\n", false, 9)).unwrap();
+        assert_eq!(message(&r).get("content"), Some(&Json::Null));
+        let mut r = reply(0);
+        r.take(&done("[]", "Done.", false, 9)).unwrap();
+        assert_eq!(r.finish, Some("stop"));
+        assert!(message(&r).get("tool_calls").is_none());
+    }
+
+    #[test]
+    fn final_text_must_continue_what_was_sent() {
+        let mut r = reply(0);
+        say(&mut r, "one");
+        r.chunks();
+        r.take(&done("[]", "other", false, 9)).unwrap();
+        assert_eq!(r.text, "one");
+    }
+
+    #[test]
+    fn cut_calls() {
+        let mut r = reply(0);
+        r.take(&done(TWO, "", true, 100)).unwrap();
+        assert_eq!(r.finish, Some("tool_calls"));
+        let mut r = reply(0);
+        r.take(&done("[]", "", true, 100)).unwrap();
+        assert_eq!(r.finish, Some("length"));
+        let e = reply(0).take(&done("[]", "", true, 9)).err().unwrap();
+        assert_eq!(e.status, 500);
+        assert!(e.message.contains("tool call"));
+        for broken in ["failed", "cancelled"] {
+            let Json::Obj(mut ev) = done(TWO, "", false, 9) else { unreachable!() };
+            ev.retain(|f| f.0 != broken);
+            ev.push((broken.to_string(), true.into()));
+            assert_eq!(reply(0).take(&Json::Obj(ev)).unwrap_err().status, 500, "{broken}");
+        }
+    }
+
+    #[test]
+    fn results_follow_the_call_order() {
+        let call = |id: &str| format!(r#"{{"id":"{id}","type":"function","function":{{"name":"read","arguments":"{{}}"}}}}"#);
+        let result = |id: &str, text: &str| format!(r#"{{"role":"tool",{id}"content":"{text}"}}"#);
+        let list = [
+            format!(r#"{{"role":"assistant","tool_calls":[{},{},{}]}}"#, call("a"), call("b"), call("c")),
+            result(r#""tool_call_id":"zz","#, "?1"),
+            result(r#""tool_call_id":"c","#, "C"),
+            result("", "?2"),
+            result(r#""tool_call_id":"a","#, "A"),
+            result(r#""tool_call_id":"b","#, "B"),
+            r#"{"role":"user","content":"u"}"#.to_string(),
+            result(r#""tool_call_id":"b","#, "late"),
+            result(r#""tool_call_id":"a","#, "later"),
+        ];
+        let out = messages_of(&parse(&format!(r#"{{"messages":[{}]}}"#, list.join(",")))).unwrap();
+        assert_eq!(out.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["", "A", "B", "C", "?1", "?2", "u", "late", "later"]);
+    }
+
+    #[test]
+    fn round_trip() {
+        let mut r = reply(0);
+        r.take(&done(r#"[{"name":"read","args":[["path","a.rs"],["limit","5"]]},{"name":"read","args":[["path","{\"x\":1}"],["more","[1,2]"]]}]"#, "Looking.", false, 9)).unwrap();
+        let said = message(&r);
+        let ids: Vec<&str> = said.get("tool_calls").unwrap().as_arr().unwrap().iter().map(|c| c.str_of("id").unwrap()).collect();
+        let next = format!(
+            r#"{{{TOOLS},"messages":[{{"role":"user","content":"go"}},{said},{{"role":"tool","tool_call_id":"{}","content":"second"}},{{"role":"tool","tool_call_id":"{}","content":[{{"type":"text","text":"first"}}]}}]}}"#,
+            ids[1], ids[0]
+        );
+        let ask = ask_of(&parse(&next)).unwrap();
+        assert!(ask.tools.is_some());
+        let m = &ask.messages;
+        assert_eq!(m.iter().map(|m| (m.role.as_str(), m.content.as_str())).collect::<Vec<_>>(), [("user", "go"), ("assistant", "Looking."), ("tool", "first"), ("tool", "second")]);
+        let args = |i: usize| m[1].tool_calls[i].args.iter().map(|a| (a.0.as_str(), a.1.as_str())).collect::<Vec<_>>();
+        assert_eq!(m[1].tool_calls.len(), 2);
+        assert_eq!(args(0), [("path", "a.rs"), ("limit", "5")]);
+        assert_eq!(args(1), [("path", r#"{"x":1}"#), ("more", "[1,2]")]);
+        let nested = messages_of(&parse(r#"{"messages":[{"role":"assistant","tool_calls":[{"function":{"name":"a","arguments":"{\"o\":{\"k\":[1,true]}}"}}]}]}"#)).unwrap();
+        assert_eq!(nested[0].tool_calls[0].args[0].1, r#"{"k": [1, true]}"#);
+    }
+
+    #[test]
+    fn invalid_escapes_and_all_of() {
+        let object = parse(r#"{"type":"object"}"#);
+        assert_eq!(arg_json(r#"{"a":"\u+041"}"#, Some(&object)), r#""{\"a\":\"\\u+041\"}""#);
+        assert_eq!(arg_json(r#"{"a":"\\u+041\u0041"}"#, Some(&object)), r#"{"a":"\\u+041\u0041"}"#);
+        assert_eq!(arg_json("5", Some(&parse(r#"{"allOf":[{"type":"string"},{"minLength":1}]}"#))), r#""5""#);
+    }
+
+    #[test]
+    fn a_request_reaches_the_engine_and_its_calls_the_client() {
+        use crate::runtime::client_tests::done_of;
+        use tokenizer::ChatStyle::*;
+        let ask = ask(&format!(r#","temperature":0.5,"top_p":0.25,{TOOLS}"#)).unwrap();
+        let tools = ask.tools.as_ref().unwrap().lines.to_string();
+        let (params, _) = begin("id", "m", 100, false, (None, None), None);
+        assert!(params.no_tools && params.client_tools.is_none());
+        for (family, good, bad) in [
+            ((Qwen4, false), "<tool_call>\n<function=read>\n<parameter=path>\n5\n</parameter>\n<parameter=limit>\n5\n</parameter>\n</function>\n</tool_call>", "<tool_call>\n{\"name\": \"read\"}\n</tool_call>"),
+            ((QwenPlain, true), "<|tool_call_start|>[read('5', 5)]<|tool_call_end|>", "<|tool_call_start|>[read('it's')]<|tool_call_end|>"),
+            ((DeepSeek, false), "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"read\">\n<｜DSML｜ parameter name=\"path\" string=\"true\">5</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"limit\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", "<｜DSML｜ calls>\n</｜DSML｜ calls>"),
+        ] {
+            let begun = || begin("id", "m", 100, family.0 == DeepSeek, (ask.temp, ask.top_p), super::tool_tests::ask(&format!(",{TOOLS}")).unwrap().tools);
+            let (params, mut r) = begun();
+            assert_eq!((params.temp, params.top_p, params.client_tools.as_deref()), (0.5, 0.25, Some(&tools[..])));
+            r.take(&done_of(family, &tools, &format!("Hi {good}"))).unwrap();
+            assert_eq!((r.finish, r.calls.len(), arguments(&r.calls[0])), (Some("tool_calls"), 1, r#"{"path": "5", "limit": 5}"#));
+            assert_eq!(begun().1.take(&done_of(family, &tools, bad)).unwrap_err().status, 500);
+        }
     }
 }
