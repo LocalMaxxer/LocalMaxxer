@@ -380,7 +380,7 @@ export class ApiServer {
           }
         } else if (m.type === 'error') fail(String(m.message ?? 'The model could not answer.'));
         else if (m.type === 'done') {
-          if (m.cancelled === true && !hit) fail('The answer was stopped.');
+          if (m.cancelled === true && !hit) fail('The model was changed or turned off in LocalMaxxer during this answer. Send the request again.');
           else finish(m);
         }
       };

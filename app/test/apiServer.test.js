@@ -139,6 +139,11 @@ test('reports engine errors, and a full context the way agents expect it', async
   while (!sent[1]) await new Promise((r) => setTimeout(r, 5));
   api.engineStopped();
   assert.equal((await cut).status, 500);
+  // Loading another model stops the answer, although the client did not ask for it.
+  script = () => [{ type: 'gen_start' }, { type: 'done', cancelled: true, stats: STATS, calls: [] }];
+  const swapped = await post(ask());
+  assert.equal(swapped.status, 500);
+  assert.match((await swapped.json()).error.message, /model was changed or turned off/);
   const old = model;
   model = null;
   assert.equal((await post(ask())).status, 503);

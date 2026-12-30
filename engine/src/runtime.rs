@@ -2885,6 +2885,10 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         }
     }
     drop(gpu_guard);
+    // No next word means the graphics card gave up. A client would take what is there for a finished answer.
+    if params.api.is_some() && !cancelled && next.is_none() {
+        return Err("The graphics card has no room for this request. Close other programs that use it or pick a smaller context in LocalMaxxer, then try again.".into());
+    }
     if let Some(lead) = strayed {
         return Ok(Err(lead));
     }
