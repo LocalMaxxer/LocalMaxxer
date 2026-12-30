@@ -359,7 +359,7 @@ export class VideoMaker {
       const line = Number(/\(line (\d+)\)/.exec(why)?.[1] ?? 0);
       return fail(line ? `${why}${showLine(text, line)}` : why);
     }
-    const out = outDir ? await this.outputPath(outDir, base, script) : path.join(dir, `${base}.mp4`);
+    const out = await this.outputPath(outDir ?? dir, base, script);
     try {
       await fs.writeFile(out, Buffer.from(result.mp4));
     } catch (e) {
