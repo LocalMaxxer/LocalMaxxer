@@ -117,6 +117,7 @@ function defaultModelsDir(): string {
 let settings: Settings = {};
 const fullSpeed = (): boolean => settings.maxSpeed !== false;
 const apiPort = (): number => settings.apiPort ?? API_PORT;
+const isRecordPatch = (v: unknown): v is { on?: unknown; port?: unknown } => !!v && typeof v === 'object' && !Array.isArray(v);
 const api = new ApiServer((m) => engine?.send(m) ?? false, () => settings.apiModel ?? null);
 let apiError: string | null = null;
 
@@ -812,15 +813,33 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       return { maxSpeed: fullSpeed() };
     });
 
-    ipcMain.handle('lmx:api', async (e, on: unknown) => {
+    ipcMain.handle('lmx:api', async (e, patch: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
-      if (typeof on === 'boolean') {
-        if (on) await startApi();
+      const state = () => ({
+        on: api.on,
+        url: `http://127.0.0.1:${apiPort()}/v1`,
+        port: apiPort(),
+        error: apiError,
+        model: settings.apiModel?.model ?? null,
+        context: settings.apiModel?.context ?? null,
+      });
+      const want = typeof patch === 'boolean' ? patch : isRecordPatch(patch) && typeof patch.on === 'boolean' ? patch.on : undefined;
+      const newPort = isRecordPatch(patch) && typeof patch.port === 'number' && Number.isInteger(patch.port) && patch.port >= 1 && patch.port <= 65535 ? patch.port : undefined;
+      if (newPort !== undefined && newPort !== apiPort()) {
+        settings = { ...settings, apiPort: newPort };
+        saveSettings(settings);
+        if (api.on) {
+          api.stop();
+          await startApi();
+        }
+      }
+      if (want !== undefined) {
+        if (want) await startApi();
         else api.stop();
         settings = { ...settings, api: api.on };
         saveSettings(settings);
       }
-      return { on: api.on, url: `http://127.0.0.1:${apiPort()}/v1`, error: apiError };
+      return state();
     });
 
     ipcMain.handle('lmx:chooseWorkspace', async (e) => {

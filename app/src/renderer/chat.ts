@@ -234,6 +234,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let localApi: LocalApi | null = null;
   void window.lmx.api().then((s) => {
     localApi = s;
+    if (view === 'models') renderModels();
   });
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
@@ -1692,6 +1693,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['models', 'layers', 'Models'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
+    ['provider', 'globe', 'Provider server'],
     ['privacy', 'lock', 'Privacy & security'],
     ['look', 'palette', 'Appearance'],
     ['chats', 'chat', 'Chats'],
@@ -1836,6 +1838,25 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         },
       }, icon(ic, 15), label)),
     );
+    const apiPortInput = h('input', { class: 'jb-input jb-num', type: 'number', min: '1', max: '65535', step: '1', value: String(localApi?.port ?? 8317), title: 'Provider server port (1 to 65535)', 'aria-label': 'Provider server port' }) as HTMLInputElement;
+    apiPortInput.addEventListener('change', async () => {
+      const n = Math.round(Number(apiPortInput.value));
+      if (!Number.isFinite(n) || n < 1 || n > 65535) {
+        apiPortInput.value = String(localApi?.port ?? 8317);
+        toast('Port must be a whole number between 1 and 65535.');
+        return;
+      }
+      if (n === localApi?.port) return;
+      const s = await window.lmx.api({ port: n });
+      if (!s) {
+        toast('Provider server is unavailable.');
+        renderModels();
+        return;
+      }
+      localApi = s;
+      if (s.error) toast(s.error);
+      renderModels();
+    });
     // One settings page at a time: the nav picks a page, the content pane
     // renders only that page (no single mixed scrolling page).
     const pages = [
@@ -1889,14 +1910,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             class: `switch ${toolsOn ? 'on' : ''}`, role: 'switch', 'aria-checked': String(toolsOn), type: 'button',
             onclick: () => { toolsOn = !toolsOn; renderControls(); renderModels(); },
           }, h('span', { class: 'knob' }))),
-          setRow('Local API', localApi?.on ? `On at ${localApi.url}. Coding agents and other programs on this ${PC} can use the model you loaded last.` : localApi?.error ?? `Let coding agents and other programs on this ${PC} use your model through an OpenAI-compatible address.`, h('button', {
-            class: `switch ${localApi?.on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(!!localApi?.on), type: 'button',
-            onclick: async () => {
-              localApi = await window.lmx.api(!localApi?.on);
-              if (localApi?.error) toast(localApi.error);
-              renderModels();
-            },
-          }, h('span', { class: 'knob' }))),
           setRow('Search engine', `Used when the AI searches the web. Searches go from this ${PC} straight to that site.`, select([
             { value: 'duckduckgo', label: 'DuckDuckGo' },
             { value: 'bing', label: 'Bing' },
@@ -1913,6 +1926,26 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             { value: 'long', label: 'Long · 12,000 tokens' },
             { value: 'none', label: 'No limit' },
           ], thinkLimit(), (v) => store.save('thinkLimit', v), { cls: 'sel-plain', width: 290 })),
+        ),
+      ),
+      sec('provider', 'globe', 'Provider server',
+        h('div', { class: 'card set-card' },
+          setRow(localApi?.on ? 'Server running' : 'Provider server off', localApi?.on ? `Listening at ${localApi.url}. Coding agents and other programs on this ${PC} can use the model you loaded last.` : localApi?.error ?? `Let coding agents and other programs on this ${PC} use your model through an OpenAI-compatible address.`, h('button', {
+            class: `switch ${localApi?.on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(!!localApi?.on), type: 'button', 'aria-label': 'Provider server',
+            onclick: async () => {
+              localApi = await window.lmx.api({ on: !localApi?.on });
+              if (!localApi) {
+                toast('Provider server is unavailable.');
+                return;
+              }
+              if (localApi.error) toast(localApi.error);
+              renderModels();
+            },
+          }, h('span', { class: 'knob' }))),
+          setRow('Base URL', localApi?.url ?? `http://127.0.0.1:${localApi?.port ?? 8317}/v1`, copyButton(() => localApi?.url ?? `http://127.0.0.1:${localApi?.port ?? 8317}/v1`)),
+          setRow('Port', 'The port the server listens on. Changing it restarts the server.', apiPortInput),
+          setRow('Model served', localApi?.model ? `${localApi.model}${localApi.context ? ` · ${ctxLabel(localApi.context)} context` : ''}` : 'No model loaded yet — load a model in a chat first; API requests use the last loaded model.', null),
+          h('div', { class: 'set-note' }, icon('info', 14), `This PC only: the server listens on 127.0.0.1, with no API key. Any program on this ${PC} can use your model while it is on. Endpoints: /v1/models and /v1/chat/completions, plus /health.`),
         ),
       ),
       sec('privacy', 'lock', 'Privacy & security',
