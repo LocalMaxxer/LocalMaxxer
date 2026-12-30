@@ -409,6 +409,48 @@ Everything runs on your computer. There's no account, no subscription, and no cl
 <tr><td><b>Permissions</b></td><td>Ask first to approve each action, or Bypass to let it work on its own</td></tr>
 </table>
 
+### Provider server
+
+Turn it on in **Settings → Provider server**, then create an API key for each app that should connect. The key is shown once, only its hash is stored, and you can revoke it anytime in Settings. The default base URL is <code>http://127.0.0.1:11434/v1</code>, and the port is configurable in Settings.
+
+<table>
+<tr><th width="200" align="left">Feature</th><th width="690" align="left">What you get</th></tr>
+<tr><td><b>Endpoints</b></td><td><code>GET /v1/models</code> lists your downloaded models, <code>POST /v1/chat/completions</code> runs a chat completion (<code>stream=true</code> gives SSE), and <code>GET /health</code> reports status. <code>Authorization: Bearer &lt;key&gt;</code> is required on <code>/v1</code>.</td></tr>
+<tr><td><b>Tool calling</b></td><td>Generic tool calling is supported: send your client <code>tools</code> and <code>tool_choice</code>, and the model returns <code>tool_calls</code> for your client to execute. Your client runs its own tools and sends the results back — LocalMaxxer never executes client tools.</td></tr>
+<tr><td><b>Limits</b></td><td>One generation runs at a time (requests queue; a single model is loaded), only downloaded models are listed and served, and only text content is supported — image parts return an error.</td></tr>
+</table>
+
+In OpenCode, add LocalMaxxer as a provider in <code>opencode.json</code>, with a downloaded model id such as <code>qwen4-35b-a3b</code>:
+
+```json
+{
+  "provider": {
+    "localmaxxer": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "LocalMaxxer (local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:11434/v1",
+        "apiKey": "<your-api-key>"
+      },
+      "models": {
+        "qwen4-35b-a3b": { "name": "qwen4-35b-a3b" }
+      }
+    }
+  }
+}
+```
+
+Or call it with curl:
+
+```bash
+curl http://127.0.0.1:11434/v1/chat/completions \
+  -H "Authorization: Bearer <your-api-key>" \
+  -H "Content-Type: application/json" \
+  -d '{"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "Hello"}]}'
+```
+
+**Security:** by default the server binds this PC only. Choosing **All interfaces** exposes plain HTTP (unencrypted) to the network — anyone on the network with an API key can use your model. Use a VPN or an HTTPS reverse proxy before exposing it to the internet.
+
 ### Voice, Downloads And Updates
 
 <table>

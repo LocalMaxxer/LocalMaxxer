@@ -26,6 +26,8 @@ contextBridge.exposeInMainWorld('lmx', {
   skillTexts: (ids: string[]): Promise<unknown> => ipcRenderer.invoke('lmx:skillTexts', ids),
   skillRemove: (id: string): Promise<boolean> => ipcRenderer.invoke('lmx:skillRemove', id),
   agentSettings: (patch?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:agentSettings', patch ?? null),
+  provider: (patch?: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:provider', patch ?? null),
+  providerKeys: (req: unknown): Promise<unknown> => ipcRenderer.invoke('lmx:providerKeys', req),
   chooseWorkspace: (): Promise<string | null> => ipcRenderer.invoke('lmx:chooseWorkspace'),
   perf: (patch?: unknown): Promise<{ maxSpeed: boolean } | null> => ipcRenderer.invoke('lmx:perf', patch ?? null),
   showAgentBrowser: (): Promise<boolean> => ipcRenderer.invoke('lmx:showAgentBrowser'),

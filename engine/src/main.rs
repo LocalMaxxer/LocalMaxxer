@@ -554,6 +554,11 @@ fn handle(msg: Json, state: &Shared) {
             params.summary = msg.bool_of("summary").unwrap_or(false);
             params.fold = msg.bool_of("fold").unwrap_or(false);
             params.plain = msg.bool_of("plain").unwrap_or(false);
+            // External-client tools (provider API only): pre-rendered tool
+            // definition lines. Plain generation renders them and reports
+            // emitted calls in done; LocalMaxxer tool execution stays off
+            // because no `agent` object is present on this path.
+            params.client_tools = msg.str_of("client_tools").filter(|s| !s.trim().is_empty()).map(str::to_string);
             params.name = msg.bool_of("name").unwrap_or(false);
             params.real = !turbo_of(&msg);
             let agent = msg.get("agent").map(|a| {

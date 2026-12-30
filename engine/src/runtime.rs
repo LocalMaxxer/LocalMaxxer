@@ -716,14 +716,19 @@ pub struct GenParams {
     pub name: bool,
     pub real: bool,
     pub form: Option<Arc<crate::form::Form>>,
+    /// External-client tools (OpenAI provider API): pre-rendered tool
+    /// definitions in the `tools::schema` line format. When set, the plain
+    /// generation path renders them into the model template and returns any
+    /// emitted tool calls in the done event — it never executes them.
+    pub client_tools: Option<String>,
 }
 
 impl GenParams {
     pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
         if effort == Effort::Off {
-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
+            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None, client_tools: None }
         } else {
-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None }
+            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None, client_tools: None }
         }
     }
 }
@@ -2257,14 +2262,30 @@ pub fn settle(engine: &Engine) {
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
     let _perf = crate::os::perf_hold();
-    let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
+    // External-client tools: render the client's own tool definitions into
+    // the template (agent mode does the same with LocalMaxxer tools) and
+    // let the existing Out machinery collect emitted calls. No LocalMaxxer
+    // plain/STYLE system notes in this mode — the tools block speaks for
+    // itself, exactly as in generate_agent.
+    let client_tools = params.client_tools.clone();
+    if client_tools.is_some() {
+        params.tools = true;
+        // plain mode treats a leading <tool_call> as a stray to redo away;
+        // with client tools that marker is exactly what we are asking for.
+        params.plain = false;
+    }
+    let noted = client_tools.is_none() && engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
     if noted {
         messages.insert(0, ChatMessage::new("system", &plain_note(&engine, params.effort, params.plain)));
     }
-    if engine.deep.is_none() {
+    if client_tools.is_none() && engine.deep.is_none() {
         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     }
-    let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
+    let prompt_ids = match &client_tools {
+        Some(t) => tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, Some(t)),
+        None => tokenizer::chat_prompt(&engine.tok, &messages, params.effort),
+    };
+    let mut ids = match prompt_ids {
         Ok(ids) => ids,
         Err(e) => {
             ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
@@ -2282,7 +2303,15 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     }
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
-            ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n))));
+            let mut done = Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n)));
+            if client_tools.is_some() && !t.calls.is_empty() {
+                // External-client tool calls collected by Out during plain
+                // generation. Reported, never executed: the client runs its
+                // own tools and sends results back as tool messages.
+                let calls = Json::Arr(t.calls.iter().map(|c| Json::obj().set("name", c.name.as_str()).set("args", args_json(c))).collect());
+                done = done.set("calls", calls);
+            }
+            ipc::send(&done);
             if params.name && engine.deep.is_some() {
                 messages.push(ChatMessage::new("assistant", t.text.trim()));
                 name_chat(&engine, &id, &messages, params.effort, None, 0, idle_stop());
