@@ -122,6 +122,7 @@ const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData
 const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
   'qwen4-35b-a3b': { repos: ['unsloth/Qwen4-35B-A3B-GGUF', 'ggml-org/Qwen4-35B-A3B-GGUF'] },
   'lfm2.5-8b-a1b': { repos: ['LiquidAI/LFM2.5-8B-A1B-GGUF', 'unsloth/LFM2.5-8B-A1B-GGUF'] },
+  'qwen4-35b-a3b-heretic': { repos: ['yanauto/Qwen4-35B-A3B-Heretic'] },
 };
 const TRUSTED = ['unsloth', 'ggml-org', 'bartowski', 'lmstudio-community', 'Qwen', 'google', 'openai', 'mradermacher'];
 const repoCache = new Map<string, { at: number; model: string; sha: string; variants: VariantSpec[]; probe: GgufProbe | null; error?: string }>();

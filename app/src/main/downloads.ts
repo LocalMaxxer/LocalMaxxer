@@ -82,6 +82,19 @@ export const VARIANTS: VariantSpec[] = [
   },
 ];
 
+const HERETIC_REPO = 'yanauto/Qwen4-35B-A3B-Heretic';
+const HERETIC_REV = 'dbf507377795c4c67242b4b1b5aa64e34f2c9688';
+const heretic = (id: string, label: string, note: string, file: string, bytes: number, sha256: string): VariantSpec => ({
+  model: 'qwen4-35b-a3b-heretic', id, label, note, repo: HERETIC_REPO, revision: HERETIC_REV, dir: `yanauto-${file.replace(/^Qwen4-35B-A3B-Heretic-/, '').replace(/\.gguf$/, '')}`, files: [{ path: file, bytes, sha256 }],
+});
+VARIANTS.push(
+  heretic('iq2_xs', 'Compact 2-bit · IQ2_XS', '23.5 GB · IQ2_XS from yanauto, made for 16 GB RAM', 'Qwen4-35B-A3B-Heretic-IQ2_XS.gguf', 23453958816, '6f7873fa4a312add790d29a58e90ea09591eaf8a6179c45ed19290fe9fd54886'),
+  heretic('iq3_xxs', 'Small 3-bit · IQ3_XXS', '26.4 GB · IQ3_XXS from yanauto, made for 24 GB RAM', 'Qwen4-35B-A3B-Heretic-IQ3_XXS.gguf', 26421715616, '4be680a43890d90b1be05f9e9a8e834955b2078ad2c95ffd2d9ec999f2a11a2f'),
+  heretic('q4_k_m', 'Standard 4-bit · Q4_K_M', '36.6 GB · Q4_K_M from yanauto, made for 32 GB RAM', 'Qwen4-35B-A3B-Heretic-Q4_K_M.gguf', 36582638240, '3133f0374f4e821110db0a65a874ab36a27dee4b39174e5d15883b872437e501'),
+  heretic('q6_k', 'High 6-bit · Q6_K', '51.7 GB · Q6_K from yanauto, made for 64 GB RAM', 'Qwen4-35B-A3B-Heretic-Q6_K.gguf', 51732193952, 'eff1e210235a4680e4f5401bac0c78bc29d10e916a0cbe81ff10c8845a34eb7d'),
+  heretic('q8_0', 'Near-lossless 8-bit · Q8_0', '60.3 GB · Q8_0 from yanauto, made for 64 GB RAM', 'Qwen4-35B-A3B-Heretic-Q8_0.gguf', 60329738912, 'bfd5522615d317c7cd3e3852b5a6d6ba468f55c1f71e1ba8c8bc8b32b22bf05f'),
+);
+
 const WHISPER = { repo: 'ggerganov/whisper.cpp', revision: '5359861c739e955e79d9a303bcbc70fb988958b1' };
 VARIANTS.push(
   { model: 'whisper', id: 'base', label: 'Whisper Base', note: '148 MB · fastest, good for clear speech', ...WHISPER, dir: 'base', files: [{ path: 'ggml-base.bin', bytes: 147951465, sha256: '60ed5bc3dd14eea856493d334349b405782ddcaf0028d4b5df4088345fba2efe' }] },
@@ -93,8 +106,10 @@ VARIANTS.push(
   { model: 'lfm2.5-8b-a1b', id: 'LiquidAI-Q4_K_M', label: 'Q4_K_M · 4-bit', note: 'Q4_K_M from LiquidAI · 5.2 GB', repo: 'LiquidAI/LFM2.5-8B-A1B-GGUF', revision: '49c14831707011e64d70b2ebd8462ba08d608434', dir: 'LiquidAI-Q4_K_M', files: [{ path: 'LFM2.5-8B-A1B-Q4_K_M.gguf', bytes: 5155564768, sha256: '4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0' }] },
 );
 
+const QWEN4_DRAFTER = { id: 'turbo', drafter: true, label: 'Turbo drafter', note: '790 MB · speculative drafter (DFlash2)', repo: 'RadixArk/Qwen4-35B-A3B-Dflash2', revision: '162f0a55c9d0649a91eaf7d4514df15f6c5c95c8', dir: 'turbo', files: [{ path: 'config.json', bytes: 2072, sha256: '62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f' }, { path: 'model.safetensors', bytes: 790326352, sha256: '50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d' }] };
 VARIANTS.push(
-  { model: 'qwen4-35b-a3b', id: 'turbo', drafter: true, label: 'Turbo drafter', note: '790 MB · speculative drafter (DFlash2)', repo: 'RadixArk/Qwen4-35B-A3B-Dflash2', revision: '162f0a55c9d0649a91eaf7d4514df15f6c5c95c8', dir: 'turbo', files: [{ path: 'config.json', bytes: 2072, sha256: '62812584d0cb5a1824a8141d7996cd546a97df952fe785a8e6e0c07e96a0801f' }, { path: 'model.safetensors', bytes: 790326352, sha256: '50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d' }] },
+  { ...QWEN4_DRAFTER, model: 'qwen4-35b-a3b' },
+  { ...QWEN4_DRAFTER, model: 'qwen4-35b-a3b-heretic' },
 );
 
 VARIANTS.push(
