@@ -1,0 +1,35 @@
+name: Qwen 4 low-VRAM Rust checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "engine/**"
+      - ".github/workflows/qwen4-low-vram.yml"
+  push:
+    branches: [qwen4-low-vram-4gb]
+    paths:
+      - "engine/**"
+      - ".github/workflows/qwen4-low-vram.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qwen4-low-vram-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Test and release-build (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+      - name: Run engine tests
+        run: cargo test --manifest-path engine/Cargo.toml
+      - name: Build optimized engine
+        run: cargo build --release --manifest-path engine/Cargo.toml

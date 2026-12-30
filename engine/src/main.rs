@@ -160,6 +160,17 @@ fn context_of(msg: &Json) -> usize {
 }
 
 fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool) -> Result<(), String> {
+    // A 4 GB card has roughly 3 GB usable after the desktop/driver reserve.
+    // Keep Qwen 4's KV allocation at 4K on this tier; leave the chosen GGUF
+    // quantization untouched so users can retain Q4_K_M or Q5_K_M fidelity.
+    let context = if id == "qwen4-35b-a3b" {
+        let hw = ensure_hw(state);
+        let bench = lock(state).bench.clone();
+        let budget = tuner::Budget::from(&hw, bench.as_ref());
+        if tuner::qwen4_low_vram(&budget) { context.min(4096) } else { context }
+    } else {
+        context
+    };
     let context = match catalog::MODELS.iter().find(|m| m.id == id && m.arch == deepseek::ARCH) {
         Some(_) => context.min(deepseek::most_context(ensure_hw(state).primary_gpu().map(|g| g.usable_vram_bytes()).unwrap_or(0))),
         None => context,

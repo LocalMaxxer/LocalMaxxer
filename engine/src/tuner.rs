@@ -27,6 +27,25 @@ const CPU_ONLY_EFF: f64 = 0.32;
 const SSD_GBS: f64 = 1.5;
 const MAX_DISK_SHARE: f64 = 0.06;
 
+// Qwen 4 on small discrete GPUs: constrain the KV cache so dense weights,
+// runtime buffers and a small expert cache have a realistic VRAM budget.
+// The model weights remain at the selected quantization; this is not
+// additional weight quantization.
+const QWEN4_LOW_VRAM_MIN_USABLE_GIB: f64 = 4.5;
+const QWEN4_LOW_VRAM_CONTEXT: u32 = 4096;
+
+pub fn qwen4_low_vram(b: &Budget) -> bool {
+    !b.cpu_only && b.usable_vram_gib < QWEN4_LOW_VRAM_MIN_USABLE_GIB
+}
+
+fn kv_budget_gib(m: &ModelSpec, b: &Budget) -> f64 {
+    if m.id == "qwen4-35b-a3b" && qwen4_low_vram(b) {
+        m.kv_gb_32k * (QWEN4_LOW_VRAM_CONTEXT as f64 / 32768.0)
+    } else {
+        m.kv_gb_32k
+    }
+}
+
 impl Budget {
     pub fn from(hw: &HwReport, bench: Option<&BenchReport>) -> Budget {
         let gpu = hw.compute_gpu();
@@ -184,7 +203,8 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
         });
     }
 
-    let vram_for_model = b.usable_vram_gib - VRAM_RUNTIME_GIB - m.kv_gb_32k;
+    let kv_gib = kv_budget_gib(m, b);
+    let vram_for_model = b.usable_vram_gib - VRAM_RUNTIME_GIB - kv_gib;
     let cache_gib = vram_for_model - body / GIB;
     if cache_gib < 0.0 {
         return None;
@@ -231,7 +251,7 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
         residency,
         hit_rate: h_gpu,
         ram_needed_gib: ram_needed,
-        vram_needed_gib: VRAM_RUNTIME_GIB + m.kv_gb_32k + body / GIB + resident * hot_each / GIB,
+        vram_needed_gib: VRAM_RUNTIME_GIB + kv_gib + body / GIB + resident * hot_each / GIB,
         download_gb,
         tok_s_low: ceil * 0.75,
         tok_s_high: ceil,
@@ -244,13 +264,18 @@ pub fn context_max(m: &ModelSpec, p: Option<&Plan>, b: &Budget) -> u32 {
     if m.arch == crate::deepseek::ARCH {
         return crate::deepseek::most_context((b.usable_vram_gib * GIB) as u64) as u32;
     }
+    let context_cap = if m.id == "qwen4-35b-a3b" && qwen4_low_vram(b) {
+        m.max_context.min(QWEN4_LOW_VRAM_CONTEXT)
+    } else {
+        m.max_context
+    };
     let per_token = m.kv_kb_per_token * 1024.0;
     let room = match p {
         Some(p) if !b.cpu_only => (b.usable_vram_gib - (p.vram_needed_gib - p.vram_cache_gib) - 1.0).max(0.0) * GIB,
         Some(_) => (b.ram_budget_gib - p.map(|p| p.ram_needed_gib).unwrap_or(0.0) - 1.0).max(0.0) * GIB,
         None => 0.0,
     };
-    let fit = ((room / per_token) as u64).min(m.max_context as u64);
+    let fit = ((room / per_token) as u64).min(context_cap as u64);
     const STEPS: [u64; 13] = [4096, 8192, 16384, 32768, 65536, 98304, 131072, 196608, 262144, 393216, 524288, 786432, 1048576];
     STEPS.iter().copied().filter(|s| *s <= fit).max().unwrap_or(4096) as u32
 }
@@ -478,4 +503,85 @@ pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> Str
         }
     }
     out
+}
+
+
+#[cfg(test)]
+mod qwen4_low_vram_tests {
+    use super::*;
+
+    fn low_vram_budget() -> Budget {
+        Budget {
+            cpu_only: false,
+            usable_vram_gib: 3.0,
+            ram_total_gib: 32.0,
+            // Budget::from reserves 7.75 GiB for the OS, application and
+            // runtime, leaving approximately 24.25 GiB for model pages.
+            ram_budget_gib: 24.25,
+            gpu_bw_gbs: 100.0,
+            ram_bw_gbs: 35.0,
+            pcie_gbs: 3.0,
+            measured: true,
+        }
+    }
+
+    #[test]
+    fn qwen4_low_vram_uses_four_kv_cache_budget() {
+        let b = low_vram_budget();
+        let qwen = catalog::MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
+        assert!(qwen4_low_vram(&b));
+        assert!((kv_budget_gib(qwen, &b) - qwen.kv_gb_32k / 8.0).abs() < 1e-9);
+        assert_eq!(context_max(qwen, None, &b), 4096);
+    }
+
+    #[test]
+    fn low_vram_profile_does_not_change_other_models() {
+        let b = low_vram_budget();
+        let other = catalog::MODELS.iter().find(|m| m.id == "lfm2.5-8b-a1b").unwrap();
+        assert_eq!(kv_budget_gib(other, &b), other.kv_gb_32k);
+    }
+
+    #[test]
+    fn qwen4_quality_variants_remain_plannable_on_4gb_gpu_32gb_host() {
+        let b = low_vram_budget();
+        let qwen = catalog::MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
+        for id in ["q4_k_m", "ud_q5_k_m"] {
+            let variant = qwen.variants.iter().find(|v| v.id == id).unwrap();
+            let plan = plan_variant(qwen, variant, &b)
+                .unwrap_or_else(|| panic!("{id} should have a feasible low-VRAM plan"));
+            assert!(plan.ram_needed_gib <= b.ram_budget_gib + 1e-6);
+            assert_eq!(context_max(qwen, Some(&plan), &b), 4096);
+        }
+    }
+
+    #[test]
+    fn quality_selection_tracks_the_actual_ram_budget() {
+        let qwen = catalog::MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
+
+        // 32 GB installed: the existing 7.75 GiB reserve leaves ~24.25 GiB
+        // available for mapped expert pages, enough for the Q5 expert set.
+        let high_ram = low_vram_budget();
+        let best = best_plan(qwen, &high_ram).unwrap();
+        assert_eq!(best.pack_id, "ud_q5_k_m");
+        assert_eq!(best.mode, "dynamic-cache");
+
+        // 24 GB installed: the same reserve leaves ~16.25 GiB. The planner
+        // should prefer Q4 over silently selecting a disk-assisted Q5 plan.
+        let mut constrained = low_vram_budget();
+        constrained.ram_total_gib = 24.0;
+        constrained.ram_budget_gib = 16.25;
+        let best = best_plan(qwen, &constrained).unwrap();
+        assert_eq!(best.pack_id, "q4_k_m");
+        assert_ne!(best.mode, "disk-assisted");
+    }
+
+    #[test]
+    fn four_gb_profile_is_not_enabled_for_cpu_only_or_large_gpu() {
+        let mut b = low_vram_budget();
+        b.cpu_only = true;
+        assert!(!qwen4_low_vram(&b));
+        b.cpu_only = false;
+        b.usable_vram_gib = 5.0;
+        assert!(!qwen4_low_vram(&b));
+    }
 }
