@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, HwReport, ModelRec, Plan, ProviderKeyRecord, ProviderSettings, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, HwReport, LocalApi, ModelRec, Plan, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -231,27 +231,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.perf().then((p) => {
     maxSpeed = p?.maxSpeed !== false;
   });
+  let localApi: LocalApi | null = null;
+  void window.lmx.api().then((s) => {
+    localApi = s;
+  });
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
     renderControls();
   });
-  let providerCfg: ProviderSettings | null = null;
-  void window.lmx.provider().then((s) => {
-    providerCfg = s;
-    if (view === 'models') renderModels();
-  });
-  let providerKeyList: ProviderKeyRecord[] | null = null;
-  let freshProviderKey: string | null = null;
-  let revokeArmed: string | null = null;
-  const loadProviderKeys = (): void => {
-    void window.lmx.providerKeys({ action: 'list' }).then((r) => {
-      if (r && 'keys' in r) {
-        providerKeyList = r.keys;
-        if (view === 'models') renderModels();
-      }
-    });
-  };
-  loadProviderKeys();
   interface Task { id: string; title: string; kind: 'agent' | 'shell'; started: number; ended?: number; state: string; chatId?: string; actions?: number; files?: number; added?: number; removed?: number; exit?: number }
   const tasks = new Map<string, Task>();
   let view: 'chat' | 'models' | 'job' | 'image' = 'chat';
@@ -680,7 +667,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let clearArmed = false;
   let clearTimer: number | undefined;
   let section = 'about';
-  let renderedSection = '';
 
   function clearAllChats() {
     if (active) return;
@@ -1705,7 +1691,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['models', 'layers', 'Models'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
-    ['provider', 'globe', 'Provider server'],
     ['privacy', 'lock', 'Privacy & security'],
     ['look', 'palette', 'Appearance'],
     ['chats', 'chat', 'Chats'],
@@ -1846,84 +1831,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         class: `set-link ${section === id ? 'on' : ''}`, type: 'button',
         onclick: () => {
           section = id;
-          renderModels();
+          modelsView.querySelector(`#set-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          modelsView.querySelectorAll('.set-link').forEach((x) => x.classList.toggle('on', x === document.activeElement));
         },
       }, icon(ic, 15), label)),
     );
-    const providerHost = providerCfg?.host ?? (providerCfg?.bind === 'all' ? '0.0.0.0' : 'localhost');
-    const providerPort = providerCfg?.boundPort ?? providerCfg?.port ?? 11434;
-    const providerUrl = `http://${providerHost}:${providerPort}/v1`;
-    const portInput = h('input', { class: 'jb-input jb-num', type: 'number', min: '1', max: '65535', step: '1', value: String(providerCfg?.port ?? 11434), title: 'Provider server port (1 to 65535)', 'aria-label': 'Provider server port' }) as HTMLInputElement;
-    portInput.addEventListener('change', async () => {
-      const n = Math.round(Number(portInput.value));
-      if (!Number.isFinite(n) || n < 1 || n > 65535) {
-        portInput.value = String(providerCfg?.port ?? 11434);
-        toast('Port must be a whole number between 1 and 65535.');
-        return;
-      }
-      if (n === providerCfg?.port) return;
-      const s = await window.lmx.provider({ port: n });
-      if (!s) {
-        toast('Provider server is unavailable.');
-        renderModels();
-        return;
-      }
-      providerCfg = s;
-      if (s.error) toast(s.error);
-      renderModels();
-    });
-    const keyLabelInput = h('input', { class: 'jb-input', type: 'text', placeholder: 'Key name (e.g. OpenCode)', maxlength: '80', 'aria-label': 'New API key name' }) as HTMLInputElement;
-    const dayOf = (iso: string): string => new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
-    const keyRows = (providerKeyList ?? []).map((k) =>
-      setRow(
-        `${k.label} · ${k.prefix}…`,
-        `Created ${dayOf(k.createdAt)} · ${k.lastUsedAt ? `last used ${dayOf(k.lastUsedAt)}` : 'never used'}`,
-        h('button', {
-          class: `btn btn-sm ${revokeArmed === k.id ? 'btn-danger' : 'btn-ghost'}`,
-          type: 'button',
-          onclick: async () => {
-            if (revokeArmed !== k.id) {
-              revokeArmed = k.id;
-              renderModels();
-              window.setTimeout(() => {
-                if (revokeArmed === k.id) {
-                  revokeArmed = null;
-                  renderModels();
-                }
-              }, 3000);
-              return;
-            }
-            revokeArmed = null;
-            const r = await window.lmx.providerKeys({ action: 'revoke', id: k.id });
-            if (r && 'revoked' in r && r.revoked) {
-              toast(`Key “${k.label}” revoked. Apps using it can no longer connect.`);
-              loadProviderKeys();
-            } else {
-              toast('Could not revoke that key.');
-              renderModels();
-            }
-          },
-        }, revokeArmed === k.id ? 'Click again to revoke' : 'Revoke'),
-      ),
-    );
-    const snippetModel = cm?.id ?? 'qwen4-35b-a3b';
-    const clientSnippet = JSON.stringify(
-      {
-        provider: {
-          localmaxxer: {
-            npm: '@ai-sdk/openai-compatible',
-            name: 'LocalMaxxer (local)',
-            options: { baseURL: providerUrl, apiKey: '<your-api-key>' },
-            models: { [snippetModel]: { name: snippetModel } },
-          },
-        },
-      },
-      null,
-      2,
-    );
-    // One settings page at a time: the nav picks a page, the content pane
-    // renders only that page (no single mixed scrolling page).
-    const pages = [
+    const content = h('div', { class: 'set-content' },
+      h('h2', { class: 'set-page-title' }, 'Settings'),
       sec('about', 'info', 'Version & Updates', updateRow()),
       sec('model', 'memory', 'Model & memory',
         h('div', { class: 'card set-card' },
@@ -1974,6 +1888,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             class: `switch ${toolsOn ? 'on' : ''}`, role: 'switch', 'aria-checked': String(toolsOn), type: 'button',
             onclick: () => { toolsOn = !toolsOn; renderControls(); renderModels(); },
           }, h('span', { class: 'knob' }))),
+          setRow('Local API', localApi?.on ? `On at ${localApi.url}. Coding agents and other programs on this ${PC} can use the model you loaded last.` : localApi?.error ?? `Let coding agents and other programs on this ${PC} use your model through an OpenAI-compatible address.`, h('button', {
+            class: `switch ${localApi?.on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(!!localApi?.on), type: 'button',
+            onclick: async () => {
+              localApi = await window.lmx.api(!localApi?.on);
+              if (localApi?.error) toast(localApi.error);
+              renderModels();
+            },
+          }, h('span', { class: 'knob' }))),
           setRow('Search engine', `Used when the AI searches the web. Searches go from this ${PC} straight to that site.`, select([
             { value: 'duckduckgo', label: 'DuckDuckGo' },
             { value: 'bing', label: 'Bing' },
@@ -1990,88 +1912,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             { value: 'long', label: 'Long · 12,000 tokens' },
             { value: 'none', label: 'No limit' },
           ], thinkLimit(), (v) => store.save('thinkLimit', v), { cls: 'sel-plain', width: 290 })),
-        ),
-      ),
-      sec('provider', 'globe', 'Provider server',
-        h('div', { class: 'card set-card' },
-          setRow(providerCfg?.running ? 'Server running' : providerCfg?.enabled ? 'Server on — not running' : 'Provider server off', providerCfg?.running ? `Listening at ${providerHost}:${providerPort} · point OpenAI-compatible apps at this base URL.` : 'Other apps can use the model loaded in LocalMaxxer through an OpenAI-compatible API.', h('button', {
-            class: `switch ${providerCfg?.enabled ? 'on' : ''}`, role: 'switch', 'aria-checked': String(!!providerCfg?.enabled), type: 'button', 'aria-label': 'Provider server',
-            onclick: async () => {
-              const s = await window.lmx.provider({ enabled: !providerCfg?.enabled });
-              if (!s) {
-                toast('Provider server is unavailable.');
-                return;
-              }
-              providerCfg = s;
-              toast(s.error ?? (s.running ? `Provider server on at http://${s.host ?? providerHost}:${s.boundPort ?? s.port}/v1.` : 'Provider server off.'));
-              renderModels();
-            },
-          }, h('span', { class: 'knob' }))),
-          setRow('Available to', providerCfg?.bind === 'all' ? 'Any device on your network can reach the server, with an API key. Traffic is unencrypted.' : 'Only apps on this PC can reach the server.', select([
-            { value: 'localhost', label: 'This PC only' },
-            { value: 'all', label: 'All interfaces (this network)' },
-          ], providerCfg?.bind ?? 'localhost', async (v) => {
-            const s = await window.lmx.provider({ bind: v as ProviderSettings['bind'] });
-            if (!s) {
-              toast('Provider server is unavailable.');
-              renderModels();
-              return;
-            }
-            providerCfg = s;
-            if (s.error) toast(s.error);
-            renderModels();
-          }, { cls: 'sel-plain', width: 240 })),
-          setRow('Port', 'The port the server listens on. Changing it restarts the server.', portInput),
-          setRow('Context length', 'How much conversation app requests can send the model at once. Larger uses more memory, and the model reloads on the next request after a change.', select(
-            CTX_STEPS.map((s) => ({ value: String(s), label: `${ctxLabel(s)} context` })),
-            String(providerCfg?.context ?? 32768),
-            async (v) => {
-              const s = await window.lmx.provider({ context: Number(v) });
-              if (!s) {
-                toast('Provider server is unavailable.');
-                renderModels();
-                return;
-              }
-              providerCfg = s;
-              if (s.error) toast(s.error);
-              renderModels();
-            },
-            { cls: 'sel-plain', width: 200 },
-          )),
-          setRow('Base URL', providerUrl, copyButton(() => providerUrl)),
-          providerCfg?.bind === 'all' ? h('div', { class: 'set-note' }, icon('alert', 14), 'Plain HTTP over your network: anyone on the network who has an API key can use your model, and the traffic is unencrypted. Use a VPN or an HTTPS proxy before exposing it to the internet.') : null,
-          setRow('API keys', 'Apps must send one of these keys to use the server. Create a key per app so you can revoke it later.', h('button', {
-            class: 'btn btn-sm btn-ghost',
-            type: 'button',
-            onclick: async () => {
-              const r = await window.lmx.providerKeys({ action: 'create', label: keyLabelInput.value });
-              if (r && 'created' in r) {
-                freshProviderKey = r.created.key;
-                toast('New API key created — copy it now, it is shown only once.');
-                loadProviderKeys();
-              } else {
-                toast('Could not create an API key.');
-              }
-            },
-          }, 'Create key')),
-          setRow('New key name', 'Optional label shown in this list.', keyLabelInput),
-          freshProviderKey
-            ? h('div', { class: 'set-note' },
-                icon('lock', 14),
-                `New key (shown once): ${freshProviderKey} `,
-                copyButton(() => freshProviderKey ?? ''),
-                h('button', {
-                  class: 'btn btn-sm btn-ghost',
-                  type: 'button',
-                  onclick: () => {
-                    freshProviderKey = null;
-                    renderModels();
-                  },
-                }, 'Done'),
-              )
-            : null,
-          ...keyRows,
-          setRow('Client config', `Paste into opencode.json (or any OpenAI-compatible client's provider settings) with your key and the model id ${snippetModel}.`, copyButton(() => clientSnippet, 'Copy config')),
         ),
       ),
       sec('privacy', 'lock', 'Privacy & security',
@@ -2135,22 +1975,25 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           setRow('Scan again', 'Re-check the hardware after an upgrade or driver update.', h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => onRescan() }, icon('refresh', 14), 'Re-scan')),
         ),
       ),
-    ];
-    const content = h('div', { class: 'set-content' },
-      h('h2', { class: 'set-page-title' }, 'Settings'),
-      pages.find((p) => p.id === `set-${section}`) ?? pages[0],
     );
     const scroller = h('div', { class: 'set-scroll' }, content);
     const prevTop = (modelsView.querySelector('.set-scroll') as HTMLElement | null)?.scrollTop ?? 0;
-    const pageChanged = renderedSection !== section;
-    renderedSection = section;
     modelsView.replaceChildren(h('div', { class: 'set-wrap' }, nav, scroller));
-    scroller.scrollTo({ top: pageChanged ? 0 : prevTop, behavior: 'instant' });
+    scroller.scrollTo({ top: prevTop, behavior: 'instant' });
+    scroller.addEventListener('scroll', () => {
+      let cur = SECTIONS[0][0];
+      for (const el of Array.from(scroller.querySelectorAll<HTMLElement>('.set-sec'))) if (el.offsetTop - scroller.offsetTop <= scroller.scrollTop + 80) cur = el.dataset.sec ?? cur;
+      if (cur !== section) {
+        section = cur;
+        nav.querySelectorAll<HTMLElement>('.set-link').forEach((x, i) => x.classList.toggle('on', SECTIONS[i][0] === cur));
+      }
+    });
   }
 
   function openSettingsAt(id: string) {
     section = id;
     showView('models');
+    requestAnimationFrame(() => modelsView.querySelector(`#set-${id}`)?.scrollIntoView({ block: 'start' }));
   }
 
   function pcItem(ic: string, title: string, sub: string) {

@@ -54,10 +54,9 @@ export interface LmxBridge {
   copy(text: string): Promise<boolean>;
   openLink(url: string): Promise<boolean>;
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
-  provider(patch?: Partial<Pick<ProviderSettings, 'enabled' | 'bind' | 'port' | 'context'>>): Promise<ProviderSettings | null>;
-  providerKeys(req: ProviderKeysRequest): Promise<ProviderKeysResult>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
+  api(on?: boolean): Promise<LocalApi | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
   hubSearch(q: string): Promise<{ hits?: HubHit[]; error?: string } | null>;
@@ -101,38 +100,17 @@ export interface LmxBridge {
   blobDrop(ids: string[]): Promise<boolean>;
 }
 
+export interface LocalApi {
+  on: boolean;
+  url: string;
+  error: string | null;
+}
+
 export interface AgentSettings {
   browser: 'hidden' | 'visible';
   search: 'duckduckgo' | 'bing' | 'brave';
   workspace: string;
 }
-
-export interface ProviderSettings {
-  enabled: boolean;
-  bind: 'localhost' | 'all';
-  port: number;
-  context: number;
-  running: boolean;
-  host?: string;
-  boundPort?: number;
-  error?: string;
-}
-
-export type ProviderKeysRequest = { action: 'list' } | { action: 'create'; label?: string } | { action: 'revoke'; id: string };
-
-export interface ProviderKeyRecord {
-  id: string;
-  label: string;
-  prefix: string;
-  createdAt: string;
-  lastUsedAt: string | null;
-}
-
-export type ProviderKeysResult =
-  | { keys: ProviderKeyRecord[] }
-  | { created: { record: ProviderKeyRecord; key: string } }
-  | { revoked: boolean }
-  | null;
 
 export type DlStatus = 'missing' | 'downloading' | 'checking' | 'verifying' | 'preparing' | 'paused' | 'done' | 'error';
 

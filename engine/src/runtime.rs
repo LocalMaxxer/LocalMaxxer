@@ -715,20 +715,20 @@ pub struct GenParams {
     pub tools: bool,
     pub name: bool,
     pub real: bool,
+    pub api: bool,
     pub form: Option<Arc<crate::form::Form>>,
-    /// External-client tools (OpenAI provider API): pre-rendered tool
-    /// definitions in the `tools::schema` line format. When set, the plain
-    /// generation path renders them into the model template and returns any
-    /// emitted tool calls in the done event — it never executes them.
-    pub client_tools: Option<String>,
 }
 
 impl GenParams {
+    pub fn small(self) -> GenParams {
+        GenParams { temp: 0.2, top_k: 80, top_p: 1.0, ..self }
+    }
+
     pub fn for_effort(effort: Effort, max_tokens: usize) -> GenParams {
         if effort == Effort::Off {
-            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None, client_tools: None }
+            GenParams { effort, temp: 0.7, top_k: 20, top_p: 0.8, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, api: false, form: None }
         } else {
-            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, form: None, client_tools: None }
+            GenParams { effort, temp: 1.0, top_k: 20, top_p: 0.95, max_tokens, think_limit: 0, no_tools: false, act_first: false, twice: false, early: false, refused: Vec::new(), place: None, made: None, copy_ahead: false, summary: false, fold: false, plain: false, tools: false, name: false, real: false, api: false, form: None }
         }
     }
 }
@@ -1858,8 +1858,8 @@ fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: 
 
 fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: &Arc<AtomicBool>, base_len: usize, leads: &[u32]) -> Result<Result<Turn, u32>, String> {
     let own;
-    let params = if engine.tok.lfm_tools {
-        own = GenParams { temp: 0.2, top_k: 80, top_p: 1.0, ..params.clone() };
+    let params = if engine.tok.lfm_tools && !params.api {
+        own = params.clone().small();
         &own
     } else {
         params
@@ -1973,7 +1973,7 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
         logits = logits.map(|l| weary(&l, &heard));
     }
     let mut next = logits.as_ref().map(|lg| pick(lg, &mut rng, true));
-    let watch = leads.len() < 3 && !params.summary && !params.act_first && !about_users(tok, ids);
+    let watch = !params.api && leads.len() < 3 && !params.summary && !params.act_first && !about_users(tok, ids);
     let mut strayed = None;
     if let (true, true, Some(tc)) = (params.act_first, next.is_some(), out.tc.0) {
         let mut lead = vec![tc];
@@ -2118,7 +2118,9 @@ fn turn_once(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel:
     if tok.style == tokenizer::ChatStyle::Qwen4 && !out.thinking && out.call.is_none() {
         tok.remember(&out.reasoning, &out.raw, &out.calls, &out.said);
     }
-    if let Some(buf) = out.call.take() {
+    // The app's own tools can work with half a call. An API client would run it as if it were whole.
+    let whole = |s: &str| !params.api || if tok.lfm_tools { s.trim_end().ends_with(']') } else { s.contains("</function>") };
+    if let Some(buf) = out.call.take().filter(|s| whole(s)) {
         if out.lfm {
             out.calls.extend(parse_lfm_calls(&buf));
         } else if let Some(c) = parse_call(&buf) {
@@ -2262,30 +2264,14 @@ pub fn settle(engine: &Engine) {
 
 pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>, mut params: GenParams, cancel: Arc<AtomicBool>) {
     let _perf = crate::os::perf_hold();
-    // External-client tools: render the client's own tool definitions into
-    // the template (agent mode does the same with LocalMaxxer tools) and
-    // let the existing Out machinery collect emitted calls. No LocalMaxxer
-    // plain/STYLE system notes in this mode — the tools block speaks for
-    // itself, exactly as in generate_agent.
-    let client_tools = params.client_tools.clone();
-    if client_tools.is_some() {
-        params.tools = true;
-        // plain mode treats a leading <tool_call> as a stray to redo away;
-        // with client tools that marker is exactly what we are asking for.
-        params.plain = false;
-    }
-    let noted = client_tools.is_none() && engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
+    let noted = engine.deep.is_none() && (params.plain || params.effort == Effort::Off && engine.tok.style != tokenizer::ChatStyle::Qwen4);
     if noted {
         messages.insert(0, ChatMessage::new("system", &plain_note(&engine, params.effort, params.plain)));
     }
-    if client_tools.is_none() && engine.deep.is_none() {
+    if engine.deep.is_none() {
         messages.insert(noted as usize, ChatMessage::new("system", tools::STYLE));
     }
-    let prompt_ids = match &client_tools {
-        Some(t) => tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, Some(t)),
-        None => tokenizer::chat_prompt(&engine.tok, &messages, params.effort),
-    };
-    let mut ids = match prompt_ids {
+    let mut ids = match tokenizer::chat_prompt(&engine.tok, &messages, params.effort) {
         Ok(ids) => ids,
         Err(e) => {
             ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
@@ -2303,21 +2289,37 @@ pub fn generate(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMessage>,
     }
     match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
         Ok(t) => {
-            let mut done = Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n)));
-            if client_tools.is_some() && !t.calls.is_empty() {
-                // External-client tool calls collected by Out during plain
-                // generation. Reported, never executed: the client runs its
-                // own tools and sends results back as tool messages.
-                let calls = Json::Arr(t.calls.iter().map(|c| Json::obj().set("name", c.name.as_str()).set("args", args_json(c))).collect());
-                done = done.set("calls", calls);
-            }
-            ipc::send(&done);
+            ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms).set("parts", parts(&engine.tok, &messages, None, t.n))));
             if params.name && engine.deep.is_some() {
                 messages.push(ChatMessage::new("assistant", t.text.trim()));
                 name_chat(&engine, &id, &messages, params.effort, None, 0, idle_stop());
             }
         }
         Err(e) => ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e)),
+    }
+}
+
+// Shorter openings are read again faster than they are worth keeping.
+const API_BASE: usize = 512;
+
+/// Answers a client of the local API: its own prompt and tools, none of the app's, and tool calls handed back instead of run.
+pub fn generate_api(engine: Arc<Engine>, id: String, messages: Vec<ChatMessage>, params: GenParams, cancel: Arc<AtomicBool>, tools: Option<String>) {
+    let _perf = crate::os::perf_hold();
+    let fail = |e: String| ipc::send(&Json::obj().set("type", "error").set("id", &id).set("message", e));
+    let tools = tools.as_deref();
+    let ids = match tokenizer::chat_prompt_with(&engine.tok, &messages, params.effort, tools) {
+        Ok(ids) => ids,
+        Err(e) => return fail(e),
+    };
+    let lead = messages.iter().take_while(|m| m.role == "system").count();
+    let base = tokenizer::chat_prompt_full(&engine.tok, &messages[..lead], params.effort, tools, false).unwrap_or_default();
+    let base_len = if base.len() >= API_BASE && ids.starts_with(&base) { base.len() } else { 0 };
+    match run_turn(&engine, &id, &ids, &params, &cancel, base_len) {
+        Ok(t) => {
+            let calls: Vec<Json> = t.calls.iter().map(|c| Json::obj().set("name", c.name.as_str()).set("args", c.args.iter().fold(Json::obj(), |j, (k, v)| j.set(k, v.as_str())))).collect();
+            ipc::send(&Json::obj().set("type", "done").set("id", &id).set("cancelled", t.cancelled).set("stats", done_json(&t, t.n, t.secs, t.ttft_ms)).set("calls", calls));
+        }
+        Err(e) => fail(e),
     }
 }
 
@@ -3132,7 +3134,7 @@ impl<'a> Out<'a> {
             said: Vec::new(),
             call: None,
             calls: Vec::new(),
-            tc: if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
+            tc: if params.api && !params.tools { (None, None) } else if tok.lfm_tools { (tok.special("<|tool_call_start|>"), tok.special("<|tool_call_end|>")) } else { (tok.special("<tool_call>"), tok.special("</tool_call>")) },
             lfm: tok.lfm_tools,
             dsml: if tok.style == tokenizer::ChatStyle::DeepSeek { tok.special(tokenizer::DSML) } else { None },
             drafting: false,

@@ -4,14 +4,11 @@ import { UpdateInfo, checkUpdate, installUpdate, version } from './update.js';
 import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { AgentBrowser, SearchEngine } from './agentBrowser';
+import { API_PORT, ApiServer, Serving } from './apiServer';
 import { DocResult, readDoc, writeDoc } from './docs';
 import { Downloads, VariantSpec } from './downloads';
-import { ProviderServer } from './providerServer';
-import { ApiKeyStore } from './apiKeys';
-import { EngineChatBridge, ProviderHttpError } from './providerGenerate';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
 import { PcOverlay } from './pcOverlay';
@@ -85,15 +82,9 @@ interface Settings {
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
   maxSpeed?: boolean;
-  /** OpenAI-compatible provider server (see providerServer.ts). */
-  provider?: {
-    enabled?: boolean;
-    /** Bind choice: 'localhost' (127.0.0.1) or 'all' (0.0.0.0, LAN/internet). */
-    bind?: 'localhost' | 'all';
-    port?: number;
-    /** Context length (tokens) for provider generations. */
-    context?: number;
-  };
+  api?: boolean;
+  apiPort?: number;
+  apiModel?: Serving;
 }
 
 function settingsFile(): string {
@@ -125,45 +116,36 @@ function defaultModelsDir(): string {
 
 let settings: Settings = {};
 const fullSpeed = (): boolean => settings.maxSpeed !== false;
+const apiPort = (): number => settings.apiPort ?? API_PORT;
+const api = new ApiServer((m) => engine?.send(m) ?? false, () => settings.apiModel ?? null);
+let apiError: string | null = null;
+
+async function startApi(): Promise<void> {
+  apiError = null;
+  try {
+    await api.start(apiPort());
+  } catch (e) {
+    apiError = (e as NodeJS.ErrnoException).code === 'EADDRINUSE' ? `Port ${apiPort()} is already used by another program.` : String((e as Error).message ?? e);
+  }
+}
+
+// The API answers with the model that was loaded last, so it still works after a restart or an idle unload.
+function rememberModel(m: Record<string, unknown>): void {
+  if (m.loaded !== true || typeof m.model !== 'string') return;
+  const now: Serving = {
+    model: m.model,
+    variant: typeof m.variant === 'string' ? m.variant : undefined,
+    context: typeof m.context === 'number' ? m.context : undefined,
+  };
+  if (JSON.stringify(now) === JSON.stringify(settings.apiModel)) return;
+  settings = { ...settings, apiModel: now };
+  saveSettings(settings);
+}
 const modelsDir = (): string => settings.modelsDir ?? defaultModelsDir();
 const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData'), 'catalog.json'), {
   home: () => path.join(app.getPath('userData'), 'downloader'),
   engine: () => enginePath(),
   app: () => (app.isPackaged ? process.env.APPIMAGE ?? process.execPath : ''),
-});
-// Provider generation bridge: plain engine generation over the same IPC the
-// renderer uses, serialized one at a time (the engine holds one loaded
-// model). It never sends an `agent` field, so external requests can never
-// turn on LocalMaxxer's tool execution.
-const providerBridge = new EngineChatBridge({
-  send: (m) => engine?.send(m) ?? false,
-  context: () => settings.provider?.context,
-  listDownloaded: async () =>
-    (await downloads.list())
-      .filter((s) => s.status === 'done' && !s.drafter)
-      .map((s) => ({ model: s.model, variant: s.variant, status: s.status, drafter: s.drafter })),
-});
-const providerKeys = new ApiKeyStore(() => path.join(app.getPath('userData'), 'api-keys.json'));
-const providerEnabled = (): boolean => settings.provider?.enabled ?? process.env.LMX_PROVIDER_ENABLED === '1';
-const providerServer = new ProviderServer({
-  // Client-facing ids are engine model ids; only finished, non-drafter downloads list.
-  listModels: async () => (await downloads.list()).filter((s) => s.status === 'done' && !s.drafter).map((s) => s.model),
-  generate: (request, hooks) => providerBridge.generate(request, hooks),
-  cancelGeneration: () => { providerBridge.cancelPending(); },
-  // Bearer-key auth on every /v1 request (keys required — see apiKeys.ts).
-  authorize: (header) => {
-    const m = header ? /^Bearer\s+(.+)$/i.exec(header.trim()) : null;
-    return !!m && !!providerKeys.verify(m[1]);
-  },
-  // Persisted Settings bind/port; LMX_PROVIDER_* env still wins for dev runs.
-  settings: () => {
-    const raw = process.env.LMX_PROVIDER_PORT;
-    const envPort = raw ? Number(raw) : NaN;
-    const port = Number.isInteger(envPort) && envPort >= 0 && envPort <= 65535 ? envPort : settings.provider?.port;
-    const host =
-      process.env.LMX_PROVIDER_HOST || (settings.provider?.bind === 'all' ? '0.0.0.0' : '127.0.0.1');
-    return { host, ...(port !== undefined ? { port } : {}) };
-  },
 });
 
 const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
@@ -515,9 +497,7 @@ function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
-    // Provider generations consume their own tokens/done/error here, so
-    // they never leak into the renderer UI.
-    if (providerBridge.handleEngineMessage(m)) return;
+    if (m && m.type === 'model_state') rememberModel(m);
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
       const w = ttsWait.get(m.id);
       if (m.type === 'tts_done') {
@@ -549,10 +529,12 @@ function startEngine(): void {
     }
     if (m && m.type === 'error' && typeof m.message === 'string' && m.message.startsWith('model-damaged:')) {
       const model = m.message.slice(14);
-      toUI({ ...m, message: 'A model file on your drive is damaged. Checking the files now and repairing the damaged part. Send your message again when that is done.' });
+      const told = { ...m, message: 'A model file on your drive is damaged. Checking the files now and repairing the damaged part. Send your message again when that is done.' };
+      if (!api.engineMessage(told)) toUI(told);
       void downloads.repair(model);
       return;
     }
+    if (m && typeof m === 'object' && api.engineMessage(m)) return;
     toUI(m);
   });
   const logFile = path.join(app.getPath('userData'), 'engine.log');
@@ -570,9 +552,7 @@ function startEngine(): void {
   });
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
-    // An engine death must settle any in-flight provider generation instead
-    // of leaving its HTTP request hanging (generation has no timeout).
-    if (!s.running) providerBridge.failAll(new ProviderHttpError(503, 'server_error', 'engine_not_running', 'The engine stopped during generation.'));
+    if (!s.running) api.engineStopped();
     if (!s.running && pcOverlay.running()) pcOverlay.close();
     toUI({ type: 'engine_status', ...s });
   });
@@ -824,6 +804,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
           const old = engine;
           engine = null;
           old?.removeAllListeners();
+          api.engineStopped();
           old?.stop();
           setTimeout(startEngine, 900);
         }
@@ -831,62 +812,15 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       return { maxSpeed: fullSpeed() };
     });
 
-    // Connectable display host: a bind-all server listens on 0.0.0.0, which
-    // no client can dial — report the first LAN IPv4 instead.
-    const providerDisplayHost = (bind: string): string | undefined => {
-      if (bind !== 'all') return '127.0.0.1';
-      const lan = Object.values(os.networkInterfaces())
-        .flat()
-        .find((i) => i && i.family === 'IPv4' && !i.internal);
-      return lan?.address;
-    };
-    const applyProviderSettings = async (): Promise<{ enabled: boolean; bind: string; port: number; context: number; running: boolean; host?: string; boundPort?: number; error?: string }> => {
-      const bind = settings.provider?.bind === 'all' ? 'all' : 'localhost';
-      const port = settings.provider?.port ?? 11434;
-      const context = settings.provider?.context ?? 32768;
-      await providerServer.stop().catch(() => undefined);
-      if (!providerEnabled()) return { enabled: false, bind, port, context, running: false, host: providerDisplayHost(bind) };
-      try {
-        const addr = await providerServer.start();
-        return { enabled: true, bind, port, context, running: true, host: providerDisplayHost(bind) ?? addr.host, boundPort: addr.port };
-      } catch (err) {
-        return { enabled: true, bind, port, context, running: false, host: providerDisplayHost(bind), error: err instanceof Error ? err.message : String(err) };
-      }
-    };
-    ipcMain.handle('lmx:provider', async (e, patch: unknown) => {
+    ipcMain.handle('lmx:api', async (e, on: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
-      if (patch && typeof patch === 'object') {
-        const p = patch as { enabled?: unknown; bind?: unknown; port?: unknown; context?: unknown };
-        const cur = settings.provider ?? {};
-        if (typeof p.enabled === 'boolean') cur.enabled = p.enabled;
-        if (p.bind === 'localhost' || p.bind === 'all') cur.bind = p.bind;
-        if (typeof p.port === 'number' && Number.isInteger(p.port) && p.port >= 1 && p.port <= 65535) cur.port = p.port;
-        if (typeof p.context === 'number' && Number.isFinite(p.context)) {
-          cur.context = Math.round(Math.min(1048576, Math.max(2048, p.context)));
-        }
-        settings = { ...settings, provider: cur };
+      if (typeof on === 'boolean') {
+        if (on) await startApi();
+        else api.stop();
+        settings = { ...settings, api: api.on };
         saveSettings(settings);
-        return applyProviderSettings();
       }
-      const addr = providerServer.address;
-      const bind = settings.provider?.bind === 'all' ? 'all' : 'localhost';
-      return {
-        enabled: providerEnabled(),
-        bind,
-        port: settings.provider?.port ?? 11434,
-        context: settings.provider?.context ?? 32768,
-        running: providerServer.running,
-        host: providerDisplayHost(bind) ?? addr?.host,
-        ...(addr ? { boundPort: addr.port } : {}),
-      };
-    });
-    ipcMain.handle('lmx:providerKeys', (e, req: unknown) => {
-      if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return null;
-      const { action, label, id } = req as { action?: unknown; label?: unknown; id?: unknown };
-      if (action === 'list') return { keys: providerKeys.list() };
-      if (action === 'create') return { created: providerKeys.create(typeof label === 'string' ? label : '') };
-      if (action === 'revoke') return { revoked: typeof id === 'string' ? providerKeys.revoke(id) : false };
-      return null;
+      return { on: api.on, url: `http://127.0.0.1:${apiPort()}/v1`, error: apiError };
     });
 
     ipcMain.handle('lmx:chooseWorkspace', async (e) => {
@@ -1149,6 +1083,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       const old = engine;
       engine = null;
       old?.removeAllListeners();
+      api.engineStopped();
       old?.stop();
       setTimeout(startEngine, 900);
       return { dir: modelsDir(), error: null };
@@ -1166,9 +1101,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     startEngine();
-    if (providerEnabled()) {
-      void providerServer.start().catch((e) => console.log(`[provider] not started: ${e instanceof Error ? e.message : String(e)}`));
-    }
+    if (settings.api) void startApi();
     createWindow();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
@@ -1204,8 +1137,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
   app.on('before-quit', () => {
     agentBrowser.close();
-    providerBridge.failAll(new ProviderHttpError(503, 'server_error', 'engine_not_running', 'LocalMaxxer is shutting down.'));
-    void providerServer.stop().catch(() => undefined);
+    api.stop();
     engine?.stop();
   });
   app.on('will-quit', () => engine?.killNow());

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="${LMX_REPO:-raksmeykang/LocalMaxxer}"
+REPO="${LMX_REPO:-LocalMaxxer/LocalMaxxer}"
 BASE="${LMX_BASE_URL:-https://github.com/$REPO/releases/latest/download}"
 GLSLANG_VERSION=16.6.0
 NODE_VERSION=26.15.0
