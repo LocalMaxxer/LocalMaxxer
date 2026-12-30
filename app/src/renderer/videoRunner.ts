@@ -1,4 +1,4 @@
-import { PC } from './dom.js';
+const PC = /Mac/i.test(navigator.platform) ? 'Mac' : 'PC';
 import { AudioTrack, VideoTrack, avcLevel, mux, vp9Config } from './mp4.js';
 import { KIT, KIT_ANIMALS, PROBE, takeNotes, wrapText } from './videoKit.js';
 import { mixAudio } from './videoAudio.js';
@@ -434,7 +434,7 @@ async function runRaw(job: Job): Promise<RunResult> {
   if (pick.codec === 'avc' && !avcC) return { ok: false, error: 'The H.264 encoder did not return its configuration.' };
   const track: VideoTrack = { codec: pick.codec, w: W, h: H, fps, config: pick.codec === 'avc' ? (avcC as unknown as Uint8Array) : vp9Config(), samples };
   const blob = mux(track, audio.track);
-  const thumb = await new Promise<Blob | null>((res) => tc.toBlob(res, 'image/jpeg', 0.82));
+  const thumb = await new Promise<Blob | null>((r) => tc.toBlob(r, 'image/jpeg', 0.82));
   window.lmxv.progress(1);
   return { ok: true, mp4: await blob.arrayBuffer(), thumb: thumb ? await thumb.arrayBuffer() : undefined, width: W, height: H, fps, duration: total / fps, frames: total, codec: pick.codec === 'avc' ? 'H.264' : 'VP9', audio: !!audio.track, warnings, ms: Math.round(performance.now() - started) };
 }
