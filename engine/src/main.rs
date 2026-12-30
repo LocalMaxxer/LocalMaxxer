@@ -844,7 +844,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
             Some((i, budget)) => {
                 let t_up = std::time::Instant::now();
                 let ctx = std::env::var("LMX_CTX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(32768);
-                match gmodel::GpuModel::load(std::sync::Arc::clone(&model), i, ctx, budget, std::env::var("LMX_TURBO").is_ok()) {
+                match gmodel::GpuModel::load(std::sync::Arc::clone(&model), i, ctx, budget, std::env::var("LMX_TURBO").is_ok(), true) {
                     Ok(mut g) => {
                         g.start_warm(std::env::var("LMX_WARMWAIT").is_ok());
                         eprintln!("GPU: {} · {:.2} GB in VRAM ({} expert cache slots) uploaded in {:.1}s", g.g.name, g.g.vram_used as f64 / 1e9, g.cached_experts().1, t_up.elapsed().as_secs_f64());
@@ -908,7 +908,7 @@ fn generate_cli(path: &str, msg: &str, max_new: usize, effort: &str) -> Result<(
                         lg.1.push(d);
                         lg.2 += t0.elapsed().as_secs_f64();
                     }
-                    let r = g.forward_batch(gsess, ts, want)?;
+                    let r = g.with_late_retry(gsess, ts.len(), |g, s| g.forward_batch(s, ts, want))?;
                     if g.mtp && ts.len() == 1 {
                         if let Some(lg) = r.as_ref() {
                             let actual = model::argmax(lg);
@@ -1116,7 +1116,7 @@ fn turbo_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &tok
         toks.extend_from_slice(&d[..k]);
         let t1 = std::time::Instant::now();
         let before = sess.clone();
-        let t = g.forward_verify_argmax(sess, &toks)?;
+        let t = g.with_late_retry(sess, toks.len(), |g, s| g.forward_verify_argmax(s, &toks))?;
         g.maintain_n(toks.len(), 3)?;
         let t2 = std::time::Instant::now();
         let mut acc = 0;
@@ -1164,7 +1164,7 @@ fn spec_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &toke
         return Ok((0, 0, 0));
     }
     emit(cur, &mut n);
-    let lg = g.forward_batch(sess, &[cur], true)?.ok_or("no logits")?;
+    let lg = g.with_late_retry(sess, 1, |g, s| g.forward_batch(s, &[cur], true))?.ok_or("no logits")?;
     g.maintain_n(1, 3)?;
     let mut kq = 0usize;
     let mut a = model::argmax(&lg);
@@ -1175,7 +1175,7 @@ fn spec_decode(g: &mut gmodel::GpuModel, sess: &mut gmodel::GSession, tok: &toke
         let d = model::argmax(&g.mtp_draft(Some(kq), a, q)?);
         let t1 = std::time::Instant::now();
         let before = sess.clone();
-        let l = g.forward_verify(sess, &[a, d], false)?;
+        let l = g.with_late_retry(sess, 2, |g, s| g.forward_verify(s, &[a, d], false))?;
         g.maintain_n(2, 3)?;
         let t2 = std::time::Instant::now();
         tm[0] += (t1 - t0).as_secs_f64();

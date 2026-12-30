@@ -498,6 +498,16 @@ impl GpuState {
     }
 
     fn check(&mut self, anchor: u32, guess: &[u32], params: &GenParams, rng: &mut u64) -> Result<(Vec<u32>, u32), String> {
+        match self.check_once(anchor, guess, params, rng) {
+            Err(e) if e == crate::gmodel::LATE => {
+                self.again()?;
+                self.check_once(anchor, guess, params, rng)
+            }
+            r => r,
+        }
+    }
+
+    fn check_once(&mut self, anchor: u32, guess: &[u32], params: &GenParams, rng: &mut u64) -> Result<(Vec<u32>, u32), String> {
         let (s, c) = self.live.as_mut().ok_or("no active session")?;
         let mut toks = Vec::with_capacity(guess.len() + 1);
         toks.push(anchor);
@@ -506,7 +516,9 @@ impl GpuState {
         let lg = match self.model.forward_verify(s, &toks, false) {
             Ok(v) => v,
             Err(e) => {
-                self.live = None;
+                if e != crate::gmodel::LATE {
+                    self.live = None;
+                }
                 return Err(e);
             }
         };
@@ -643,7 +655,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                 loop {
                     let budget = full.saturating_sub(cut);
                     let retry = cut < 3 * step;
-                    match GpuModel::load(Arc::clone(&model), i, context, budget, tdir.is_some()) {
+                    match GpuModel::load(Arc::clone(&model), i, context, budget, tdir.is_some(), false) {
                         Ok(mut g) => {
                             ipc::log("info", format!("GPU: {:.2} GB in VRAM, {} expert cache slots, budget {:.2} GB, context {context}", g.g.vram_used as f64 / 1e9, g.cached_experts().1, budget as f64 / 1e9));
                             if let Some(dir) = &tdir {

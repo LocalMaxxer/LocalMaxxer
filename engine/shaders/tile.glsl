@@ -1,42 +1,81 @@
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer WQ4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+uint q4hb(uvec4 h, uint b) {
+    uint w = b < 4u ? h.y : (b < 8u ? h.z : h.w);
+    return (w >> (8u * (b & 3u))) & 0xFFu;
+}
 
 float s8(uint w, uint e) {
     return float(int(w << (24u - 8u * e)) >> 24);
 }
 
-uint q4k_byte(U32 w, uint base, uint b) {
-    return (w.v[base + b / 4u] >> (8u * (b % 4u))) & 0xFFu;
+// Q4_K and Q5_K block header: word 0 holds d and dmin as halves, words 1..3 hold
+// the 12 packed scale and min bytes. h is a uvec4 copy of those four words.
+uvec4 q4k_head(U32 w, uint base) {
+    return uvec4(w.v[base], w.v[base + 1u], w.v[base + 2u], w.v[base + 3u]);
 }
 
-float q4k_sub(U32 w, uint row, uint cols, uint j, F32 x, uint xoff) {
-    uint sb = j >> 3;
-    uint s = j & 7u;
-    uint base = row * ((cols >> 8) * 36u) + sb * 36u;
-    vec2 dm = unpackHalf2x16(w.v[base]);
+// Scale and min of sub-block s (0..7) as d * scale and dmin * min.
+void q4k_dm(uvec4 h, uint s, out float d, out float m) {
+    vec2 dm = unpackHalf2x16(h.x);
     uint scv;
     uint mn;
     if (s < 4u) {
-        scv = q4k_byte(w, base + 1u, s) & 63u;
-        mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
+        scv = q4hb(h, s) & 63u;
+        mn = q4hb(h, s + 4u) & 63u;
     } else {
-        scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
-        mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
+        scv = (q4hb(h, s + 4u) & 0xFu) | ((q4hb(h, s - 4u) >> 6u) << 4u);
+        mn = (q4hb(h, s + 4u) >> 4u) | ((q4hb(h, s) >> 6u) << 4u);
     }
-    uint qb = base + 4u + 8u * (s >> 1);
-    uint shift = 4u * (s & 1u);
-    uint xb = xoff + j * 32u;
+    d = dm.x * float(scv);
+    m = dm.y * float(mn);
+}
+
+// Four 4-bit Q4_K values from one word, already shifted for the sub-block half.
+vec4 q4k_4(uint q, float d, float m) {
+    return vec4(
+        d * float(q & 0xFu) - m,
+        d * float((q >> 8u) & 0xFu) - m,
+        d * float((q >> 16u) & 0xFu) - m,
+        d * float((q >> 24u) & 0xFu) - m);
+}
+
+// Dot product of one Q4_K sub-block (8 words from qb, already shifted) with 32 values.
+float q4k_dot8(U32 w, uint qb, uint shift, float d, float m, float xr[32]) {
     float sum = 0.0;
     float xs = 0.0;
     for (uint k = 0u; k < 8u; k++) {
         uint q = w.v[qb + k] >> shift;
         for (uint e = 0u; e < 4u; e++) {
-            float xv = x.v[xb + 4u * k + e];
+            float xv = xr[4u * k + e];
             sum += float((q >> (8u * e)) & 0xFu) * xv;
             xs += xv;
         }
     }
-    return dm.x * float(scv) * sum - dm.y * float(mn) * xs;
+    return d * sum - m * xs;
+}
+
+// 16 Q4_K values from the 4 words at qb (qb must be a multiple of 4 words).
+void q4k_16(WQ4 w4, uint qb, uint shift, float d, float m, out float v[16]) {
+    uvec4 qv = w4.v[qb >> 2];
+    for (uint k = 0u; k < 4u; k++) {
+        vec4 f = q4k_4(qv[k] >> shift, d, m);
+        v[4u * k] = f.x; v[4u * k + 1u] = f.y; v[4u * k + 2u] = f.z; v[4u * k + 3u] = f.w;
+    }
+}
+
+float q4k_sub(U32 w, uint row, uint cols, uint j, F32 x, uint xoff) {
+    uint s = j & 7u;
+    uint base = row * ((cols >> 8) * 36u) + (j >> 3) * 36u;
+    float d;
+    float m;
+    q4k_dm(q4k_head(w, base), s, d, m);
+    float xr[32];
+    uint xb = xoff + j * 32u;
+    for (uint e = 0u; e < 32u; e++) xr[e] = x.v[xb + e];
+    return q4k_dot8(w, base + 4u + 8u * (s >> 1), 4u * (s & 1u), d, m, xr);
 }
 
 void dec8_q4k(U32 w, uint cols, uint row, uint k0, uint part, out float v[8]);
@@ -96,32 +135,18 @@ void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out
 }
 
 void dec8_q4k(U32 w, uint cols, uint row, uint k0, uint part, out float v[8]) {
-    {
-        uint j = k0 >> 5;
-        uint sb = j >> 3;
-        uint s = j & 7u;
-        uint base = row * ((cols >> 8) * 36u) + sb * 36u;
-        vec2 dm = unpackHalf2x16(w.v[base]);
-        uint scv;
-        uint mn;
-        if (s < 4u) {
-            scv = q4k_byte(w, base + 1u, s) & 63u;
-            mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
-        } else {
-            scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
-            mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
-        }
-        float d = dm.x * float(scv);
-        float m = dm.y * float(mn);
-        uint qb = base + 4u + 8u * (s >> 1) + part * 2u;
-        uint shift = 4u * (s & 1u);
-        uint a = w.v[qb] >> shift;
-        uint b = w.v[qb + 1u] >> shift;
-        for (uint e = 0u; e < 4u; e++) {
-            v[e] = d * float((a >> (8u * e)) & 0xFu) - m;
-            v[e + 4u] = d * float((b >> (8u * e)) & 0xFu) - m;
-        }
-    }
+    uint j = k0 >> 5;
+    uint s = j & 7u;
+    uint base = row * ((cols >> 8) * 36u) + (j >> 3) * 36u;
+    float d;
+    float m;
+    q4k_dm(q4k_head(w, base), s, d, m);
+    uint qb = base + 4u + 8u * (s >> 1) + part * 2u;
+    uint shift = 4u * (s & 1u);
+    vec4 a = q4k_4(w.v[qb] >> shift, d, m);
+    vec4 b = q4k_4(w.v[qb + 1u] >> shift, d, m);
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+    v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
 }
 
 const uint G2XS = 512u;
@@ -181,18 +206,7 @@ void kq8(uint kind, U32 w, uint row, uint cols, uint j, uint part, out float sc,
     uint s = j & 7u;
     if (kind == 11u) {
         uint base = row * ((cols >> 8) * 44u) + (j >> 3) * 44u;
-        vec2 dm = unpackHalf2x16(w.v[base]);
-        uint a;
-        uint m;
-        if (s < 4u) {
-            a = q4k_byte(w, base + 1u, s) & 63u;
-            m = q4k_byte(w, base + 1u, s + 4u) & 63u;
-        } else {
-            a = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
-            m = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
-        }
-        sc = dm.x * float(a);
-        mn = dm.y * float(m);
+        q4k_dm(q4k_head(w, base), s, sc, mn);
         uint qb = base + 12u + 8u * (s >> 1) + part * 2u;
         uint sh = 4u * (s & 1u);
         q0 = (w.v[qb] >> sh) & 0x0F0F0F0Fu;
@@ -418,6 +432,48 @@ void dec8x(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
     uint j = k0 >> 5;
     uint blk = row * ((cols >> 8) * bsz) + (j >> 3) * bsz;
     iq8(kind, w, grid, blk, j & 7u, part, v);
+}
+
+void dec16x(U32 w, U32 grid, uint kind, uint cols, uint row, uint j, uint hf, out float v[16]) {
+    if (kind == 3u) {
+        uint s = j & 7u;
+        uint base = row * ((cols >> 8) * 36u) + (j >> 3) * 36u;
+        WQ4 w4 = WQ4(w);
+        float d;
+        float m;
+        q4k_dm(w4.v[base >> 2], s, d, m);
+        q4k_16(w4, base + 4u + 8u * (s >> 1) + hf * 4u, 4u * (s & 1u), d, m, v);
+    } else {
+        float t0[8];
+        dec8x(w, grid, kind, cols, row, j * 32u, hf * 2u, t0);
+        for (uint e = 0u; e < 8u; e++) v[e] = t0[e];
+        dec8x(w, grid, kind, cols, row, j * 32u, hf * 2u + 1u, t0);
+        for (uint e = 0u; e < 8u; e++) v[8u + e] = t0[e];
+    }
+}
+
+void dec32x(U32 w, U32 grid, uint kind, uint cols, uint row, uint j, out float v[32]) {
+    if (kind == 3u) {
+        uint s = j & 7u;
+        uint base = row * ((cols >> 8) * 36u) + (j >> 3) * 36u;
+        WQ4 w4 = WQ4(w);
+        float d;
+        float m;
+        q4k_dm(w4.v[base >> 2], s, d, m);
+        uint qb = base + 4u + 8u * (s >> 1);
+        uint shift = 4u * (s & 1u);
+        float t[16];
+        q4k_16(w4, qb, shift, d, m, t);
+        for (uint e = 0u; e < 16u; e++) v[e] = t[e];
+        q4k_16(w4, qb + 4u, shift, d, m, t);
+        for (uint e = 0u; e < 16u; e++) v[16u + e] = t[e];
+    } else {
+        for (uint part = 0u; part < 4u; part++) {
+            float t[8];
+            dec8x(w, grid, kind, cols, row, j * 32u, part, t);
+            for (uint e = 0u; e < 8u; e++) v[part * 8u + e] = t[e];
+        }
+    }
 }
 
 float dot8s(uint lo, uint hi, uint s, F32 x, uint xo) {

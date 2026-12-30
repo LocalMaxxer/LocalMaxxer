@@ -5,12 +5,17 @@
 
 layout(local_size_x = 256) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32W { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer O32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer W4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer O4 { vec4 v[]; };
 
 layout(push_constant) uniform P {
     F32 x;
-    F32 w;
-    F32 y;
+    F32W w;
+    O32 y;
     uint group;
     uint wlen;
     float eps;
@@ -31,6 +36,25 @@ float wg_sum(float v) {
 
 void main() {
     uint base = gl_WorkGroupID.x * p.group;
+    if ((p.group & 3u) == 0u && (p.wlen & 3u) == 0u && (base & 3u) == 0u && p.group >= 4u) {
+        F4 x4 = F4(p.x);
+        W4 w4 = W4(p.w);
+        O4 y4 = O4(p.y);
+        uint g4 = p.group >> 2;
+        uint wl4 = p.wlen >> 2;
+        uint b4 = base >> 2;
+        float ss = 0.0;
+        for (uint i = gl_LocalInvocationID.x; i < g4; i += 256) {
+            vec4 v = x4.v[b4 + i];
+            ss += dot(v, v);
+        }
+        float r = inversesqrt(wg_sum(ss) / float(p.group) + p.eps);
+        for (uint i = gl_LocalInvocationID.x; i < g4; i += 256) {
+            uint idx = b4 + i;
+            y4.v[idx] = x4.v[idx] * (r * w4.v[idx % wl4]);
+        }
+        return;
+    }
     float ss = 0.0;
     for (uint i = gl_LocalInvocationID.x; i < p.group; i += 256) {
         float v = p.x.v[base + i];

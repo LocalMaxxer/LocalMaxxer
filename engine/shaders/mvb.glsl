@@ -136,7 +136,12 @@ void main() {
     [[unroll]] for (uint r = 0u; r < R; r++) {
         [[unroll]] for (uint t = 0u; t < NT; t++) a[r][t] = 0.0;
     }
-    for (uint c0 = c_begin; c0 < c_end; c0 += CH) {
+    uint nch = (c_end - c_begin + CH - 1u) / CH;
+    uint rot = nch > 1u ? (gl_WorkGroupID.x + gl_WorkGroupID.y * 3u) % nch : 0u;
+    for (uint k = 0u; k < nch; k++) {
+        uint idx = k + rot;
+        if (idx >= nch) idx -= nch;
+        uint c0 = c_begin + idx * CH;
         uint cw = min(CH, c_end - c0);
         barrier();
         for (uint i = tid; i < NT * (CH / 4u); i += 256u) {

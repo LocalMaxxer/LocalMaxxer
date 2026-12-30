@@ -90,7 +90,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let h = model.cfg.hidden;
     let probe = hw::probe();
     let (gi, budget) = probe.primary_gpu().filter(|g| g.discrete).map(|g| (g.index, g.usable_vram_bytes())).ok_or("no discrete GPU")?;
-    let mut g = gmodel::GpuModel::load(Arc::clone(&model), gi, max_len + 64, budget, false)?;
+    let mut g = gmodel::GpuModel::load(Arc::clone(&model), gi, max_len + 64, budget, false, true)?;
     g.enable_taps(&TAPS)?;
     g.datagen_mode(true);
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
@@ -140,7 +140,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let mut taps = Vec::with_capacity(n * TAPS.len() * h);
         let mut tc = Instant::now();
         for ch in ids.chunks(g.prefill_chunk()) {
-            let r = g.forward_batch(&mut sess, ch, true)?.ok_or("no output")?;
+            let r = g.with_late_retry(&mut sess, ch.len(), |g, s| g.forward_batch(s, ch, true))?.ok_or("no output")?;
             am.extend(r.iter().map(|v| *v as u32));
             taps.extend(g.read_taps(ch.len())?);
             g.maintain_n(ch.len(), 4 * ch.len())?;

@@ -53,6 +53,7 @@ pub struct Gpu {
     sync_all: bool,
     pub coherent_amd: bool,
     pub dot8: bool,
+    pub sg: u32,
     prof: Option<Prof>,
     pub mm_part: u64,
     pub mvi_q: u64,
@@ -166,8 +167,16 @@ impl Gpu {
             unsafe { inst.get_physical_device_features2(pd, &mut qf) };
             let _ = qf;
             let new = props.api_version >= vk::make_api_version(0, 1, 3, 0);
+            let mut accel = false;
+            if new {
+                let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p13);
+                unsafe { inst.get_physical_device_properties2(pd, &mut p2) };
+                accel = p13.integer_dot_product4x8_bit_packed_signed_accelerated == vk::TRUE
+                    || p13.integer_dot_product8_bit_signed_accelerated == vk::TRUE;
+            }
             (
-                new && q13.shader_integer_dot_product == vk::TRUE && !cfg!(target_os = "macos") && std::env::var("LMX_NODOT8").is_err(),
+                new && accel && q13.shader_integer_dot_product == vk::TRUE && !cfg!(target_os = "macos") && std::env::var("LMX_NODOT8").is_err(),
                 new && q13.subgroup_size_control == vk::TRUE && q13.compute_full_subgroups == vk::TRUE,
                 q12.subgroup_broadcast_dynamic_id == vk::TRUE,
             )
@@ -243,7 +252,17 @@ impl Gpu {
         let share = std::iter::once(qfam).chain(tfam).collect();
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, wave, porter, relay, share, _vkc: vkc };
+        let sg = {
+            if props.api_version >= vk::make_api_version(0, 1, 1, 0) {
+                let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+                let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+                unsafe { inst.get_physical_device_properties2(pd, &mut p2) };
+                p11.subgroup_size
+            } else {
+                64
+            }
+        };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, sg, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, wave, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
@@ -296,6 +315,8 @@ impl Gpu {
             ("mvs_q4k", MVS_Q4K),
             ("mvn4", MVN4),
             ("mvb_q8", MVB_Q8),
+            ("q8c", Q8C),
+            ("q8c16", Q8C16),
             ("t_gemm", T_GEMM),
             ("t_rms", T_RMS),
             ("t_colsum", T_COLSUM),
@@ -334,6 +355,10 @@ impl Gpu {
                 continue;
             }
             g.add_pipeline(n, spv)?;
+        }
+        {
+            let p = g.pipeline("moe1_dnx2", MOE1_DNX, &[(0, 2)], false)?;
+            g.pipes.insert("moe1_dnx2", p);
         }
         if g.dot8 && g.add_pipeline("moe_q8", MOE_Q8).is_err() {
             g.dot8 = false;
@@ -1225,6 +1250,50 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
     true
 }
 
+fn q8_plan(rows: usize, cols: usize, wg_rows: usize) -> (usize, usize) {
+    let chunks = cols / 256;
+    let wg_rows = wg_rows.max(1);
+    let want = if chunks > 1 && wg_rows < MM_TARGET_WG {
+        let w = MM_TARGET_WG.div_ceil(wg_rows).min(chunks);
+        if w == 2 && wg_rows >= 48 { 1 } else { w }
+    } else {
+        1
+    };
+    let cap = (MM_PART as usize / 4) / (8 * rows.max(1));
+    let splits = want.min(chunks).min(cap).max(1);
+    let split_cols = chunks.div_ceil(splits) * 256;
+    let splits = chunks.div_ceil(chunks.div_ceil(splits));
+    (splits, split_cols)
+}
+
+fn mm_q8var(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize, pipe: &'static str, wg_rows: usize) -> bool {
+    if w.kind != "mv_q8" || n == 0 || n > 8 || w.cols % 256 != 0 || x_stride % 4 != 0 || x_stride < w.cols || x % 16 != 0 || w.qs % 16 != 0 {
+        return false;
+    }
+    let wg_rows = wg_rows.max(1);
+    let (splits, split_cols) = q8_plan(w.rows, w.cols, wg_rows);
+    let p = Push::new()
+        .addr(w.qs)
+        .addr(w.sc)
+        .addr(x)
+        .addr(if splits > 1 { g.mm_part } else { y })
+        .u32(w.cols as u32)
+        .u32(w.rows as u32)
+        .u32(n as u32)
+        .u32(x_stride as u32)
+        .u32(w.rows as u32)
+        .u32(split_cols as u32)
+        .u32((8 * w.rows) as u32);
+    g.tag_shape(pipe, w.rows, w.cols);
+    g.dispatch2(pipe, &p, wg_rows as u32, splits as u32);
+    if splits > 1 {
+        g.barrier();
+        let p = Push::new().addr(g.mm_part).addr(y).u32((n * w.rows) as u32).u32(splits as u32).u32((8 * w.rows) as u32);
+        g.dispatch("mred", &p, (n * w.rows).div_ceil(256) as u32);
+    }
+    true
+}
+
 pub fn mm_tiled(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize, y_stride: usize, accumulate: bool) {
     let push = Push::new()
         .addr(w.qs)
@@ -1273,6 +1342,19 @@ pub fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: usize)
     static OLDN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     static OLDB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let kid = kind_id(w.kind);
+    if kid == 0 && n >= 2 && n <= 8 && !g.dot8 && w.cols % 256 == 0 && x_stride % 4 == 0 && x_stride >= w.cols && g.sg >= 8 && g.sg % 8 == 0 {
+        let g32 = w.rows.div_ceil(32) * q8_plan(w.rows, w.cols, w.rows.div_ceil(32)).0;
+        if g32 < 160 && g.sg >= 16 && g.sg % 16 == 0 {
+            let r16 = w.rows.div_ceil(16);
+            let g16 = r16 * q8_plan(w.rows, w.cols, r16).0;
+            if g16 > g32 && g16 <= 230 && mm_q8var(g, w, x, y, n, x_stride, "q8c16", r16) {
+                return;
+            }
+        }
+        if mm_q8var(g, w, x, y, n, x_stride, "q8c", w.rows.div_ceil(32)) {
+            return;
+        }
+    }
     if kid == 0 && mm_int8(g, w, x, y, n, x_stride) {
         return;
     }

@@ -33,32 +33,14 @@ shared float hs[8u * CH];
 shared float red[256];
 
 float q4k_sub_hs(U32 w, uint row, uint cols, uint j, uint hb) {
-    uint sb = j >> 3;
     uint s = j & 7u;
-    uint base = row * ((cols >> 8) * 36u) + sb * 36u;
-    vec2 dm = unpackHalf2x16(w.v[base]);
-    uint scv;
-    uint mn;
-    if (s < 4u) {
-        scv = q4k_byte(w, base + 1u, s) & 63u;
-        mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
-    } else {
-        scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
-        mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
-    }
-    uint qb = base + 4u + 8u * (s >> 1);
-    uint shift = 4u * (s & 1u);
-    float sum = 0.0;
-    float xs = 0.0;
-    for (uint k = 0u; k < 8u; k++) {
-        uint q = w.v[qb + k] >> shift;
-        for (uint e = 0u; e < 4u; e++) {
-            float xv = hs[hb + 4u * k + e];
-            sum += float((q >> (8u * e)) & 0xFu) * xv;
-            xs += xv;
-        }
-    }
-    return dm.x * float(scv) * sum - dm.y * float(mn) * xs;
+    uint base = row * ((cols >> 8) * 36u) + (j >> 3) * 36u;
+    float d;
+    float m;
+    q4k_dm(q4k_head(w, base), s, d, m);
+    float xr[32];
+    for (uint e = 0u; e < 32u; e++) xr[e] = hs[hb + e];
+    return q4k_dot8(w, base + 4u + 8u * (s >> 1), 4u * (s & 1u), d, m, xr);
 }
 void main() {
     uint tid = gl_LocalInvocationID.x;
