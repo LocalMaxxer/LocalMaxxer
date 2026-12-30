@@ -1716,7 +1716,32 @@ fn risky_item(i: &Item) -> Option<&'static str> {
     risky_name(&i.name)
 }
 
+const CTRL: &[&str] = &["ctrl", "control", "cmd", "command"];
+
+fn closes(keys: &str) -> bool {
+    keys.split(',').any(|g| {
+        let has = |w: &[&str]| g.split('+').any(|k| w.contains(&k));
+        has(&["f4"]) && (has(&["alt"]) || has(CTRL)) || has(&["w", "q"]) && has(CTRL)
+    })
+}
+
+/// Whether one key press puts text into the focused field.
+fn writes(group: &str) -> bool {
+    let has = |w: &[&str]| group.split('+').any(|k| w.contains(&k));
+    let held = has(CTRL) || has(&["alt", "option", "opt", "win", "windows", "super", "meta"]);
+    has(&["insert"]) || held && has(&["v"]) || !held && group.split('+').any(|k| k.chars().count() == 1 || matches!(k, "space" | "plus" | "minus"))
+}
+
+/// Whether text typed now would land in a password field. Tab and Enter can move on to one that is not focused yet.
+fn into_password(text: &str) -> bool {
+    let moves = text.contains(['\t', '\n']);
+    imp::observe().map(|v| v.items.iter().any(|i| i.password && (i.focused || moves))).unwrap_or_else(|_| focused().is_some_and(|i| i.password))
+}
+
 fn risky_keys(keys: &str) -> Option<String> {
+    if closes(keys) {
+        return Some("It closes a window or tab.".into());
+    }
     let has = |w: &[&str]| keys.split(['+', ',']).any(|p| w.contains(&p));
     let deletes = has(&["delete", "del"]) || cfg!(target_os = "macos") && keys.contains("cmd+") && has(&["backspace"]);
     if deletes && keys.contains("shift+") {
@@ -1737,19 +1762,31 @@ fn risky_keys(keys: &str) -> Option<String> {
 /// Nothing the model says counts as approval; only `act` with this exact text goes ahead.
 pub fn risk(c: &ToolCall) -> Option<String> {
     let action = arg(c, "action").unwrap_or("look").trim().to_lowercase();
-    if !matches!(action.as_str(), "click" | "double_click" | "right_click" | "type" | "key" | "keys" | "hotkey" | "open") {
+    if !matches!(action.as_str(), "click" | "double_click" | "right_click" | "type" | "key" | "keys" | "hotkey" | "open" | "drag" | "close") {
         return None;
     }
     if action == "open" {
         let what = arg(c, "app").or(arg(c, "text")).unwrap_or("").trim().to_string();
-        if what.is_empty() || site_of(&what).is_some() {
+        if what.is_empty() {
             return None;
         }
+        if let Some(url) = site_of(&what) {
+            return Some(format!("Open {url} in your browser"));
+        }
         let shortcut = || cfg!(windows).then(|| resolve_app(&what)).filter(|t| *t != what && t.to_lowercase().ends_with(".lnk") && risky_shortcut(t));
-        return (risky_open(&what) || shortcut().is_some()).then(|| format!("Open {what}\nIt can run commands or change the system."));
+        let why = if risky_open(&what) || shortcut().is_some() { "\nIt can run commands or change the system." } else { "" };
+        return Some(format!("Open {what}{why}"));
     }
     imp::real_foreground();
     let window = front().1;
+    if action == "close" {
+        let named = arg(c, "window").or(arg(c, "app")).or(arg(c, "text")).unwrap_or("").trim();
+        return Some(format!("Close \"{}\"", if named.is_empty() { &window } else { named }));
+    }
+    if action == "drag" {
+        let end = |id, x, y| target(c, id, x, y).ok().map(|((x, y), it)| it.or_else(|| at_point(x, y)).filter(|i| !i.name.trim().is_empty()).map(|i| format!("\"{}\"", i.name)).unwrap_or_else(|| format!("{x},{y}")));
+        return Some(format!("Drag {} to {} in \"{window}\"", end("id", "x", "y")?, end("to_id", "to_x", "to_y")?));
+    }
     let terminal = in_terminal();
     let spot = || target(c, "id", "x", "y").ok().and_then(|((x, y), it)| it.or_else(|| at_point(x, y)));
     match action.as_str() {
@@ -1766,7 +1803,7 @@ pub fn risk(c: &ToolCall) -> Option<String> {
         "key" | "keys" | "hotkey" => {
             let steps = key_steps(arg(c, "keys").or(arg(c, "text")).unwrap_or("")).ok()?;
             let keys = imp::adapt_keys(&steps.iter().map(|g| g.join("+")).collect::<Vec<_>>().join(",")).to_lowercase().replace(' ', "");
-            if matches!(keys.as_str(), "alt+f4" | "cmd+q" | "esc" | "escape") {
+            if matches!(keys.as_str(), "esc" | "escape") {
                 return None;
             }
             if terminal {
@@ -1792,6 +1829,10 @@ pub fn hold() -> (isize, String) {
 
 /// Asking brings LocalMaxxer to the front, so put the old window back and check that the target is still there.
 pub fn back(held: &(isize, String), c: &ToolCall) -> Result<(), String> {
+    let action = arg(c, "action").unwrap_or("").trim().to_lowercase();
+    if action == "open" {
+        return Ok(());
+    }
     let same = |now: &(isize, String)| if cfg!(windows) { now.0 == held.0 } else { now.1 == held.1 };
     let t0 = Instant::now();
     while !same(&front()) {
@@ -1808,7 +1849,7 @@ pub fn back(held: &(isize, String), c: &ToolCall) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(200));
     }
     std::thread::sleep(Duration::from_millis(250));
-    if matches!(arg(c, "action").unwrap_or("").trim().to_lowercase().as_str(), "open" | "key" | "keys" | "hotkey") {
+    if matches!(action.as_str(), "key" | "keys" | "hotkey") {
         return Ok(());
     }
     let Ok(((x, y), it)) = target(c, "id", "x", "y") else { return Ok(()) };
@@ -1873,6 +1914,9 @@ pub fn act(c: &ToolCall, approved: Option<&str>) -> Result<String, String> {
                 }
             }
             if !placed {
+                if (num(c, "id").is_none() || text.contains(['\t', '\n'])) && into_password(text) {
+                    return Err("that would type into a password field; the user types passwords themselves. Give the id of the field you mean, and fill one field at a time".into());
+                }
                 #[cfg(target_os = "linux")]
                 imp::input_ready("text")?;
                 imp::type_text(text);
@@ -1915,6 +1959,9 @@ pub fn act(c: &ToolCall, approved: Option<&str>) -> Result<String, String> {
                     if risky_keys(&group.to_lowercase()).is_some() {
                         return Err(format!("stopped before {group}: the keys before it moved to something it could delete, send or change. Send {group} on its own, so the user can allow it"));
                     }
+                }
+                if writes(&group.to_lowercase()) && into_password("") {
+                    return Err("that is a password field; the user types passwords themselves".into());
                 }
                 imp::chord(&vks);
             }
@@ -2117,7 +2164,19 @@ mod tests {
         assert!(risk(&call(&[("action", "click"), ("id", "2")])).is_none());
         assert!(risk(&call(&[("action", "open"), ("app", "no-such-file.bat")])).is_some());
         assert!(risk(&call(&[("action", "open"), ("app", "cmd.exe.")])).is_some());
-        assert!(risk(&call(&[("action", "open"), ("app", "example.com")])).is_none());
+        assert!(risk(&call(&[("action", "open"), ("app", "example.com")])).unwrap().contains("https://example.com"));
+        assert_eq!(risk(&call(&[("action", "open"), ("app", "no-such-app")])).unwrap(), "Open no-such-app");
+        assert!(risk(&call(&[("action", "close"), ("window", "Notes")])).unwrap().contains("Notes"));
+        assert!(risk(&call(&[("action", "drag"), ("id", "1"), ("to_id", "2")])).unwrap().starts_with("Drag \"Delete\" to \"Cancel\""));
+        assert!(risk(&call(&[("action", "scroll"), ("amount", "3")])).is_none());
+        for keys in ["alt+f4", "ctrl+w", "tab,ctrl+shift+w"] {
+            assert!(risky_keys(keys).unwrap().contains("closes"), "{keys}");
+        }
+        assert!(!closes("w,ctrl+s"));
+        for keys in ["a", "shift+a", "space", "ctrl+v", "shift+insert"] {
+            assert!(writes(keys), "{keys}");
+        }
+        assert!(!["tab", "enter", "ctrl+a", "shift+tab", "f4"].iter().any(|k| writes(k)));
         assert!(act(&delete, None).unwrap_err().contains("approval"), "the model cannot confirm for the user");
         assert!(act(&delete, Some("something else")).is_err(), "an approval only covers what the user saw");
     }
