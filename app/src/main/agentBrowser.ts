@@ -1,8 +1,9 @@
-import { BaseWindow, BrowserWindow, Rectangle, WebContentsView, clipboard, session } from 'electron';
+import { BaseWindow, BrowserWindow, Rectangle, WebContentsView, app, clipboard, session } from 'electron';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as fs from 'fs';
 import * as path from 'path';
 import { FarPage, farTargets } from './farPage';
+import { reachesLocal } from './localNet';
 import { DESIGN, aboutLooks } from './design';
 
 const SEARCH = {
@@ -265,15 +266,6 @@ function hostName(url: string): string {
   }
 }
 
-function blockedHost(url: string): boolean {
-  try {
-    const h = new URL(url).hostname;
-    return /^(10\.|192\.168\.|169\.254\.|0\.)/.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
-  } catch {
-    return true;
-  }
-}
-
 export function onThisPc(url: string): boolean {
   try {
     const u = new URL(url);
@@ -318,7 +310,10 @@ export class AgentBrowser {
   private onState: (s: BrowserState) => void;
   private sesReady = false;
   private downloadDir = '';
-  private lastDownload: { resolve: (p: string | null) => void } | null = null;
+  private lastDownload: { url: string; resolve: (p: string | null) => void } | null = null;
+  private pageDownload = false;
+  /** Addresses the user typed or the AI opened. Everything else a page asks for must not be a local device. */
+  private asked = new Set<string>();
   private from = 0;
   private failed = '';
   private status = 0;
@@ -338,23 +333,40 @@ export class AgentBrowser {
     s.setPermissionCheckHandler(() => false);
     s.on('will-download', (e, item) => {
       const want = this.lastDownload;
-      if (!this.downloadDir) {
-        e.preventDefault();
+      const name = item.getFilename().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'download';
+      if (!want || item.getURLChain()[0] !== want.url) {
+        // The page started this one, so the user decides in a save dialog. One at a time, so a page cannot flood the screen.
+        if (this.pageDownload) {
+          e.preventDefault();
+          return;
+        }
+        this.pageDownload = true;
+        item.setSaveDialogOptions({ title: 'A web page wants to save a file', defaultPath: path.join(app.getPath('downloads'), name) });
+        item.once('done', () => (this.pageDownload = false));
         return;
       }
       fs.mkdirSync(this.downloadDir, { recursive: true });
-      let name = item.getFilename().replace(/[<>:"/\\|?*\x00-\x1f]/g, '_') || 'download';
       let target = path.join(this.downloadDir, name);
       for (let i = 1; fs.existsSync(target); i++) target = path.join(this.downloadDir, `${path.parse(name).name} (${i})${path.parse(name).ext}`);
       item.setSavePath(target);
       item.once('done', (_ev, state) => {
-        if (want) {
-          this.lastDownload = null;
-          want.resolve(state === 'completed' ? target : null);
-        }
+        this.lastDownload = null;
+        want.resolve(state === 'completed' ? target : null);
       });
     });
+    // Links, redirects and page scripts must not reach local devices either. Pages of this PC may use this PC, so an own project keeps working.
+    s.webRequest.onBeforeRequest((d, cb) => {
+      const from = d.resourceType === 'mainFrame' ? '' : ((d.resourceType === 'subFrame' ? d.frame?.parent : d.frame)?.url ?? '');
+      const own = onThisPc(from);
+      const near = !from || own || (URL.canParse(from) && this.asked.has(new URL(from).host));
+      if (!/^(https?|wss?):/i.test(d.url) || (own && onThisPc(d.url)) || (near && this.asked.has(new URL(d.url).host))) cb({});
+      else void this.local(d.url).then((cancel) => cb({ cancel }));
+    });
     return s;
+  }
+
+  private local(url: string): Promise<boolean> {
+    return reachesLocal(url, async (host) => (await this.ses().resolveHost(host)).endpoints.map((x) => x.address));
   }
 
   state(): BrowserState {
@@ -414,6 +426,7 @@ export class AgentBrowser {
     wc.setWebRTCIPHandlingPolicy('disable_non_proxied_udp');
     wc.setWindowOpenHandler(({ url }) => {
       if (/^https?:/.test(url)) {
+        if (onThisPc(url) && onThisPc(wc.getURL())) this.asked.add(new URL(url).host);
         const t = this.newTab();
         void t.view.webContents.loadURL(url);
         this.switchTo(this.tabs.length - 1);
@@ -422,6 +435,9 @@ export class AgentBrowser {
     });
     for (const ev of ['did-start-loading', 'did-stop-loading', 'page-title-updated', 'did-navigate', 'did-navigate-in-page'] as const) wc.on(ev as 'did-stop-loading', () => this.emit());
     const tab: Tab = { view, parent: null, cdp: false, notes: [] };
+    wc.on('will-navigate', (e) => {
+      if (onThisPc(e.url) && onThisPc(wc.getURL())) this.asked.add(new URL(e.url).host);
+    });
     wc.on('did-navigate', (_e, _url, code) => {
       this.status = code;
     });
@@ -490,6 +506,7 @@ export class AgentBrowser {
       if (file && fs.existsSync(file)) url = pathToFileURL(file).toString();
       else if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url)) url = `http://${url}`;
       else if (!/^https?:\/\//i.test(url)) url = /^[^\s/]+\.[^\s/]{2,}(\/.*)?$/.test(url) ? `https://${url}` : `https://duckduckgo.com/?q=${encodeURIComponent(url)}`;
+      if (/^https?:/i.test(url) && URL.canParse(url)) this.asked.add(new URL(url).host);
       void this.cur().view.webContents.loadURL(url).catch(() => undefined);
     } else if (action === 'newtab') {
       this.newTab();
@@ -741,7 +758,8 @@ export class AgentBrowser {
           url = pathToFileURL(file).toString();
         } else {
           if (url && !/^https?:\/\//i.test(url)) url = `${/^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url) ? 'http' : 'https'}://${url}`;
-          if (blockedHost(url)) return { ok: false, text: 'That address is not allowed. Web pages, files on this PC and servers on localhost work, other devices in the local network do not.', title: 'Blocked address' };
+          if (!onThisPc(url) && (await this.local(url))) return { ok: false, text: 'That address is not allowed. Web pages, files on this PC and servers on localhost work, other devices in the local network do not.', title: 'Blocked address' };
+          if (onThisPc(url)) this.asked.add(new URL(url).host);
         }
         const inside = file ? null : await this.reach(url);
         if (inside) return { ...inside, text: inside.text + (await this.looks(focus)) };
@@ -869,11 +887,13 @@ export class AgentBrowser {
       }
       if (action === 'download') {
         if (!ctx.workspace) return { ok: false, text: 'No working folder to save into.', title: 'Download failed' };
-        const done = new Promise<string | null>((resolve) => (this.lastDownload = { resolve }));
         let url = String(args.url ?? '').trim();
         if (!url && Number.isFinite(ref)) url = (await this.js<string | null>(`(() => { const el = document.querySelector('[data-lmx-ref="${ref}"]'); return el ? (el.href || el.src || null) : null; })()`)) ?? '';
         if (!url) return this.notFound(args.ref);
-        if (blockedHost(url)) return { ok: false, text: 'That address is not allowed.', title: 'Blocked address' };
+        if (!onThisPc(url) && (await this.local(url))) return { ok: false, text: 'That address is not allowed.', title: 'Blocked address' };
+        url = new URL(url).href;
+        if (onThisPc(url)) this.asked.add(new URL(url).host);
+        const done = new Promise<string | null>((resolve) => (this.lastDownload = { url, resolve }));
         this.cur().view.webContents.downloadURL(url);
         const saved = await Promise.race([done, sleep(120_000).then(() => null)]);
         this.lastDownload = null;
