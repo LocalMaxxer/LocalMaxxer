@@ -1,0 +1,88 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    I32 x;
+    F32 d;
+    I32 all;
+    F32 y;
+    uint cols;
+    uint rows;
+} p;
+
+const uint R = 8u;
+const uint HALF = 0x00FF00FFu;
+
+shared float part[64u * R];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 64u + (lane >> 3) * R;
+    uint blocks = p.cols >> 7;
+    uint wide = blocks * 7u;
+    float acc[R];
+    [[unroll]] for (uint r = 0u; r < R; r++) acc[r] = 0.0;
+    for (uint b = lane & 7u; b < blocks; b += 8u) {
+        uint xb = b * 32u;
+        int s[R];
+        [[unroll]] for (uint r = 0u; r < R; r++) s[r] = 0;
+        [[unroll]] for (uint k = 0u; k < 6u; k++) {
+            uint e[R];
+            uint o[R];
+            [[unroll]] for (uint r = 0u; r < R; r++) {
+                uint q = r0 + r < p.rows ? p.w.v[(r0 + r) * wide + b * 7u + k] : 0u;
+                e[r] = q & HALF;
+                o[r] = (q >> 8) & HALF;
+            }
+            [[unroll]] for (uint n = 0u; n < 5u; n++) {
+                int x = p.x.v[xb + (k < 4u ? 4u * n + k : 16u + 2u * n + k)];
+                [[unroll]] for (uint r = 0u; r < R; r++) {
+                    uint a = (e[r] << 1) + e[r];
+                    uint c = (o[r] << 1) + o[r];
+                    s[r] += dotPacked4x8EXT(int(((a >> 8) & HALF) | (c & ~HALF)), x);
+                    e[r] = a & HALF;
+                    o[r] = c & HALF;
+                }
+            }
+        }
+        int x30 = p.x.v[xb + 30u];
+        int x31 = p.x.v[xb + 31u];
+        float dx = p.d.v[b];
+        int all = p.all.v[b];
+        [[unroll]] for (uint r = 0u; r < R; r++) {
+            uint q = r0 + r < p.rows ? p.w.v[(r0 + r) * wide + b * 7u + 6u] : 0u;
+            uint e = (q & 255u) | ((q & 0xFF00u) << 8);
+            uint four[4];
+            [[unroll]] for (uint n = 0u; n < 4u; n++) {
+                uint a = (e << 1) + e;
+                four[n] = (a >> 8) & HALF;
+                e = a & HALF;
+            }
+            uint lo = (four[0] | (four[0] >> 8)) & 0xFFFFu;
+            uint hi = (four[1] | (four[1] >> 8)) & 0xFFFFu;
+            s[r] += dotPacked4x8EXT(int(lo | (hi << 16)), x30);
+            lo = (four[2] | (four[2] >> 8)) & 0xFFFFu;
+            hi = (four[3] | (four[3] >> 8)) & 0xFFFFu;
+            s[r] += dotPacked4x8EXT(int(lo | (hi << 16)), x31);
+            acc[r] += unpackHalf2x16(q).y * dx * float(s[r] - all);
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < R; r++) part[r * 64u + lane] = acc[r];
+    barrier();
+    uint mine = gl_WorkGroupID.x * 64u + lane;
+    if (mine < p.rows) {
+        uint at = (lane & 7u) * 64u + (lane >> 3) * 8u;
+        float t = 0.0;
+        [[unroll]] for (uint i = 0u; i < 8u; i++) t += part[at + i];
+        p.y.v[mine] = t;
+    }
+}

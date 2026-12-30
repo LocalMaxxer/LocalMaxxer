@@ -1,0 +1,102 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[]; };
+
+layout(push_constant) uniform P {
+    F32 x;
+    F32 s;
+    F32 y;
+    uint width;
+    uint block;
+    uint head;
+    uint many;
+    uint each;
+    uint tight;
+    U32 q;
+    F32 d;
+    I32 all;
+} p;
+
+uint from(uint i) {
+    if (p.each < 2u) return i;
+    uint h = i / p.head;
+    return (h / p.each + p.many * (h % p.each)) * p.head + i % p.head;
+}
+
+shared float buf[4096];
+shared uint top;
+shared int sums[32];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint size = p.block;
+    uint per = p.width / size;
+    uint part = (gl_WorkGroupID.x % per) * size;
+    uint row = gl_WorkGroupID.x / per * p.width;
+    uint base = row + part;
+    for (uint i = lid; i < size; i += 256u) buf[i] = p.x.v[row + from(part + i)] * p.s.v[part + i];
+    barrier();
+    uint h = 1u;
+    for (uint left = uint(findMSB(size)); left > 0u;) {
+        if (left >= 2u) {
+            for (uint g = lid; g < size / 4u; g += 256u) {
+                uint i = g / h * 4u * h + g % h;
+                float a = buf[i];
+                float b = buf[i + h];
+                float c = buf[i + 2u * h];
+                float d = buf[i + 3u * h];
+                float s0 = a + b;
+                float d0 = a - b;
+                float s1 = c + d;
+                float d1 = c - d;
+                buf[i] = s0 + s1;
+                buf[i + h] = d0 + d1;
+                buf[i + 2u * h] = s0 - s1;
+                buf[i + 3u * h] = d0 - d1;
+            }
+            h *= 4u;
+            left -= 2u;
+        } else {
+            for (uint g = lid; g < size / 2u; g += 256u) {
+                uint i = g / h * 2u * h + g % h;
+                float a = buf[i];
+                float b = buf[i + h];
+                buf[i] = a + b;
+                buf[i + h] = a - b;
+            }
+            h *= 2u;
+            left -= 1u;
+        }
+        barrier();
+    }
+    float r = inversesqrt(float(size));
+    float most = 0.0;
+    if (lid == 0u) top = 0u;
+    if (lid < 32u) sums[lid] = 0;
+    for (uint i = lid; i < size; i += 256u) {
+        p.y.v[base + i] = buf[i] * r;
+        most = max(most, abs(buf[i]));
+    }
+    if (p.tight == 0u) return;
+    barrier();
+    atomicMax(top, floatBitsToUint(most));
+    barrier();
+    float d = uintBitsToFloat(top) / 127.0;
+    float inv = d > 0.0 ? 1.0 / d : 0.0;
+    for (uint i = lid; i < size / 4u; i += 256u) {
+        ivec4 q = ivec4(round(vec4(buf[4u * i], buf[4u * i + 1u], buf[4u * i + 2u], buf[4u * i + 3u]) * inv));
+        p.q.v[base / 4u + i] = uint(q.x & 255) | (uint(q.y & 255) << 8) | (uint(q.z & 255) << 16) | (uint(q.w & 255) << 24);
+        atomicAdd(sums[i >> 5], q.x + q.y + q.z + q.w);
+    }
+    barrier();
+    for (uint i = lid; i < size / 128u; i += 256u) {
+        p.d.v[base / 128u + i] = d * r;
+        p.all.v[base / 128u + i] = sums[i];
+    }
+}

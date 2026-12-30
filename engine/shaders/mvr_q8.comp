@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -29,26 +30,27 @@ void main() {
     uint nb = p.cols / 32u;
     uint wpr = p.cols / 4u;
     float acc[R];
-    for (uint r = 0u; r < R; r++) acc[r] = 0.0;
+    [[unroll]] for (uint r = 0u; r < R; r++) acc[r] = 0.0;
     for (uint b = gl_LocalInvocationID.x; b < nb; b += 64u) {
         float xv[32];
         uint xb = b * 32u;
-        for (uint i = 0u; i < 32u; i++) xv[i] = p.x.v[xb + i];
-        for (uint r = 0u; r < R; r++) {
+        [[unroll]] for (uint i = 0u; i < 32u; i++) xv[i] = p.x.v[xb + i];
+        [[unroll]] for (uint r = 0u; r < R; r++) {
             uint lr = lr0 + r;
-            if (lr >= p.rows) break;
-            uint row = lr + p.first_row;
-            uint base = row * wpr + b * 8u;
-            float s = 0.0;
-            for (uint k = 0u; k < 8u; k++) {
-                uint w = p.qs.v[base + k];
-                uint xi = 4u * k;
-                s += float(int(w << 24) >> 24) * xv[xi] + float(int(w << 16) >> 24) * xv[xi + 1u] + float(int(w << 8) >> 24) * xv[xi + 2u] + float(int(w) >> 24) * xv[xi + 3u];
+            if (lr < p.rows) {
+                uint row = lr + p.first_row;
+                uint base = row * wpr + b * 8u;
+                float s = 0.0;
+                for (uint k = 0u; k < 8u; k++) {
+                    uint w = p.qs.v[base + k];
+                    uint xi = 4u * k;
+                    s += float(int(w << 24) >> 24) * xv[xi] + float(int(w << 16) >> 24) * xv[xi + 1u] + float(int(w << 8) >> 24) * xv[xi + 2u] + float(int(w) >> 24) * xv[xi + 3u];
+                }
+                acc[r] += p.sc.v[row * nb + b] * s;
             }
-            acc[r] += p.sc.v[row * nb + b] * s;
         }
     }
-    for (uint r = 0u; r < R; r++) {
+    [[unroll]] for (uint r = 0u; r < R; r++) {
         float t = subgroupAdd(acc[r]);
         if (subgroupElect()) red[r * 8u + gl_SubgroupID] = t;
     }

@@ -340,6 +340,10 @@ fn windows_list() -> Vec<Win> {
     out
 }
 
+pub fn shown_by(pids: &[u32]) -> Vec<(String, String)> {
+    windows_list().into_iter().filter(|w| pids.contains(&(w.pid as u32))).map(|w| (if w.name.is_empty() { w.owner } else { w.name }, String::new())).collect()
+}
+
 fn desktop() -> ((i32, i32), (i32, i32)) {
     unsafe {
         let mut ids = [0u32; 16];
@@ -499,6 +503,10 @@ pub fn press(it: &Item) -> bool {
     }
     let done = act_on(el, "AXPress");
     done == 0 || done == BUSY && it.role == "menuitem"
+}
+
+pub fn holding() -> usize {
+    super::focused().filter(|i| i.role == "document").and_then(|i| element(&i)).map(|el| attr_str(el, "AXValue").trim().chars().count()).unwrap_or(0)
 }
 
 pub fn insert(it: &Item, _text: &str) -> bool {

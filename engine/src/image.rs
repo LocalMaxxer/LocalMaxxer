@@ -4,6 +4,7 @@ use crate::json::{self, Json};
 use crate::os::MappedFile;
 use crate::quant;
 use crate::tokenizer::Tokenizer;
+use crate::video::{weight_bytes, Slot};
 use ash::vk;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,10 +36,6 @@ pub fn dir() -> PathBuf {
     crate::runtime::models_dir().join("qwen-image-2.1-turbo")
 }
 
-pub fn files() -> Option<Files> {
-    files_for(None)
-}
-
 pub fn files_for(variant: Option<&str>) -> Option<Files> {
     let mut dit = None;
     let mut te = None;
@@ -54,8 +51,8 @@ pub fn files_for(variant: Option<&str>) -> Option<Files> {
     }
     for p in paths {
         let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        if n.starts_with("qwen-image-2.1-turbo") && n.ends_with(".gguf") {
-            let picked = variant.is_some_and(|v| p.parent().and_then(|d| d.file_name()).is_some_and(|d| d.to_string_lossy().eq_ignore_ascii_case(v)));
+        let picked = variant.is_some_and(|v| p.parent().and_then(|d| d.file_name()).is_some_and(|d| d.to_string_lossy().eq_ignore_ascii_case(v)));
+        if n.ends_with(".gguf") && (picked || n.starts_with("qwen-image-2.1-turbo")) {
             if picked || dit.is_none() || (variant.is_none() && p.parent().and_then(|d| d.file_name()).is_some_and(|d| d == "dit")) {
                 dit = Some(p);
             }
@@ -68,19 +65,47 @@ pub fn files_for(variant: Option<&str>) -> Option<Files> {
     Some(Files { dit: dit?, te: te?, vae: vae? })
 }
 
+const FULL_STEPS: usize = 24;
+const GUIDE: f32 = 4.0;
+
+fn full_plan(n: usize) -> Vec<f32> {
+    let mu = 0.5 + 0.4 * (n as f32 - 256.0) / (8192.0 - 256.0);
+    let e = mu.exp();
+    let mut s: Vec<f32> = (0..FULL_STEPS)
+        .map(|i| {
+            let t = 1.0 - i as f32 * (1.0 - 1.0 / FULL_STEPS as f32) / (FULL_STEPS - 1) as f32;
+            e / (e + 1.0 / t - 1.0)
+        })
+        .collect();
+    let k = (1.0 - s[FULL_STEPS - 1]) / 0.98;
+    s.iter_mut().for_each(|v| *v = 1.0 - (1.0 - *v) / k);
+    s.push(0.0);
+    s
+}
+
+struct Side {
+    kc: Buf,
+    vc: Buf,
+    ics: Buf,
+    lt: usize,
+}
+
 pub struct Job {
+    pub vram: u64,
+    pub few: bool,
     pub prompt: String,
     pub width: usize,
     pub height: usize,
     pub seed: u64,
     pub out: PathBuf,
     pub variant: Option<String>,
+    pub home: Option<PathBuf>,
     pub init: Option<PathBuf>,
     pub init_step: usize,
     pub latent_out: Option<PathBuf>,
 }
 
-fn read_latent(p: &Path, n: usize) -> Option<Vec<f32>> {
+pub(crate) fn read_latent(p: &Path, n: usize) -> Option<Vec<f32>> {
     let b = std::fs::read(p).ok()?;
     if b.len() != n * 4 {
         return None;
@@ -88,7 +113,7 @@ fn read_latent(p: &Path, n: usize) -> Option<Vec<f32>> {
     Some(b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
 }
 
-fn write_latent(p: &Path, lat: &[f32]) {
+pub(crate) fn write_latent(p: &Path, lat: &[f32]) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -106,7 +131,7 @@ pub struct Done {
     pub ms: f64,
 }
 
-fn cancelled() -> Result<(), String> {
+pub(crate) fn cancelled() -> Result<(), String> {
     if CANCEL.load(Ordering::Relaxed) {
         Err("stopped".into())
     } else {
@@ -135,6 +160,14 @@ impl GT {
         Ok(GT { g, map, by })
     }
 
+    pub(crate) fn head(&self) -> &Gguf {
+        &self.g
+    }
+
+    pub(crate) fn number(&self, key: &str) -> Option<usize> {
+        self.g.u64(key).map(|v| v as usize)
+    }
+
     pub(crate) fn info(&self, name: &str) -> Result<&TensorInfo, String> {
         let i = self.by.get(name).or_else(|| self.by.get(&format!("model.diffusion_model.{name}"))).ok_or(format!("missing tensor {name}"))?;
         Ok(&self.g.tensors[*i])
@@ -156,6 +189,18 @@ impl GT {
         let t = self.info(name)?;
         let (rows, cols, rb) = GT::shape(t);
         gpu::upload_weight(g, t.ggml_type, rows, cols, rb, self.data(t))
+    }
+
+    fn pair(&self, a: &str, b: &str) -> Result<(u32, usize, usize, usize, Vec<u8>), String> {
+        let (ta, tb) = (self.info(a)?, self.info(b)?);
+        if ta.ggml_type != tb.ggml_type || ta.dims != tb.dims {
+            return Err(format!("{a} and {b} do not match"));
+        }
+        let (rows, cols, rb) = GT::shape(ta);
+        let mut data = Vec::with_capacity(ta.n_bytes as usize * 2);
+        data.extend_from_slice(self.data(ta));
+        data.extend_from_slice(self.data(tb));
+        Ok((ta.ggml_type, rows * 2, cols, rb, data))
     }
 
     pub(crate) fn f32s(&self, name: &str) -> Result<Vec<f32>, String> {
@@ -184,7 +229,7 @@ impl OutPtr {
     }
 }
 
-fn cpu_linear(t: &GT, name: &str, x: &[f32]) -> Result<Vec<f32>, String> {
+pub(crate) fn cpu_linear(t: &GT, name: &str, x: &[f32]) -> Result<Vec<f32>, String> {
     let ti = t.info(name)?;
     let (rows, cols, rb) = GT::shape(ti);
     if cols != x.len() {
@@ -241,6 +286,8 @@ const PIPES: &[(&str, &[u8])] = &[
     ("ix_conv", gpu::IX_CONV),
     ("ix_dup", gpu::IX_DUP),
     ("ix_tr", gpu::IX_TR),
+    ("px_stat", gpu::PX_STAT),
+    ("px_act", gpu::PX_ACT),
 ];
 
 pub(crate) fn open_gpu(index: usize) -> Result<Gpu, String> {
@@ -278,7 +325,7 @@ pub(crate) fn norm(g: &mut Gpu, x: u64, y: u64, w: Option<u64>, s: Option<u64>, 
     g.barrier();
 }
 
-fn rope(g: &mut Gpu, x: u64, cs: u64, ntok: usize, heads: usize, stride: usize, interleaved: bool) {
+pub(crate) fn rope(g: &mut Gpu, x: u64, cs: u64, ntok: usize, heads: usize, stride: usize, interleaved: bool) {
     let push = Push::new().addr(x).addr(cs).u32(ntok as u32).u32(heads as u32).u32(stride as u32).u32(64).u32(if interleaved { 0 } else { 1 });
     let (gx, gy) = grid(ntok * heads * 64, 256);
     g.dispatch2("ix_rope", &push, gx, gy);
@@ -311,7 +358,7 @@ pub(crate) fn ew(g: &mut Gpu, op: u32, x: u64, y: u64, gv: u64, n: usize, dim: u
     g.barrier();
 }
 
-fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, xs: usize) {
+pub(crate) fn mm(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, xs: usize) {
     gpu::mm(g, w, x, y, n, xs);
 }
 
@@ -356,7 +403,34 @@ fn rope_table(pos: &[[f32; 3]], axes: [usize; 3], theta: f64) -> Vec<f32> {
     out
 }
 
-fn encode_text(f: &Files, gi: usize, prompt: &str) -> Result<(Vec<f32>, usize), String> {
+type Home<'a> = Option<&'a mut Slot>;
+
+fn settle(t: &GT, g: &mut Gpu, home: &mut Home, name: &str) -> Result<GpuWeight, String> {
+    match home {
+        Some(s) => s.weight(g, t, name),
+        None => t.upload(g, name),
+    }
+}
+
+fn settle_small(t: &GT, g: &mut Gpu, home: &mut Home, name: &str) -> Result<Buf, String> {
+    match home {
+        Some(s) => s.small(g, t, name),
+        None => t.vec_buf(g, name),
+    }
+}
+
+pub(crate) fn room_for(vram: u64, fixed: u64, layers: &[u64]) -> usize {
+    let all: u64 = layers.iter().sum();
+    let most = layers.iter().max().copied().unwrap_or(0);
+    let room = vram.saturating_sub(fixed);
+    if all <= room {
+        return layers.len();
+    }
+    let mut left = room.saturating_sub(most);
+    layers.iter().take_while(|n| { let ok = **n <= left; left = left.saturating_sub(**n); ok }).count()
+}
+
+fn encode_text(f: &Files, gi: usize, vram: u64, prompt: &str) -> Result<(Vec<f32>, usize), String> {
     let t = GT::open(&f.te)?;
     let tok = Tokenizer::from_gguf(&t.g)?;
     let ims = tok.special("<|im_start|>").ok_or("text encoder has no <|im_start|>")?;
@@ -406,23 +480,29 @@ fn encode_text(f: &Files, gi: usize, prompt: &str) -> Result<(Vec<f32>, usize), 
         up: GpuWeight,
         dn: GpuWeight,
     }
-    let mut layers = Vec::with_capacity(nl);
-    for i in 0..nl {
-        cancelled()?;
+    let put = |g: &mut Gpu, mut home: Home, i: usize| -> Result<L, String> {
         let p = |s: &str| format!("blk.{i}.{s}.weight");
-        layers.push(L {
-            an: t.vec_buf(&mut g, &p("attn_norm"))?,
-            q: t.upload(&mut g, &p("attn_q"))?,
-            k: t.upload(&mut g, &p("attn_k"))?,
-            v: t.upload(&mut g, &p("attn_v"))?,
-            o: t.upload(&mut g, &p("attn_output"))?,
-            qn: t.vec_buf(&mut g, &p("attn_q_norm"))?,
-            kn: t.vec_buf(&mut g, &p("attn_k_norm"))?,
-            fnm: t.vec_buf(&mut g, &p("ffn_norm"))?,
-            gt: t.upload(&mut g, &p("ffn_gate"))?,
-            up: t.upload(&mut g, &p("ffn_up"))?,
-            dn: t.upload(&mut g, &p("ffn_down"))?,
-        });
+        Ok(L {
+            an: settle_small(&t, g, &mut home, &p("attn_norm"))?,
+            q: settle(&t, g, &mut home, &p("attn_q"))?,
+            k: settle(&t, g, &mut home, &p("attn_k"))?,
+            v: settle(&t, g, &mut home, &p("attn_v"))?,
+            o: settle(&t, g, &mut home, &p("attn_output"))?,
+            qn: settle_small(&t, g, &mut home, &p("attn_q_norm"))?,
+            kn: settle_small(&t, g, &mut home, &p("attn_k_norm"))?,
+            fnm: settle_small(&t, g, &mut home, &p("ffn_norm"))?,
+            gt: settle(&t, g, &mut home, &p("ffn_gate"))?,
+            up: settle(&t, g, &mut home, &p("ffn_up"))?,
+            dn: settle(&t, g, &mut home, &p("ffn_down"))?,
+        })
+    };
+    let sizes: Vec<u64> = (0..nl).map(|i| ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"].iter().map(|s| weight_bytes(&t, &format!("blk.{i}.{s}.weight"))).sum::<u64>() + 65536).collect();
+    let stay = room_for(vram, (l * (5 * HID + 2 * kvd + 3 * ff) * 4) as u64 + (900 << 20), &sizes);
+    let mut pass = if stay < nl { Some(Slot::new(&mut g, sizes.iter().max().copied().unwrap_or(0))?) } else { None };
+    let mut layers = Vec::with_capacity(stay);
+    for i in 0..stay {
+        cancelled()?;
+        layers.push(put(&mut g, None, i)?);
     }
     let x = Buf::new(&mut g, l * HID)?;
     x.put(&mut g, &x0)?;
@@ -446,7 +526,19 @@ fn encode_text(f: &Files, gi: usize, prompt: &str) -> Result<(Vec<f32>, usize), 
     let csb = Buf::new(&mut g, cs.len())?;
     csb.put(&mut g, &cs)?;
     dbg(&mut g, &x, 0, l * HID, "te embed");
-    for (i, ly) in layers.iter().enumerate() {
+    for i in 0..nl {
+        let guest;
+        let ly = match layers.get(i) {
+            Some(ly) => ly,
+            None => {
+                let s = pass.as_mut().ok_or("no place for this layer")?;
+                g.submit_wait()?;
+                cancelled()?;
+                s.reset();
+                guest = put(&mut g, Some(s), i)?;
+                &guest
+            }
+        };
         norm(&mut g, x.a, hb.a, Some(ly.an.a), None, l, HID, HID, HID, 0, false, eps);
         mm(&mut g, &ly.q, hb.a, q.a, l, HID);
         mm(&mut g, &ly.k, hb.a, k.a, l, HID);
@@ -533,52 +625,76 @@ fn time_embed(t: &GT, sigma: f32) -> Result<(Vec<f32>, Vec<f32>), String> {
     Ok((m, s))
 }
 
-fn denoise(f: &Files, gi: usize, text: &[f32], lt: usize, hl: usize, wl: usize, seed: u64, init: Option<&[f32]>, start: usize, progress: &mut dyn FnMut(&str, f32)) -> Result<Vec<f32>, String> {
+fn denoise(f: &Files, gi: usize, vram: u64, texts: &[(Vec<f32>, usize)], plan: &[f32], hl: usize, wl: usize, seed: u64, init: Option<&[f32]>, start: usize, progress: &mut dyn FnMut(&str, f32)) -> Result<Vec<f32>, String> {
     let t = GT::open(&f.dit)?;
     let n = hl * wl;
-    let mods: Vec<(Vec<f32>, Vec<f32>)> = std::iter::once(0.0f32).chain(SIGMAS[..8].iter().copied()).map(|s| time_embed(&t, s)).collect::<Result<_, _>>()?;
+    let mods: Vec<(Vec<f32>, Vec<f32>)> = std::iter::once(0.0f32).chain(plan[..plan.len() - 1].iter().copied()).map(|s| time_embed(&t, s)).collect::<Result<_, _>>()?;
     cancelled()?;
     let mut g = open_gpu(gi)?;
     let nlay = (0..64).take_while(|i| t.info(&format!("transformer_blocks.{i}.attn.to_q.weight")).is_ok()).count();
     if nlay == 0 {
         return Err("the image model file has no transformer blocks".into());
     }
-    let mut blocks = Vec::with_capacity(nlay);
-    for i in 0..nlay {
-        cancelled()?;
+    let put = |g: &mut Gpu, mut home: Home, i: usize| -> Result<Block, String> {
         let p = |s: &str| format!("transformer_blocks.{i}.{s}.weight");
-        blocks.push(Block {
-            q: t.upload(&mut g, &p("attn.to_q"))?,
-            k: t.upload(&mut g, &p("attn.to_k"))?,
-            v: t.upload(&mut g, &p("attn.to_v"))?,
-            o: t.upload(&mut g, &p("attn.to_out.0"))?,
-            gu: t.upload(&mut g, &p("img_mlp.gate_up"))?,
-            dn: t.upload(&mut g, &p("img_mlp.out"))?,
-            nq: t.vec_buf(&mut g, &p("attn.norm_q"))?,
-            nk: t.vec_buf(&mut g, &p("attn.norm_k"))?,
-        });
-        progress("load", (i + 1) as f32 / nlay as f32);
+        Ok(Block {
+            q: settle(&t, g, &mut home, &p("attn.to_q"))?,
+            k: settle(&t, g, &mut home, &p("attn.to_k"))?,
+            v: settle(&t, g, &mut home, &p("attn.to_v"))?,
+            o: settle(&t, g, &mut home, &p("attn.to_out.0"))?,
+            gu: if t.info(&p("img_mlp.gate_up")).is_ok() {
+                settle(&t, g, &mut home, &p("img_mlp.gate_up"))?
+            } else {
+                let (ty, rows, cols, rb, data) = t.pair(&p("img_mlp.gate_layer"), &p("img_mlp.proj"))?;
+                match &mut home {
+                    Some(s) => s.data(g, ty, rows, cols, rb, &data)?,
+                    None => gpu::upload_weight(g, ty, rows, cols, rb, &data)?,
+                }
+            },
+            dn: settle(&t, g, &mut home, &p("img_mlp.out"))?,
+            nq: settle_small(&t, g, &mut home, &p("attn.norm_q"))?,
+            nk: settle_small(&t, g, &mut home, &p("attn.norm_k"))?,
+        })
+    };
+    let sizes: Vec<u64> = (0..nlay).map(|i| ["attn.to_q", "attn.to_k", "attn.to_v", "attn.to_out.0", "img_mlp.gate_up", "img_mlp.gate_layer", "img_mlp.proj", "img_mlp.out"].iter().map(|s| weight_bytes(&t, &format!("transformer_blocks.{i}.{s}.weight"))).sum::<u64>() + 65536).collect();
+    let wide = t.info("transformer_blocks.0.img_mlp.out.weight").map(|w| GT::shape(w).1)?;
+    let (most, words) = (n.max(texts.iter().map(|t| t.1).max().unwrap_or(1)), texts.iter().map(|t| t.1).sum::<usize>());
+    let fixed = ((most * (4 * HID + 3 * wide) + 2 * (most + words) * HID + n * HID + 2 * nlay * words * HID) * 4) as u64 + (900 << 20);
+    let stay = room_for(vram, fixed, &sizes);
+    let mut pass = if stay < nlay { Some(Slot::new(&mut g, sizes.iter().max().copied().unwrap_or(0))?) } else { None };
+    if stay < nlay {
+        crate::ipc::log("info", format!("image model: {stay} of {nlay} layers stay on the graphics card, the others pass through"));
+    }
+    let mut blocks = Vec::with_capacity(stay);
+    for i in 0..stay {
+        cancelled()?;
+        blocks.push(put(&mut g, None, i)?);
+        progress("load", (i + 1) as f32 / stay as f32);
     }
     let img_in = t.upload(&mut g, "img_in.weight")?;
     let txt1 = t.upload(&mut g, "txt_in.in_layer.weight")?;
     let txt2 = t.upload(&mut g, "txt_in.out_layer.weight")?;
     let tnorm = t.vec_buf(&mut g, "txt_in.text_norm.weight")?;
     let proj = t.upload(&mut g, "proj_out.weight")?;
-    let ff = blocks[0].dn.cols;
+    let ff = wide;
     let eps = 1e-6f32;
-    let maxn = n.max(lt);
+    let long = texts.iter().map(|t| t.1).max().unwrap_or(1);
+    let maxn = n.max(long);
     let hb = Buf::new(&mut g, maxn * HID)?;
     let q = Buf::new(&mut g, maxn * HID)?;
     let o = Buf::new(&mut g, maxn * HID)?;
     let tb = Buf::new(&mut g, maxn * HID)?;
     let gub = Buf::new(&mut g, maxn * 2 * ff)?;
     let ab = Buf::new(&mut g, maxn * ff)?;
-    let kc = Buf::new(&mut g, nlay * lt * HID)?;
-    let vc = Buf::new(&mut g, nlay * lt * HID)?;
-    let ks = Buf::new(&mut g, (lt + n) * HID)?;
-    let vs = Buf::new(&mut g, (lt + n) * HID)?;
+    let ks = Buf::new(&mut g, (long + n) * HID)?;
+    let vs = Buf::new(&mut g, (long + n) * HID)?;
     let modb = Buf::new(&mut g, 4 * HID)?;
     let outs = Buf::new(&mut g, HID)?;
+    let mut sides = Vec::new();
+    for (text, lt) in texts {
+    let lt = *lt;
+    let kc = Buf::new(&mut g, nlay * lt * HID)?;
+    let vc = Buf::new(&mut g, nlay * lt * HID)?;
     let tpos: Vec<[f32; 3]> = (0..lt).map(|p| [p as f32; 3]).collect();
     let tcs = Buf::new(&mut g, lt * 128)?;
     tcs.put(&mut g, &rope_table(&tpos, [16, 56, 56], 10000.0))?;
@@ -603,7 +719,19 @@ fn denoise(f: &Files, gi: usize, text: &[f32], lt: usize, hl: usize, wl: usize, 
         g.barrier();
         dbg(&mut g, &c, 0, lt * HID, "txt_in out");
         modb.put(&mut g, &mods[0].0)?;
-        for (i, b) in blocks.iter().enumerate() {
+        for i in 0..nlay {
+            let guest;
+            let b = match blocks.get(i) {
+                Some(b) => b,
+                None => {
+                    let s = pass.as_mut().ok_or("no place for this layer")?;
+                    g.submit_wait()?;
+                    cancelled()?;
+                    s.reset();
+                    guest = put(&mut g, Some(s), i)?;
+                    &guest
+                }
+            };
             let (kl, vl) = (kc.at(i * lt * HID), vc.at(i * lt * HID));
             norm(&mut g, c.a, hb.a, None, Some(modb.a), lt, HID, HID, HID, 2, false, eps);
             mm(&mut g, &b.q, hb.a, q.a, lt, HID);
@@ -630,23 +758,29 @@ fn denoise(f: &Files, gi: usize, text: &[f32], lt: usize, hl: usize, wl: usize, 
         dbg(&mut g, &c, 0, lt * HID, "prefix c end");
         g.submit_wait()?;
     }
+    sides.push(Side { kc, vc, ics, lt });
+    }
     cancelled()?;
     let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut lat: Vec<f32> = (0..n * 64).map(|_| rng.normal()).collect();
     if let Some(x0) = init {
-        let s = SIGMAS[start];
+        let s = plan[start];
         let mut fresh = Rng((seed ^ 0x5EED_0F_ED17).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         for (a, b) in lat.iter_mut().zip(x0) {
             *a = (1.0 - s) * b + s * fresh.normal();
         }
     }
-    let span = (8 - start) as f32;
+    let last = plan.len() - 1;
+    let span = ((last - start) * sides.len()) as f32;
     let latb = Buf::new(&mut g, n * 64)?;
     let x = Buf::new(&mut g, n * HID)?;
     let vb = Buf::new(&mut g, n * 64)?;
-    for step in start..8 {
+    for step in start..last {
         cancelled()?;
         latb.put(&mut g, &lat)?;
+        let mut seen: Vec<Vec<f32>> = Vec::new();
+        for (turn, side) in sides.iter().enumerate() {
+        let (kc, vc, ics, lt) = (&side.kc, &side.vc, &side.ics, side.lt);
         modb.put(&mut g, &mods[step + 1].0)?;
         outs.put(&mut g, &mods[step + 1].1)?;
         mm(&mut g, &img_in, latb.a, x.a, n, 64);
@@ -654,7 +788,18 @@ fn denoise(f: &Files, gi: usize, text: &[f32], lt: usize, hl: usize, wl: usize, 
         if step == 0 {
             dbg(&mut g, &x, 0, n * HID, "img_in out");
         }
-        for (i, b) in blocks.iter().enumerate() {
+        for i in 0..nlay {
+            let guest;
+            let b = match blocks.get(i) {
+                Some(b) => b,
+                None => {
+                    let s = pass.as_mut().ok_or("no place for this layer")?;
+                    g.submit_wait()?;
+                    s.reset();
+                    guest = put(&mut g, Some(s), i)?;
+                    &guest
+                }
+            };
             let (koff, voff) = ((i * lt * HID * 4) as u64, (i * lt * HID * 4) as u64);
             g.copy(kc.b, koff, ks.b, 0, (lt * HID * 4) as u64);
             g.copy(vc.b, voff, vs.b, 0, (lt * HID * 4) as u64);
@@ -688,7 +833,7 @@ fn denoise(f: &Files, gi: usize, text: &[f32], lt: usize, hl: usize, wl: usize, 
             if CANCEL.load(Ordering::Relaxed) {
                 return Err("stopped".into());
             }
-            progress("denoise", ((step - start) as f32 + (i + 1) as f32 / nlay as f32) / span);
+            progress("denoise", (((step - start) * sides.len() + turn) as f32 + (i + 1) as f32 / nlay as f32) / span);
         }
         norm(&mut g, x.a, hb.a, None, Some(outs.a), n, HID, HID, HID, 2, false, eps);
         mm(&mut g, &proj, hb.a, vb.a, n, HID);
@@ -701,7 +846,18 @@ fn denoise(f: &Files, gi: usize, text: &[f32], lt: usize, hl: usize, wl: usize, 
         if debug_on() {
             stats_of(&format!("v step {step}"), &v);
         }
-        let dt = SIGMAS[step + 1] - SIGMAS[step];
+        seen.push(v);
+        }
+        let mut v = seen.swap_remove(0);
+        if let Some(plain) = seen.pop() {
+            for (a, b) in v.chunks_mut(64).zip(plain.chunks(64)) {
+                let was = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+                a.iter_mut().zip(b).for_each(|(a, b)| *a = b + GUIDE * (*a - b));
+                let now = a.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+                a.iter_mut().for_each(|x| *x *= was / now);
+            }
+        }
+        let dt = plan[step + 1] - plan[step];
         for (a, b) in lat.iter_mut().zip(&v) {
             *a += dt * b;
         }
@@ -763,7 +919,7 @@ impl St {
         }
     }
 
-    fn bf16(&self, name: &str) -> Result<Vec<u16>, String> {
+    pub(crate) fn bf16(&self, name: &str) -> Result<Vec<u16>, String> {
         let (b, _, d) = self.raw(name)?;
         if d == "BF16" {
             return Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect());
@@ -772,19 +928,19 @@ impl St {
     }
 }
 
-struct Conv {
-    w: u64,
-    b: Buf,
-    cin: usize,
-    cout: usize,
+pub(crate) struct Conv {
+    pub(crate) w: u64,
+    pub(crate) b: Buf,
+    pub(crate) cin: usize,
+    pub(crate) cout: usize,
 }
 
-struct Pool {
-    free: Vec<Buf>,
+pub(crate) struct Pool {
+    pub(crate) free: Vec<Buf>,
 }
 
 impl Pool {
-    fn get(&mut self, g: &mut Gpu, floats: usize) -> Result<Buf, String> {
+    pub(crate) fn get(&mut self, g: &mut Gpu, floats: usize) -> Result<Buf, String> {
         let best = self.free.iter().enumerate().filter(|(_, b)| b.n >= floats).min_by_key(|(_, b)| b.n).map(|(i, _)| i);
         if let Some(i) = best {
             let mut b = self.free.swap_remove(i);
@@ -793,26 +949,26 @@ impl Pool {
         }
         Buf::new(g, floats)
     }
-    fn put(&mut self, b: Buf) {
+    pub(crate) fn put(&mut self, b: Buf) {
         self.free.push(b);
     }
 }
 
-struct Vae {
-    st: St,
-    convs: HashMap<String, Conv>,
-    vecs: HashMap<String, Buf>,
-    mats: HashMap<String, (GpuWeight, Buf)>,
+pub(crate) struct Vae {
+    pub(crate) st: St,
+    pub(crate) convs: HashMap<String, Conv>,
+    pub(crate) vecs: HashMap<String, Buf>,
+    pub(crate) mats: HashMap<String, (GpuWeight, Buf)>,
 }
 
 impl Vae {
-    fn load(g: &mut Gpu, p: &Path) -> Result<Vae, String> {
+    pub(crate) fn load(g: &mut Gpu, p: &Path) -> Result<Vae, String> {
         let st = St::open(p)?;
         let mut v = Vae { st, convs: HashMap::new(), vecs: HashMap::new(), mats: HashMap::new() };
         let names: Vec<String> = v.st.t.keys().filter(|k| k.starts_with("decoder.") || k.starts_with("post_quant_conv.")).cloned().collect();
         for name in names {
             let Some(base) = name.strip_suffix(".weight") else {
-                if name.ends_with(".gamma") {
+                if name.ends_with(".gamma") || name.contains("norm") && name.ends_with(".bias") {
                     let f = v.st.f32s(&name)?;
                     let b = Buf::new(g, f.len())?;
                     b.put(g, &f)?;
@@ -821,6 +977,12 @@ impl Vae {
                 continue;
             };
             let shape = v.st.raw(&name)?.1.to_vec();
+            if shape.len() == 1 && name.contains("norm") {
+                let f = v.st.f32s(&name)?;
+                let b = Buf::new(g, f.len())?;
+                b.put(g, &f)?;
+                v.vecs.insert(name.clone(), b);
+            }
             if shape.len() != 4 {
                 continue;
             }
@@ -851,19 +1013,19 @@ impl Vae {
         Ok(v)
     }
 
-    fn conv(&self, name: &str) -> Result<&Conv, String> {
+    pub(crate) fn conv(&self, name: &str) -> Result<&Conv, String> {
         self.convs.get(name).ok_or(format!("VAE conv {name} missing"))
     }
-    fn vec(&self, name: &str) -> Result<u64, String> {
+    pub(crate) fn vec(&self, name: &str) -> Result<u64, String> {
         self.vecs.get(name).map(|b| b.a).ok_or(format!("VAE vector {name} missing"))
     }
-    fn mat(&self, name: &str) -> Result<&(GpuWeight, Buf), String> {
+    pub(crate) fn mat(&self, name: &str) -> Result<&(GpuWeight, Buf), String> {
         self.mats.get(name).ok_or(format!("VAE layer {name} missing"))
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn conv3(g: &mut Gpu, c: &Conv, x: u64, y: u64, h: usize, w: usize, up: bool, accum: bool, norm_in: Option<(u64, u64)>) {
+pub(crate) fn conv3(g: &mut Gpu, c: &Conv, x: u64, y: u64, h: usize, w: usize, up: bool, accum: bool, norm_in: Option<(u64, u64)>) {
     let (rinv, gam) = norm_in.unwrap_or((0, 0));
     let push = Push::new()
         .addr(c.w)
@@ -909,7 +1071,7 @@ fn res_block(g: &mut Gpu, v: &Vae, pool: &mut Pool, x: Buf, h: usize, w: usize, 
     Ok(out)
 }
 
-fn vae_attn(g: &mut Gpu, v: &Vae, pool: &mut Pool, x: Buf, p: usize, pre: &str) -> Result<(), String> {
+pub(crate) fn vae_attn(g: &mut Gpu, v: &Vae, pool: &mut Pool, x: Buf, p: usize, pre: &str) -> Result<(), String> {
     let (qkv_w, qkv_b) = v.mat(&format!("{pre}.to_qkv"))?;
     let (pw, pb) = v.mat(&format!("{pre}.proj"))?;
     let c = pw.rows;
@@ -1007,7 +1169,7 @@ fn decode(f: &Files, gi: usize, lat: &[f32], hl: usize, wl: usize, progress: &mu
             conv3(&mut g, rc, y.a, u.a, 2 * h, 2 * w, true, false, None);
             let ft = if v.mats.contains_key(&format!("{pre}.upsampler.time_conv")) { 2 } else { 1 };
             let rep = cout * ft * 4 / cin;
-            let push = Push::new().addr(x0.a).addr(u.a).u32(cin as u32).u32(cout as u32).u32(h as u32).u32(w as u32).u32(ft as u32).u32(2).u32(rep as u32);
+            let push = Push::new().addr(x0.a).addr(u.a).u32(cin as u32).u32(cout as u32).u32(h as u32).u32(w as u32).u32(ft as u32).u32(2).u32(rep as u32).u32(ft as u32 - 1);
             let (gx, gy) = grid(4 * h * w * cout, 256);
             g.dispatch2("ix_dup", &push, gx, gy);
             g.barrier();
@@ -1094,6 +1256,12 @@ pub(crate) fn png(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
 }
 
 pub fn generate(job: &Job, gpu_index: usize, progress: &mut dyn FnMut(&str, f32)) -> Result<Done, String> {
+    if let Some(f) = job.home.as_deref().and_then(|d| crate::pics::files(d, job.variant.as_deref())) {
+        return crate::pics::generate(job, &f, gpu_index, progress);
+    }
+    if job.home.is_some() {
+        return Err("The image model is not downloaded yet.".into());
+    }
     let t0 = Instant::now();
     let f = files_for(job.variant.as_deref()).ok_or("The image model is not downloaded yet.")?;
     let width = (job.width.clamp(256, 2048) / 32) * 32;
@@ -1103,12 +1271,18 @@ pub fn generate(job: &Job, gpu_index: usize, progress: &mut dyn FnMut(&str, f32)
     }
     let (hl, wl) = (height / 16, width / 16);
     progress("text", 0.0);
-    let (text, lt) = encode_text(&f, gpu_index, &job.prompt)?;
+    let plan = if job.few { SIGMAS.to_vec() } else { full_plan(hl * wl) };
+    let mut texts = vec![encode_text(&f, gpu_index, job.vram, &job.prompt)?];
     cancelled()?;
+    if !job.few {
+        progress("text", 0.5);
+        texts.push(encode_text(&f, gpu_index, job.vram, " ")?);
+        cancelled()?;
+    }
     progress("text", 1.0);
     let init = job.init.as_deref().and_then(|p| read_latent(p, hl * wl * 64));
-    let start = if init.is_some() { job.init_step.clamp(1, 7) } else { 0 };
-    let lat = denoise(&f, gpu_index, &text, lt, hl, wl, job.seed, init.as_deref(), start, progress)?;
+    let start = if init.is_some() { (job.init_step.clamp(1, 7) * (plan.len() - 1) / 8).max(1) } else { 0 };
+    let lat = denoise(&f, gpu_index, job.vram, &texts, &plan, hl, wl, job.seed, init.as_deref(), start, progress)?;
     cancelled()?;
     if let Some(p) = &job.latent_out {
         write_latent(p, &lat);

@@ -163,6 +163,7 @@ mod sys {
         pub fn VkKeyScanW(c: u16) -> i16;
         pub fn GetKeyState(vk: i32) -> i16;
         pub fn GetWindowThreadProcessId(h: isize, pid: *mut u32) -> u32;
+        pub fn GetClassNameW(h: isize, s: *mut u16, n: i32) -> i32;
         pub fn PostMessageW(h: isize, msg: u32, w: usize, l: isize) -> i32;
         pub fn IsWindow(h: isize) -> i32;
     }
@@ -262,6 +263,42 @@ mod imp {
         false
     }
 
+    const IID_TEXT_PATTERN: Guid = Guid(0x32eba289, 0x3583, 0x42c9, [0x9c, 0x59, 0x3b, 0x6d, 0x9a, 0x1e, 0x9b, 0x6a]);
+
+    pub fn holding() -> usize {
+        let Ok(u) = uia() else { return 0 };
+        unsafe {
+            let mut el: *mut c_void = std::ptr::null_mut();
+            let focused: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 8));
+            if focused(u, &mut el) < 0 || el.is_null() {
+                return 0;
+            }
+            let mut kind = 0i32;
+            let kind_of: extern "system" fn(*mut c_void, *mut i32) -> i32 = std::mem::transmute(slot(el, 21));
+            kind_of(el, &mut kind);
+            let mut n = 0;
+            if kind == 50030 {
+                let mut text: *mut c_void = std::ptr::null_mut();
+                let pattern: extern "system" fn(*mut c_void, i32, *const Guid, *mut *mut c_void) -> i32 = std::mem::transmute(slot(el, 14));
+                if pattern(el, 10014, &IID_TEXT_PATTERN, &mut text) >= 0 && !text.is_null() {
+                    let mut all: *mut c_void = std::ptr::null_mut();
+                    let whole: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(text, 7));
+                    if whole(text, &mut all) >= 0 && !all.is_null() {
+                        let mut s: *const u16 = std::ptr::null();
+                        let get: extern "system" fn(*mut c_void, i32, *mut *const u16) -> i32 = std::mem::transmute(slot(all, 12));
+                        if get(all, 100_000, &mut s) >= 0 {
+                            n = bstr(s).trim().chars().count();
+                        }
+                        release(all);
+                    }
+                    release(text);
+                }
+            }
+            release(el);
+            n
+        }
+    }
+
     pub fn adapt_keys(spec: &str) -> String {
         spec.to_string()
     }
@@ -359,6 +396,74 @@ mod imp {
             EnumWindows(collect, &mut v as *mut _ as isize);
         }
         v
+    }
+
+    pub fn shown_by(pids: &[u32]) -> Vec<(String, String)> {
+        windows()
+            .into_iter()
+            .filter(|w| {
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(w.0, &mut pid) };
+                pids.contains(&pid)
+            })
+            .map(|(h, title)| {
+                let mut buf = [0u16; 128];
+                let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), 128) };
+                let web = String::from_utf16_lossy(&buf[..n.max(0) as usize]).starts_with("Chrome_WidgetWin");
+                let text = if web { String::new() } else { words_in(h) };
+                (title, text)
+            })
+            .collect()
+    }
+
+    fn words_in(h: isize) -> String {
+        let Ok(u) = uia() else { return String::new() };
+        let mut out: Vec<String> = Vec::new();
+        unsafe {
+            let from_handle: extern "system" fn(*mut c_void, isize, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 6));
+            let control_cond: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 18));
+            let make_cache: extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(u, 20));
+            let (mut el, mut cache, mut cond): (*mut c_void, *mut c_void, *mut c_void) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+            make_cache(u, &mut cache);
+            control_cond(u, &mut cond);
+            if !cache.is_null() && !cond.is_null() && from_handle(u, h, &mut el) >= 0 && !el.is_null() {
+                let add: extern "system" fn(*mut c_void, i32) -> i32 = std::mem::transmute(slot(cache, 3));
+                add(cache, 30003);
+                add(cache, 30005);
+                let find_all: extern "system" fn(*mut c_void, i32, *mut c_void, *mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(slot(el, 8));
+                let mut arr: *mut c_void = std::ptr::null_mut();
+                if find_all(el, 4, cond, cache, &mut arr) >= 0 && !arr.is_null() {
+                    let len_f: extern "system" fn(*mut c_void, *mut i32) -> i32 = std::mem::transmute(slot(arr, 3));
+                    let get_f: extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32 = std::mem::transmute(slot(arr, 4));
+                    let mut n = 0i32;
+                    len_f(arr, &mut n);
+                    for i in 0..n.min(400) {
+                        let mut e: *mut c_void = std::ptr::null_mut();
+                        if get_f(arr, i, &mut e) < 0 || e.is_null() {
+                            continue;
+                        }
+                        let ct_f: extern "system" fn(*mut c_void, *mut i32) -> i32 = std::mem::transmute(slot(e, 53));
+                        let name_f: extern "system" fn(*mut c_void, *mut *const u16) -> i32 = std::mem::transmute(slot(e, 55));
+                        let mut ct = 0i32;
+                        ct_f(e, &mut ct);
+                        if matches!(ct, 50000 | 50002 | 50004 | 50020 | 50030) {
+                            let mut b: *const u16 = std::ptr::null();
+                            name_f(e, &mut b);
+                            let t = bstr(b).trim().to_string();
+                            if !t.is_empty() && !out.contains(&t) && !matches!(t.as_str(), "Minimize" | "Maximize" | "Restore" | "Close") {
+                                out.push(t);
+                            }
+                        }
+                        release(e);
+                    }
+                    release(arr);
+                }
+            }
+            release(cond);
+            release(el);
+            release(cache);
+        }
+        out.join("\n").chars().take(1200).collect()
     }
 
     pub fn real_foreground() -> isize {
@@ -904,6 +1009,9 @@ mod imp {
     use super::{Item, View};
     pub type Key = u32;
     const NO: &str = "PC Maxxer works on Windows, Linux and macOS.";
+    pub fn shown_by(_: &[u32]) -> Vec<(String, String)> {
+        Vec::new()
+    }
     pub fn observe() -> Result<View, String> {
         Err(NO.into())
     }
@@ -912,6 +1020,9 @@ mod imp {
     }
     pub fn insert(_: &Item, _: &str) -> bool {
         false
+    }
+    pub fn holding() -> usize {
+        0
     }
     pub fn adapt_keys(s: &str) -> String {
         s.to_string()
@@ -1175,6 +1286,10 @@ fn changes(v: View, s: &mut Screen, old_title: &str, most: usize) -> (String, bo
     }
     s.windows = v.windows;
     (text, false, same)
+}
+
+pub fn shown_by(pids: &[u32]) -> Vec<(String, String)> {
+    imp::shown_by(pids)
 }
 
 pub fn look() -> Result<String, String> {
@@ -1549,11 +1664,33 @@ fn risky_open(target: &str) -> bool {
     base.ends_with(".exe") && ["setup", "install", "uninst", "update"].iter().any(|w| base.contains(w))
 }
 
+static JUST_OPENED: AtomicBool = AtomicBool::new(false);
+
+fn clean_page() -> Result<&'static str, String> {
+    let n = imp::holding();
+    if n == 0 {
+        return Ok("");
+    }
+    let keys: Vec<imp::Key> = imp::adapt_keys("ctrl+n").split('+').filter_map(imp::vk_of).collect();
+    imp::chord(&keys);
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(150));
+        if !cfg!(windows) {
+            let _ = look_changes(true);
+        }
+        if imp::holding() == 0 {
+            return Ok(" A text of the user was open there, so this went into a new one.");
+        }
+    }
+    Err(format!("this window already holds a text of the user with {n} characters, so nothing was typed. Open a new document in it first, or ask the user"))
+}
+
 pub fn act(c: &ToolCall) -> Result<String, String> {
     if STOP.load(Ordering::SeqCst) {
         return Err("stopped: the user pressed Esc".into());
     }
     let action = arg(c, "action").unwrap_or("look").trim().to_lowercase();
+    let fresh = if matches!(action.as_str(), "look" | "observe" | "screen" | "wait") { false } else { JUST_OPENED.swap(false, Ordering::SeqCst) };
     imp::real_foreground();
     let brief = yes(c, "brief");
     let confirmed = yes(c, "confirmed");
@@ -1597,6 +1734,7 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             if num(c, "id").is_none() && imp::secure() {
                 return Err("that is a password field; the user types passwords themselves".into());
             }
+            let apart = if fresh && !confirmed { clean_page()? } else { "" };
             let mut placed = false;
             if num(c, "id").is_some() {
                 let ((x, y), it) = target(c, "id", "x", "y")?;
@@ -1628,7 +1766,7 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                     return Ok(format!("Typed {} characters, but Enter has not gone through yet. {n}", text.chars().count()));
                 }
             }
-            format!("Typed {} characters{}.", text.chars().count(), if enter { " and pressed Enter" } else { "" })
+            format!("Typed {} characters{}.{apart}", text.chars().count(), if enter { " and pressed Enter" } else { "" })
         }
         "key" | "keys" | "hotkey" => {
             let steps = key_steps(arg(c, "keys").or(arg(c, "text")).unwrap_or(""))?;
@@ -1731,6 +1869,8 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 return Ok(format!("Opened {what}. It comes from the Snap Store, which keeps its controls hidden from PC Maxxer, so PC Maxxer cannot read or click inside it. Tell the user it is open and that they can take it from there."));
             }
             let came = wait_change(&before, 150, 650) || raise_new(&had) || wait_change(&before, 50, 1200) || raise_new(&had) || wait_change(&before, 50, 2500) || raise_new(&had);
+            let file = what.contains(['\\', '/']) || what.rsplit_once('.').map(|(_, e)| (2..=5).contains(&e.len()) && e.chars().all(char::is_alphanumeric) && e != "exe").unwrap_or(false);
+            JUST_OPENED.store(site.is_none() && !file, Ordering::SeqCst);
             if came {
                 wait_calm(if brief { 1200 } else { 2500 });
                 format!("Opened {what}.")

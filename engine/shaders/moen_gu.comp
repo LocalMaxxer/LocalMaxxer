@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
@@ -23,6 +24,14 @@ layout(push_constant) uniform P {
     uint lne;
 } p;
 
+#ifdef TWO
+#define KG (p.kind & 255u)
+#define KU (p.kind >> 8)
+#else
+#define KG p.kind
+#define KU p.kind
+#endif
+
 shared float red[2 * 8 * 8];
 
 void main() {
@@ -37,25 +46,25 @@ void main() {
     uint bb = (p.lne + ex) * (2u * p.rows + p.cols);
     float ag[8];
     float au[8];
-    for (uint t = 0u; t < 8u; t++) {
+    [[unroll]] for (uint t = 0u; t < 8u; t++) {
         ag[t] = 0.0;
         au[t] = 0.0;
     }
     uint xrow[8];
-    for (uint t = 0u; t < 8u; t++) xrow[t] = t < pc ? p.pairs.v[ps + t] * p.cols : 0u;
+    [[unroll]] for (uint t = 0u; t < 8u; t++) xrow[t] = t < pc ? p.pairs.v[ps + t] * p.cols : 0u;
     float vg[8];
     float vu[8];
     uint nsub = p.cols / 32u;
     for (uint j = gl_LocalInvocationID.x; j < nsub; j += 64u) {
         uint k0 = j * 32u;
         for (uint part = 0u; part < 4u; part++) {
-            dec8x(gw, p.grid, p.kind, p.cols, r, k0, part, vg);
-            dec8x(uw, p.grid, p.kind, p.cols, r, k0, part, vu);
+            dec8x(gw, p.grid, KG, p.cols, r, k0, part, vg);
+            dec8x(uw, p.grid, KU, p.cols, r, k0, part, vu);
             uint xo = k0 + part * 8u;
             for (uint t = 0u; t < pc; t++) {
                 float sg = 0.0;
                 float su = 0.0;
-                for (uint e = 0u; e < 8u; e++) {
+                [[unroll]] for (uint e = 0u; e < 8u; e++) {
                     float xv = p.x.v[xrow[t] + xo + e];
                     sg += vg[e] * xv;
                     su += vu[e] * xv;

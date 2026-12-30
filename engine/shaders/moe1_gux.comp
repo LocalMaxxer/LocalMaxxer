@@ -34,6 +34,14 @@ const uint XMAX = 5120u;
 const uint XMAX = 3072u;
 #endif
 
+#ifdef TWO
+#define KG (p.kind & 255u)
+#define KU (p.kind >> 8)
+#else
+#define KG p.kind
+#define KU p.kind
+#endif
+
 shared vec4 xs[(XMAX / 32u) * 9u];
 shared float red[256u * R * 2u];
 
@@ -74,8 +82,8 @@ void main() {
         [[unroll]] for (uint r = 0u; r < R; r++) {
             uint row = r0 + r;
             if (row < p.rows) {
-                ag[r] += xsub_r(p.kind, gw, p.grid, row, p.cols, j, xr);
-                au[r] += xsub_r(p.kind, uw, p.grid, row, p.cols, j, xr);
+                ag[r] += xsub_r(KG, gw, p.grid, row, p.cols, j, xr);
+                au[r] += xsub_r(KU, uw, p.grid, row, p.cols, j, xr);
             }
         }
     }

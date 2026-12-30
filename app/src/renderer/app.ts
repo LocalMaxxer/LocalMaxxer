@@ -1,12 +1,14 @@
 import { Bench, HwReport, Plan, initEvents, on, send } from './api.js';
 import { demoHw, demoPlan, withBits } from './tiers.js';
 import { runMain } from './chat.js';
-import { hasQwen4, initDownloads, onDownloads } from './downloads.js';
+import { hasQwen4, initDownloads, nameFor, onDownloads } from './downloads.js';
 import { h, icon, logo, pcMark, themeMark } from './dom.js';
+import { overButtons } from './cover.js';
 import { playIntro } from './intro.js';
 import { lockScreen, setupPin } from './lock.js';
 import { askUpdate, inTime, showNewVersion } from './newver.js';
 import { runOnboarding } from './onboarding.js';
+import { imageName } from './images.js';
 import { initTips } from './tips.js';
 import * as store from './store.js';
 import { applyTheme, effectiveTheme, onTheme, setThemePref } from './theme.js';
@@ -17,6 +19,7 @@ function titlebar(): HTMLElement {
   let busy = false;
   let offline = false;
   let image = false;
+  let more = 0;
   let imaging = false;
   const pcIc = pcMark(18);
   pcIc.classList.add('dim');
@@ -39,20 +42,21 @@ function titlebar(): HTMLElement {
   const nameOf = (id: string | null) => {
     const plan = store.load<Plan | null>('plan', null);
     const m = plan?.models.find((x) => x.id === id);
-    return m?.short ?? m?.name ?? id ?? '';
+    return m?.short ?? m?.name ?? nameFor(id ?? '') ?? id ?? '';
   };
   const render = () => {
     const on = !!loaded || image;
     pill.classList.toggle('ok', on && !offline);
     pill.classList.toggle('bad', offline);
     pill.classList.toggle('busy', busy || imaging);
-    label.textContent = offline ? 'Engine offline' : imaging ? 'Making an image…' : busy ? 'Loading…' : loaded ? `${withBits(nameOf(loaded), variant)} loaded` : image ? 'Qwen-Image-2.1 loaded' : 'No model loaded';
+    label.textContent = offline ? 'Engine offline' : imaging ? 'Making an image…' : busy ? 'Loading…' : loaded ? `${withBits(nameOf(loaded), variant)}${more ? ` + ${more} more` : ''} loaded` : image ? `${imageName()} loaded` : 'No model loaded';
   };
   on((m) => {
     if (m.type === 'hello') offline = false;
     if (m.type === 'engine_status') offline = !m.running;
     if (m.type === 'model_state') {
       loaded = m.loaded ? (m.model as string) : null;
+      more = Math.max(0, ((m.models as unknown[] | undefined)?.length ?? 0) - 1);
       variant = m.loaded ? ((m.variant as string | null) ?? null) : null;
       image = !!m.image && !m.loaded;
       imaging = !!m.image_busy;
@@ -103,7 +107,9 @@ function titlebar(): HTMLElement {
   render();
   void send({ type: 'hello' });
   pcBtn.append(pcIc);
-  return h('header', { class: 'titlebar' }, h('div', { class: 'brand' }, logo(20), h('span', { class: 'brand-name' }, 'Local', h('b', null, 'Maxxer'))), h('div', { class: 'tb-spacer' }), pill, pcBtn, themeBtn);
+  const mark = h('span', { class: 'brand-mark' }, logo(20));
+  const word = h('span', { class: 'brand-name' }, 'Local', h('b', null, 'Maxxer'));
+  return h('header', { class: 'titlebar' }, h('div', { class: 'brand' }, mark, word), h('div', { class: 'tb-spacer' }), pill, pcBtn, themeBtn);
 }
 document.documentElement.classList.add(`os-${window.lmx.platform === 'darwin' ? 'mac' : window.lmx.platform === 'win32' ? 'win' : 'linux'}`);
 
@@ -132,10 +138,12 @@ async function boot(): Promise<void> {
   shell.append(titlebar(), root);
   const known = store.load<boolean>('onboarded', false) && !window.lmx.onboard && !window.lmx.demo;
   const early = known ? askUpdate() : null;
+  overButtons(true);
   const intro = playIntro(() => {
-    const seen = Array.from(document.querySelectorAll('.start-inner > .logo, .iv-empty > .logo, .lock-logo .logo, .hero-logo .logo')).map((e) => e.getBoundingClientRect());
+    const seen = Array.from(document.querySelectorAll('.start-inner > .logo, .start-inner > .hero-mark > .logo, .iv-empty > .logo, .lock-logo .logo, .hero-logo .logo')).map((e) => e.getBoundingClientRect());
     return seen.find((r) => r.width > 0) ?? null;
   });
+  void intro.finally(() => overButtons(false));
   setWindowIcon();
   const lock = await window.lmx.lockState();
   if (lock?.enabled) store.useVault(await lockScreen(root, lock.max, lock.fails));

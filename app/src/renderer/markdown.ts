@@ -142,10 +142,17 @@ export function openFence(line: string): { lang: string; rest: number } {
   return glued ? { lang: head[1], rest: head[0].length } : { lang: line.trim().slice(3).trim(), rest: line.length };
 }
 
+let openPage: ((html: string) => void) | null = null;
+export const onPage = (fn: (html: string) => void): void => { openPage = fn; };
+
+function pageButton(getText: () => string): HTMLElement {
+  return h('button', { class: 'copy-btn', type: 'button', 'data-tip': 'Open in the browser', onclick: (e: Event) => { e.stopPropagation(); openPage?.(getText()); } }, icon('globe', 14), h('span', null, 'Preview'));
+}
+
 export function codeShell(lang: string, getText: () => string): { block: HTMLElement; code: HTMLElement } {
   const code = h('code', null);
   const block = h('div', { class: 'code-block' },
-    h('div', { class: 'code-head' }, h('span', { class: 'code-lang' }, lang || 'text'), copyButton(getText)),
+    h('div', { class: 'code-head' }, h('span', { class: 'code-lang' }, lang || 'text'), h('span', { class: 'code-acts' }, /^x?html?$/i.test(lang) ? pageButton(getText) : null, copyButton(getText))),
     h('pre', { class: 'code', 'data-lang': lang || null }, code),
   );
   return { block, code };

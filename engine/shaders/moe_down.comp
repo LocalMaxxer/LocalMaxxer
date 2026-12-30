@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
@@ -40,18 +41,18 @@ void main() {
     uint wrow = r0 + lr;
     bool has_x = lr < pc;
     float acc[16];
-    for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
     float v[8];
     for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
         if (wrow < p.rows) {
             dec8x(dw, p.grid, p.kind, p.cols, wrow, k0, part, v);
         } else {
-            for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
+            [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
         }
-        for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 64u + lr] = v[e];
+        [[unroll]] for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 64u + lr] = v[e];
         if (has_x) {
             uint xb = (ps + lr) * p.cols + k0 + part * 8u;
-            for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = p.hh.v[xb + e];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = p.hh.v[xb + e];
         } else {
             for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = 0.0;
         }
@@ -73,10 +74,10 @@ void main() {
         }
         barrier();
     }
-    for (uint i = 0u; i < 4u; i++) {
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
         uint row = r0 + tr + 16u * i;
         if (row >= p.rows) continue;
-        for (uint j = 0u; j < 4u; j++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
             uint lt = tt + 16u * j;
             if (lt >= pc) continue;
             uint pi = ps + lt;

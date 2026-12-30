@@ -28,9 +28,9 @@ float q4k_sub(U32 w, uint row, uint cols, uint j, F32 x, uint xoff) {
     uint xb = xoff + j * 32u;
     float sum = 0.0;
     float xs = 0.0;
-    for (uint k = 0u; k < 8u; k++) {
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
         uint q = w.v[qb + k] >> shift;
-        for (uint e = 0u; e < 4u; e++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
             float xv = x.v[xb + 4u * k + e];
             sum += float((q >> (8u * e)) & 0xFu) * xv;
             xs += xv;
@@ -53,7 +53,7 @@ void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out
         uint m = su.v[so + 64u + b * 32u + (lane >> 1)] >> (16u * (lane & 1u));
         float s = uintBitsToFloat(su.v[so + lane]) * exp2(float(m & 0xFFu) * -0.0625);
         float z = float((m >> 8) & 0xFFu) * 0.0625;
-        for (uint e = 0u; e < 4u; e++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
             v[e] = s * (float((a >> (8u * e)) & 15u) - z);
             v[e + 4u] = s * (float((a >> (8u * e + 4u)) & 15u) - z);
         }
@@ -65,27 +65,27 @@ void dec8(U32 w, F32 sc, uint kind, uint cols, uint row, uint k0, uint part, out
         float d = sc.v[row * (cols >> 5) + (k0 >> 5)];
         uint a = w.v[base];
         uint b = w.v[base + 1u];
-        for (uint e = 0u; e < 4u; e++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
             v[e] = s8(a, e) * d;
             v[e + 4u] = s8(b, e) * d;
         }
     } else if (kind == 1u) {
         uint base = row * (cols >> 1) + (k0 >> 1) + part * 4u;
-        for (uint e = 0u; e < 4u; e++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
             uint x = w.v[base + e];
             v[2u * e] = uintBitsToFloat(x << 16);
             v[2u * e + 1u] = uintBitsToFloat(x & 0xFFFF0000u);
         }
     } else if (kind == 2u) {
         uint base = row * cols + k0 + part * 8u;
-        for (uint e = 0u; e < 8u; e++) v[e] = uintBitsToFloat(w.v[base + e]);
+        [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = uintBitsToFloat(w.v[base + e]);
     } else if (kind == 4u) {
         uint bo = (row * (cols >> 5) + (k0 >> 5)) * 18u;
         uint dw = w.v[bo >> 2];
         float d = unpackHalf2x16((bo & 2u) != 0u ? (dw >> 16) : (dw & 0xFFFFu)).x;
         uint qo = bo + 2u + (part & 1u) * 8u;
         uint sh = (part >> 1) * 4u;
-        for (uint e = 0u; e < 8u; e++) {
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
             uint o = qo + e;
             uint by = (w.v[o >> 2] >> (8u * (o & 3u))) & 0xFFu;
             v[e] = (float((by >> sh) & 15u) - 8.0) * d;
@@ -117,7 +117,7 @@ void dec8_q4k(U32 w, uint cols, uint row, uint k0, uint part, out float v[8]) {
         uint shift = 4u * (s & 1u);
         uint a = w.v[qb] >> shift;
         uint b = w.v[qb + 1u] >> shift;
-        for (uint e = 0u; e < 4u; e++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
             v[e] = d * float((a >> (8u * e)) & 0xFu) - m;
             v[e + 4u] = d * float((b >> (8u * e)) & 0xFu) - m;
         }
@@ -315,7 +315,7 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
         uint g = g1s(grid, rb(w, blk + 2u + 4u * ib + l) | (((h >> (3u * l)) & 7u) << 8));
         float dl = d * float(2u * ((h >> 12) & 7u) + 1u);
         float sh = (h & 0x8000u) != 0u ? -1.125 : -0.875;
-        for (uint e = 0u; e < 8u; e++) v[e] = dl * (float((g >> (2u * e)) & 3u) + sh);
+        [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = dl * (float((g >> (2u * e)) & 3u) + sh);
         return;
     }
 #endif
@@ -369,7 +369,7 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
         uint shift = l < 2u ? 0u : 4u;
         uint a = rw(w, qb);
         uint b = rw(w, qb + 4u);
-        for (uint e = 0u; e < 4u; e++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
             uint n0 = (a >> (8u * e + shift)) & 15u;
             uint n1 = (b >> (8u * e + shift)) & 15u;
             v[e] = db * s8(grid.v[GKV + (n0 >> 2)], n0 & 3u);
@@ -377,7 +377,7 @@ void iq8(uint kind, U32 w, U32 grid, uint blk, uint ib, uint l, out float v[8]) 
         }
         return;
     }
-    for (uint e = 0u; e < 4u; e++) {
+    [[unroll]] for (uint e = 0u; e < 4u; e++) {
         float g0 = db * float((lo >> (8u * e)) & 0xFFu);
         float g1 = db * float((hi >> (8u * e)) & 0xFFu);
         v[e] = (s & (1u << e)) != 0u ? -g0 : g0;
@@ -398,7 +398,7 @@ void dec8x(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
         uint h0;
         uint h1;
         kq8(kind, w, row, cols, k0 >> 5, part, sc, mn, q0, q1, h0, h1);
-        for (uint e = 0u; e < 4u; e++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
             v[e] = sc * kq_unpack(kind, q0, e) - mn;
             v[e + 4u] = sc * kq_unpack(kind, q1, e) - mn;
         }
@@ -411,7 +411,7 @@ void dec8x(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
 #endif
         uint jj = k0 >> 5;
         uint kb = kq_blk(kind, row, cols, jj);
-        for (uint e = 0u; e < 8u; e++) v[e] = kq_val(kind, w, kb, jj & 7u, part * 8u + e);
+        [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = kq_val(kind, w, kb, jj & 7u, part * 8u + e);
         return;
     }
     uint bsz = iq_bsz(kind);
@@ -422,7 +422,7 @@ void dec8x(U32 w, U32 grid, uint kind, uint cols, uint row, uint k0, uint part, 
 
 float dot8s(uint lo, uint hi, uint s, F32 x, uint xo) {
     float acc = 0.0;
-    for (uint e = 0u; e < 4u; e++) {
+    [[unroll]] for (uint e = 0u; e < 4u; e++) {
         float a = float((lo >> (8u * e)) & 0xFFu) * x.v[xo + e];
         float b = float((hi >> (8u * e)) & 0xFFu) * x.v[xo + 4u + e];
         acc += ((s >> e) & 1u) != 0u ? -a : a;
@@ -487,7 +487,7 @@ float iq_dot32(uint kind, U32 w, U32 grid, uint blk, uint ib, F32 x, uint xb) {
         uint h = rb(w, blk + 66u + ib);
         uint sg4 = rw(w, blk + 74u + 4u * ib);
         uint sc = rb(w, blk + 106u + ib / 2u);
-        for (uint l = 0u; l < 4u; l++) {
+        [[unroll]] for (uint l = 0u; l < 4u; l++) {
             uint qq = l < 2u ? qa : qb;
             uint sh = 16u * (l & 1u);
             uint lo = grid.v[G3S + (((qq >> sh) & 255u) | ((h << (8u - 2u * l)) & 256u))];
@@ -499,9 +499,9 @@ float iq_dot32(uint kind, U32 w, U32 grid, uint blk, uint ib, F32 x, uint xb) {
     uint shv = rh(w, blk + 2u);
     uint sl = rb(w, blk + 4u + ib / 2u);
     uint ls = ((sl >> (4u * (ib & 1u))) & 15u) | (((shv >> (2u * ib)) & 3u) << 4);
-    for (uint k = 0u; k < 4u; k++) {
+    [[unroll]] for (uint k = 0u; k < 4u; k++) {
         uint q = rw(w, blk + 8u + 16u * ib + 4u * k);
-        for (uint e = 0u; e < 4u; e++) {
+        [[unroll]] for (uint e = 0u; e < 4u; e++) {
             uint n0 = (q >> (8u * e)) & 15u;
             uint n1 = (q >> (8u * e + 4u)) & 15u;
             sum += s8(grid.v[GKV + (n0 >> 2)], n0 & 3u) * x.v[xb + 4u * k + e];
@@ -526,7 +526,7 @@ float xsub(uint kind, U32 w, U32 grid, uint row, uint cols, uint j, F32 x, uint 
             uint xb = xoff + j * 32u + part * 8u;
             float sq = 0.0;
             float sx = 0.0;
-            for (uint e = 0u; e < 4u; e++) {
+            [[unroll]] for (uint e = 0u; e < 4u; e++) {
                 float a = x.v[xb + e];
                 float b = x.v[xb + 4u + e];
                 sq += kq_unpack(kind, q0, e) * a + kq_unpack(kind, q1, e) * b;
@@ -541,9 +541,9 @@ float xsub(uint kind, U32 w, U32 grid, uint row, uint cols, uint j, F32 x, uint 
         uint bk = row * ((cols >> 8) * 50u) + (j >> 3) * 50u;
         float s = 0.0;
         float v[8];
-        for (uint part = 0u; part < 4u; part++) {
+        [[unroll]] for (uint part = 0u; part < 4u; part++) {
             iq8(kind, w, grid, bk, j & 7u, part, v);
-            for (uint e = 0u; e < 8u; e++) s += v[e] * x.v[xoff + j * 32u + part * 8u + e];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) s += v[e] * x.v[xoff + j * 32u + part * 8u + e];
         }
         return s;
     }
@@ -551,7 +551,7 @@ float xsub(uint kind, U32 w, U32 grid, uint row, uint cols, uint j, F32 x, uint 
     if (kind >= 10u) {
         uint kb = kq_blk(kind, row, cols, j);
         float s = 0.0;
-        for (uint l = 0u; l < 32u; l++) s += kq_val(kind, w, kb, j & 7u, l) * x.v[xoff + j * 32u + l];
+        [[unroll]] for (uint l = 0u; l < 32u; l++) s += kq_val(kind, w, kb, j & 7u, l) * x.v[xoff + j * 32u + l];
         return s;
     }
     uint bsz = iq_bsz(kind);

@@ -1,9 +1,35 @@
 import { BaseWindow, BrowserWindow, Rectangle, WebContentsView, clipboard, session } from 'electron';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as fs from 'fs';
 import * as path from 'path';
+import { FarPage, farTargets } from './farPage';
+import { DESIGN, aboutLooks } from './design';
 
-export type SearchEngine = 'duckduckgo' | 'bing' | 'brave';
+const SEARCH = {
+  google: 'https://www.google.com/search?hl=en&q=',
+  duckduckgo: 'https://duckduckgo.com/?q=',
+  bing: 'https://www.bing.com/search?q=',
+  brave: 'https://search.brave.com/search?q=',
+};
+type Site = keyof typeof SEARCH;
+export type SearchEngine = Site | 'mixed';
+export const isEngine = (v: unknown): v is SearchEngine => v === 'mixed' || (typeof v === 'string' && Object.hasOwn(SEARCH, v));
+const WRAPPED = /^https:\/\/www\.google\.[^/]+\/goto\?/;
+const resting = new Map<Site, number>();
+const REST = 15 * 60_000;
+
+function searchOrder(first: SearchEngine): Site[] {
+  const all = (Object.keys(SEARCH) as Site[]).map((s) => ({ s, at: (first === s ? -1 : Math.random()) + ((resting.get(s) ?? 0) > Date.now() ? 2 : 0) }));
+  return all.sort((a, b) => a.at - b.at).map((x) => x.s);
+}
+
+const REJECT = `(() => {
+  if (!/^consent\\./.test(location.hostname)) return false;
+  const all = [...document.querySelectorAll('button, input[type=submit]')];
+  const no = all.find((b) => /^(reject all|alle ablehnen|tout refuser|rechazar todo|rifiuta tutto|rejeitar tudo|alles afwijzen|odbij sve|odrzuc wszystko|odrzuć wszystko)$/i.test((b.innerText || b.value || '').trim())) ?? all[0];
+  no?.click();
+  return !!no;
+})()`;
 
 const PARTITION = 'persist:lmx-agent';
 const MAX_TEXT = 4_000;
@@ -20,22 +46,46 @@ const SNAPSHOT = `((maxText, maxEls, focus, from) => {
   const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 2 && r.height > 2 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0'; };
   document.querySelectorAll('[data-lmx-ref]').forEach((e) => e.removeAttribute('data-lmx-ref'));
   const sel = 'a[href], button, input:not([type=hidden]), textarea, select, [role=button], [role=link], [role=tab], [role=menuitem], [role=checkbox], [role=combobox], [contenteditable=true]';
+  const said = (el) => (el.innerText || '').replace(/\\s+/g, ' ').trim();
+  const roles = /^(row|option|switch|radio|treeitem|textbox|searchbox|menuitemradio|menuitemcheckbox)$/;
+  const plain = (el) => {
+    const tag = el.tagName;
+    if (/^(HTML|HEAD|BODY|SCRIPT|STYLE|OPTION|IFRAME|TEXTAREA)$/.test(tag) || el instanceof SVGElement) return false;
+    const up = el.parentElement ? getComputedStyle(el.parentElement).cursor : '';
+    const cur = getComputedStyle(el).cursor;
+    const clicks = tag === 'SUMMARY' || el.hasAttribute('onclick') || cur === 'pointer' && (up !== 'pointer' || roles.test(el.getAttribute('role') || ''));
+    const types = !clicks && (el.isContentEditable ? !(el.parentElement && el.parentElement.isContentEditable) : cur === 'text' && up !== 'text');
+    if (!clicks && !types || el.parentElement && el.parentElement.closest('[data-lmx-ref]:not([data-lmx-ref=""])')) return false;
+    const words = said(el);
+    if (types) return el.isContentEditable || words.length > 0 && words.length <= 60;
+    if (!words) return !!(el.getAttribute('aria-label') || el.getAttribute('title'));
+    let inner = 0;
+    for (const c of el.querySelectorAll(sel)) inner += said(c).length;
+    return !inner || words.length - inner > 2;
+  };
   const els = [];
   let n = 0;
-  for (const el of document.querySelectorAll(sel)) {
-    if (n >= maxEls) break;
-    if (!vis(el)) continue;
-    const r = el.getBoundingClientRect();
-    if (r.bottom < -200 || r.top > innerHeight * 3) continue;
+  let more = 0;
+  const all = document.querySelectorAll('*');
+  for (const el of all.length <= 12000 ? all : document.querySelectorAll(sel)) {
+    if (n >= 800) break;
+    const real = el.matches(sel);
+    if (!real && !plain(el) || !vis(el)) continue;
     n += 1;
     el.setAttribute('data-lmx-ref', String(n));
+    const r = el.getBoundingClientRect();
+    if (els.length >= maxEls || r.bottom < -200 || r.top > innerHeight * 3) {
+      more += 1;
+      continue;
+    }
     const tag = el.tagName.toLowerCase();
     const type = (el.getAttribute('type') || '').toLowerCase();
-    const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'input' ? (type || 'text') + ' field' : tag === 'textarea' ? 'text area' : tag === 'select' ? 'dropdown' : tag);
-    const name = (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
+    const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'input' ? (type || 'text') + ' field' : tag === 'textarea' || el.isContentEditable ? 'text area' : tag === 'select' ? 'dropdown' : real ? tag : 'item');
+    const name = (el.getAttribute('aria-label') || el.innerText || (type === 'password' ? '' : el.value) || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
     const val = (tag === 'input' || tag === 'textarea') && type !== 'password' && el.value ? ' = "' + String(el.value).slice(0, 40) + '"' : '';
-    els.push('[' + n + '] ' + role + (name ? ' "' + name + '"' : '') + val);
+    if (name || tag !== 'a') els.push('[' + n + '] ' + role + (name ? ' "' + name + '"' : '') + val);
   }
+  if (more) els.push('(' + more + ' more, use find to get them)');
   let pick = null;
   let best = 0;
   for (const c of document.querySelectorAll('main, [role="main"], article')) { const n = (c.innerText || '').length; if (n > best) { best = n; pick = c; } }
@@ -43,9 +93,38 @@ const SNAPSHOT = `((maxText, maxEls, focus, from) => {
   if (!pick || (best < 1500 && bodyN > best * 2)) pick = document.body;
   let text = '';
   if (pick) {
-    const clone = pick.cloneNode(true);
-    clone.querySelectorAll('script,style,noscript,svg,iframe,nav,footer,form,[aria-hidden="true"]').forEach((e) => e.remove());
-    text = (clone.innerText || clone.textContent || '').replace(/\\n{3,}/g, '\\n\\n').replace(/[ \\t]{2,}/g, ' ').trim();
+    const out = [];
+    const few = pick.getElementsByTagName('*').length <= 15000;
+    const size = (pick.innerText || '').length;
+    const line = () => { if (out.length && !out[out.length - 1].endsWith('\\n')) out.push('\\n'); };
+    const go = (node, pre) => {
+      for (const c of node.childNodes) {
+        if (c.nodeType === 3) {
+          if (c.data) out.push(pre ? c.data : c.data.replace(/\\s+/g, ' '));
+          continue;
+        }
+        if (c.nodeType !== 1) continue;
+        const tag = c.tagName.toUpperCase();
+        if (/^(SCRIPT|STYLE|NOSCRIPT|SVG|IFRAME|NAV|FOOTER|TEMPLATE)$/.test(tag) || c.getAttribute('aria-hidden') === 'true') continue;
+        if (tag === 'FORM' && (c.innerText || '').length < size * 0.4) continue;
+        if (tag === 'BR') {
+          out.push('\\n');
+          continue;
+        }
+        const css = few ? getComputedStyle(c) : null;
+        if (css && /^(absolute|fixed)$/.test(css.position) && (css.display === 'none' || css.visibility === 'hidden')) continue;
+        const show = css ? css.display : /^(A|ABBR|B|BDI|CITE|CODE|EM|FONT|I|KBD|LABEL|MARK|Q|S|SMALL|SPAN|STRONG|SUB|SUP|TIME|U)$/.test(tag) ? 'inline' : /^(TD|TH)$/.test(tag) ? 'table-cell' : 'block';
+        const cell = show === 'table-cell';
+        const block = !cell && !show.startsWith('inline') && show !== 'contents';
+        if (block) line();
+        go(c, css ? /^(pre|break-spaces)/.test(css.whiteSpace) : pre || tag === 'PRE');
+        if (block) line();
+        else if (cell && c.nextElementSibling) out.push(' | ');
+        else if (show !== 'inline' && show !== 'contents') out.push(' ');
+      }
+    };
+    go(pick, false);
+    text = out.join('').replace(/[ \\t]{2,}/g, ' ').replace(/ ?\\n ?/g, '\\n').replace(/\\|\\n(\\| ?)*/g, '| ').replace(/(\\| )+(?=\\| )/g, '').replace(/\\n(\\| ?)+/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
   }
   const blocked = /unusual traffic|captcha|are you a robot|verify you are human|press and hold/i.test((document.body && document.body.innerText || '').slice(0, 4000));
   const total = text.length;
@@ -105,19 +184,40 @@ const RESULTS = `(() => {
   const out = [];
   const seen = new Set();
   const host = location.hostname.replace(/^www\\./, '');
-  const add = (a, s) => {
-    if (!a || !/^https?:/.test(a.href) || seen.has(a.href)) return;
-    try { if (new URL(a.href).hostname.endsWith(host)) return; } catch { return; }
-    const title = (a.innerText || '').trim();
+  const real = (href) => {
+    try {
+      const u = new URL(href);
+      const q = u.searchParams;
+      const b = /(^|\\.)bing\\.com$/.test(u.hostname) && u.pathname.startsWith('/ck/') ? q.get('u') : null;
+      if (b && b.startsWith('a1')) return new TextDecoder().decode(Uint8Array.from(atob(b.slice(2).replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0)));
+      if (/(^|\\.)google\\./.test(u.hostname) && u.pathname === '/url') return q.get('q') || q.get('url') || href;
+      if (/(^|\\.)duckduckgo\\.com$/.test(u.hostname) && u.pathname.startsWith('/l/')) return q.get('uddg') || href;
+    } catch {}
+    return href;
+  };
+  const add = (a, s, name, site) => {
+    const href = a ? real(a.href) : '';
+    if (!/^https?:/.test(href) || seen.has(href)) return;
+    try { const u = new URL(href); if (u.hostname.endsWith(host) && u.pathname !== '/goto') return; } catch { return; }
+    const title = (name || a.innerText || '').trim();
     if (title.length < 3) return;
-    seen.add(a.href);
-    out.push({ title, url: a.href, snippet: s ? (s.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 260) : '' });
+    seen.add(href);
+    out.push({ title, url: href, site: site || '', snippet: s ? (s.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 260) : '' });
   };
   document.querySelectorAll('article[data-testid="result"]').forEach((r) => add(r.querySelector('a[data-testid="result-title-a"]'), r.querySelector('[data-result="snippet"]')));
   document.querySelectorAll('li.b_algo').forEach((r) => add(r.querySelector('h2 a'), r.querySelector('.b_caption p, p')));
   document.querySelectorAll('#results .snippet, [data-type="web"]').forEach((r) => add(r.querySelector('a[href^="http"]'), r.querySelector('.snippet-description, .generic-snippet, p')));
+  document.querySelectorAll('#search h3, #rso h3').forEach((t) => {
+    const a = t.closest('a[href]');
+    if (!a || a.closest('#tads, #bottomads')) return;
+    let box = a;
+    for (let i = 0; i < 6 && box.parentElement && (box.innerText || '').length < t.innerText.length + 120; i++) box = box.parentElement;
+    const rest = (box.innerText || '').replace(a.innerText || '', '').trim();
+    const site = /(?:[a-z0-9-]+\\.)+[a-z]{2,}/i.exec(a.querySelector('cite')?.innerText || box.querySelector('cite')?.innerText || '');
+    if (site) add(a, { innerText: rest }, t.innerText, site[0].toLowerCase());
+  });
   if (out.length < 3) document.querySelectorAll('a[href^="http"]').forEach((a) => { if (out.length < 6 && (a.innerText || '').trim().length > 25) add(a, null); });
-  const blocked = /unusual traffic|captcha|are you a robot|verify you are human/i.test((document.body && document.body.innerText || '').slice(0, 4000));
+  const blocked = !out.length && (location.pathname.startsWith('/sorry') || /unusual traffic|captcha|are you a robot|verify you are human|one last step|solve the challenge|confirm this search was made by a human|request has been refused/i.test((document.body && document.body.innerText || '').slice(0, 4000)));
   return { results: out.slice(0, 6), blocked };
 })()`;
 
@@ -125,7 +225,12 @@ interface Tab {
   view: WebContentsView;
   parent: BaseWindow | null;
   cdp: boolean;
+  notes: string[];
+  far?: FarPage;
 }
+
+const urlOf = (t: Tab): string => t.far?.url ?? t.view.webContents.getURL();
+const titleOf = (t: Tab): string => t.far?.title ?? t.view.webContents.getTitle();
 
 export interface BrowserState {
   tabs: { title: string; url: string; loading: boolean }[];
@@ -163,14 +268,47 @@ function hostName(url: string): string {
 function blockedHost(url: string): boolean {
   try {
     const h = new URL(url).hostname;
-    return /^(localhost|127\.|10\.|192\.168\.|169\.254\.|0\.|\[?::1\]?$)/.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
+    return /^(10\.|192\.168\.|169\.254\.|0\.)/.test(h) || /^172\.(1[6-9]|2\d|3[01])\./.test(h);
   } catch {
     return true;
   }
 }
 
+export function onThisPc(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === 'file:' || /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(u.hostname) || u.hostname.endsWith('.localhost');
+  } catch {
+    return false;
+  }
+}
+
+function localFile(raw: string, workspace?: string): string | null {
+  const t = raw.trim().replace(/^["']|["']$/g, '');
+  let p = t;
+  if (/^file:/i.test(t)) {
+    try {
+      p = fileURLToPath(t);
+    } catch {
+      p = decodeURIComponent(t.replace(/^file:\/*/i, process.platform === 'win32' ? '' : '/'));
+    }
+  } else if (/^[a-z][a-z0-9+.-]+:/i.test(t)) return null;
+  const full = path.isAbsolute(p) ? p : workspace ? path.resolve(workspace, p) : null;
+  if (!full) return null;
+  if (fs.existsSync(full)) return full;
+  const near = workspace ? path.join(workspace, path.basename(p)) : '';
+  if (near && path.extname(near) && fs.existsSync(near)) return near;
+  return path.isAbsolute(p) ? full : null;
+}
+
+export const agentSessions = new Set<Electron.Session>();
+
 export class AgentBrowser {
-  engine: SearchEngine = 'duckduckgo';
+  engine: SearchEngine = 'mixed';
+  private links = new Map<string, string>();
+  private linked = 0;
+  used = Date.now();
+  private clip = '';
   private tabs: Tab[] = [];
   private active = -1;
   private host: BrowserWindow | null = null;
@@ -182,15 +320,19 @@ export class AgentBrowser {
   private downloadDir = '';
   private lastDownload: { resolve: (p: string | null) => void } | null = null;
   private from = 0;
+  private failed = '';
+  private status = 0;
+  private typed: { ref: number; text: string } | null = null;
 
-  constructor(onState: (s: BrowserState) => void) {
+  constructor(onState: (s: BrowserState) => void, private readonly partition = PARTITION) {
     this.onState = onState;
   }
 
   private ses() {
-    const s = session.fromPartition(PARTITION);
+    const s = session.fromPartition(this.partition);
     if (this.sesReady) return s;
     this.sesReady = true;
+    agentSessions.add(s);
     s.setUserAgent(chromeUA(), 'en-US,en;q=0.9');
     s.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
     s.setPermissionCheckHandler(() => false);
@@ -216,7 +358,7 @@ export class AgentBrowser {
   }
 
   state(): BrowserState {
-    return { tabs: this.tabs.map((t) => ({ title: t.view.webContents.getTitle() || 'New tab', url: t.view.webContents.getURL(), loading: t.view.webContents.isLoading() })), active: this.active, busy: this.busy };
+    return { tabs: this.tabs.map((t) => ({ title: titleOf(t) || 'New tab', url: urlOf(t), loading: t.view.webContents.isLoading() })), active: this.active, busy: this.busy };
   }
 
   private emit() {
@@ -248,6 +390,7 @@ export class AgentBrowser {
   }
 
   private async cdp(t: Tab, method: string, params: Record<string, unknown> = {}): Promise<any> {
+    if (t.far) return t.far.send(method, params);
     const d = t.view.webContents.debugger;
     if (!t.cdp) {
       try {
@@ -264,7 +407,7 @@ export class AgentBrowser {
 
   private newTab(): Tab {
     this.ses();
-    const view = new WebContentsView({ webPreferences: { partition: PARTITION, sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, backgroundThrottling: false, autoplayPolicy: 'user-gesture-required' } });
+    const view = new WebContentsView({ webPreferences: { partition: this.partition, sandbox: true, contextIsolation: true, nodeIntegration: false, spellcheck: false, backgroundThrottling: false, autoplayPolicy: 'user-gesture-required' } });
     view.setBackgroundColor('#ffffff');
     const wc = view.webContents;
     wc.setAudioMuted(true);
@@ -278,7 +421,19 @@ export class AgentBrowser {
       return { action: 'deny' };
     });
     for (const ev of ['did-start-loading', 'did-stop-loading', 'page-title-updated', 'did-navigate', 'did-navigate-in-page'] as const) wc.on(ev as 'did-stop-loading', () => this.emit());
-    const tab: Tab = { view, parent: null, cdp: false };
+    const tab: Tab = { view, parent: null, cdp: false, notes: [] };
+    wc.on('did-navigate', (_e, _url, code) => {
+      this.status = code;
+    });
+    wc.on('did-start-navigation', (e) => {
+      if (e.isMainFrame && !e.isSameDocument) tab.notes = [];
+    });
+    wc.on('console-message', (e) => {
+      if (e.level !== 'error' || tab.notes.length >= 12) return;
+      const at = e.sourceId ? ` (${e.sourceId.split('/').pop()}:${e.lineNumber})` : '';
+      const line = `${e.message.replace(/%c/g, '').replace(/\s+/g, ' ').slice(0, 300)}${at}`;
+      if (!tab.notes.includes(line)) tab.notes.push(line);
+    });
     this.tabs.push(tab);
     this.place(tab, false);
     return tab;
@@ -299,9 +454,22 @@ export class AgentBrowser {
     this.emit();
   }
 
-  setHost(host: BrowserWindow) {
+  setHost(host: BrowserWindow | null) {
     this.host = host;
-    for (const ev of ['minimize', 'restore', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'] as const) host.on(ev as 'minimize', () => this.layout());
+  }
+
+  relayout() {
+    if (this.tabs.length) this.layout();
+  }
+
+  idle(): boolean {
+    return !this.busy && this.tabs.length > 0;
+  }
+
+  async wipe() {
+    this.close();
+    const s = session.fromPartition(this.partition);
+    await Promise.allSettled([s.clearStorageData(), s.clearCache()]);
   }
 
   show(bounds: Rectangle | null) {
@@ -318,7 +486,10 @@ export class AgentBrowser {
     } else if (action === 'reload') wc?.reload();
     else if (action === 'go' && typeof arg === 'string' && arg.trim()) {
       let url = arg.trim();
-      if (!/^https?:\/\//i.test(url)) url = /^[^\s/]+\.[^\s/]{2,}(\/.*)?$/.test(url) ? `https://${url}` : `https://duckduckgo.com/?q=${encodeURIComponent(url)}`;
+      const file = localFile(url);
+      if (file && fs.existsSync(file)) url = pathToFileURL(file).toString();
+      else if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/i.test(url)) url = `http://${url}`;
+      else if (!/^https?:\/\//i.test(url)) url = /^[^\s/]+\.[^\s/]{2,}(\/.*)?$/.test(url) ? `https://${url}` : `https://duckduckgo.com/?q=${encodeURIComponent(url)}`;
       void this.cur().view.webContents.loadURL(url).catch(() => undefined);
     } else if (action === 'newtab') {
       this.newTab();
@@ -341,6 +512,7 @@ export class AgentBrowser {
     const t = this.tabs[i];
     if (!t) return;
     if (t.parent && !t.parent.isDestroyed()) t.parent.contentView.removeChildView(t.view);
+    t.far?.close();
     t.view.webContents.close();
     this.tabs.splice(i, 1);
     if (this.active >= this.tabs.length) this.active = this.tabs.length - 1;
@@ -349,18 +521,53 @@ export class AgentBrowser {
     this.emit();
   }
 
+  private async reach(url: string): Promise<BrowserResult | null> {
+    let u: URL;
+    try {
+      u = new URL(url);
+    } catch {
+      return null;
+    }
+    if (!onThisPc(url) || !/^https?:$/.test(u.protocol) || !u.port || !/^\/?(json.*)?$/.test(u.pathname)) return null;
+    const list = await farTargets(u.origin);
+    if (!list.length) return null;
+    const near = this.tabs.findIndex((t) => t.far?.open && list.some((x) => x.webSocketDebuggerUrl === t.far?.address));
+    if (near >= 0) this.switchTo(near);
+    else {
+      this.tabs.map((t, i) => (t.far && !t.far.open ? i : -1)).filter((i) => i >= 0).reverse().forEach((i) => this.closeTab(i));
+      const far = await FarPage.attach(u.origin, list[0]);
+      const tab = this.newTab();
+      tab.far = far;
+      void tab.view.webContents.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent('<body style="font:15px system-ui;color:#888;display:grid;place-items:center;height:90vh;margin:0">The model is using the window of the program itself</body>')}`).catch(() => undefined);
+      this.switchTo(this.tabs.length - 1);
+    }
+    await sleep(300);
+    const more = list.length > 1 ? `\nThis program has ${list.length} windows: ${list.map((x) => x.title || x.url).join(' | ')}` : '';
+    return { ok: true, text: `This is the window of the running program itself. click, type, key, read and find work in it like on a page, and what you do there is real.${more}\n\n${await this.snapshot(true, '', 2_600, 30)}`, title: `Opened the window of ${titleOf(this.cur()) || 'the program'}` };
+  }
+
   private async load(url: string) {
+    if (this.cur().far) {
+      this.newTab();
+      this.switchTo(this.tabs.length - 1);
+    }
     const wc = this.cur().view.webContents;
     this.from = 0;
+    this.failed = '';
     const ready = new Promise<void>((resolve) => {
+      const lost = (_e: unknown, code: number, why: string, _url: string, main: boolean) => {
+        if (!main || code === -3) return;
+        this.failed = why || `error ${code}`;
+        done();
+      };
       const done = () => {
         wc.off('dom-ready', done);
-        wc.off('did-fail-load', done);
+        wc.off('did-fail-load', lost);
         wc.off('did-stop-loading', done);
         resolve();
       };
       wc.on('dom-ready', done);
-      wc.on('did-fail-load', done);
+      wc.on('did-fail-load', lost);
       wc.on('did-stop-loading', done);
     });
     void wc.loadURL(url).catch(() => undefined);
@@ -370,6 +577,7 @@ export class AgentBrowser {
   }
 
   private async settle(ms = 400) {
+    if (this.cur().far) return sleep(ms);
     const wc = this.cur().view.webContents;
     const t0 = Date.now();
     while (wc.isLoading() && Date.now() - t0 < 8_000) {
@@ -383,6 +591,7 @@ export class AgentBrowser {
   }
 
   private async consent() {
+    if (this.cur().far) return;
     const wc = this.cur().view.webContents;
     let hit = '';
     try {
@@ -398,6 +607,8 @@ export class AgentBrowser {
   }
 
   private js<T>(code: string, ms = 10_000): Promise<T> {
+    const { far } = this.cur();
+    if (far) return far.js<T>(code, ms);
     const run = this.cur().view.webContents.executeJavaScript(code, true) as Promise<T>;
     return Promise.race([run, sleep(ms).then(() => Promise.reject(new Error('The page stopped responding. Try another page.')))]);
   }
@@ -411,11 +622,22 @@ export class AgentBrowser {
       return `${s.title}\n${s.url}\n\n(This is the end of the page. Answer with what you found.)`;
     }
     const where = s.from > 0 ? `[Characters ${s.from}–${s.from + s.text.length} of ${s.total}]\n` : '';
-    return `${s.title}\n${s.url}\n\n${where}${s.text}${more}\n\nElements:\n${s.elements.join('\n') || '(none)'}${human}`;
+    const { far } = this.cur();
+    if (far) far.title = s.title;
+    const notes = far ? far.notes.splice(0) : onThisPc(s.url) ? this.cur().notes : [];
+    const errors = notes.length ? `\n\nErrors in the console of this page:\n${notes.map((n) => `- ${n}`).join('\n')}` : far || onThisPc(s.url) ? '\n\nNo errors in the console of this page.' : '';
+    return `${s.title}\n${s.url}\n\n${where}${s.text}${more}${errors}\n\nElements:\n${s.elements.join('\n') || '(none)'}${human}`;
   }
 
-  private async point(ref: number): Promise<{ x: number; y: number } | null> {
-    return this.js<{ x: number; y: number } | null>(`(() => { const el = document.querySelector('[data-lmx-ref="${ref}"]'); if (!el) return null; el.scrollIntoView({ block: 'center', inline: 'center' }); const r = el.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+  private async looks(ask: string): Promise<string> {
+    if (!aboutLooks(ask)) return '';
+    const own = !!this.cur().far || onThisPc(urlOf(this.cur()));
+    const d = await this.js<string>(`${DESIGN}(${own})`).catch(() => '');
+    return d ? `\n\nDesign of this page, measured:\n${d}` : '';
+  }
+
+  private async point(ref: number): Promise<{ x: number; y: number; free: boolean } | null> {
+    return this.js<{ x: number; y: number; free: boolean } | null>(`(() => { const el = document.querySelector('[data-lmx-ref="${ref}"]'); if (!el) return null; el.scrollIntoView({ block: 'center', inline: 'center' }); const spots = [el.getBoundingClientRect(), ...el.getClientRects()].filter((r) => r.width > 0 && r.height > 0).flatMap((r) => [[0.5, 0.5], [0.2, 0.5], [0.8, 0.5], [0.5, 0.2], [0.5, 0.8]].map(([a, b]) => ({ x: Math.round(r.left + r.width * a), y: Math.round(r.top + r.height * b) }))); const on = (p) => { const h = document.elementFromPoint(p.x, p.y); return !!h && (h === el || el.contains(h) || !!h.shadowRoot && h.contains(el)); }; const good = spots.find(on); return good ? { ...good, free: true } : spots[0] ? { ...spots[0], free: false } : null; })()`);
   }
 
   private async mouse(ref: number, button: 'left' | 'right' | 'none'): Promise<boolean> {
@@ -424,6 +646,7 @@ export class AgentBrowser {
     const t = this.cur();
     await this.cdp(t, 'Input.dispatchMouseEvent', { type: 'mouseMoved', x: p.x, y: p.y });
     if (button === 'none') return true;
+    if (!p.free && button === 'left') return this.js<boolean>(`(() => { const el = document.querySelector('[data-lmx-ref="${ref}"]'); if (!el) return false; el.focus?.(); el.click(); return true; })()`);
     await sleep(30 + Math.random() * 50);
     await this.cdp(t, 'Input.dispatchMouseEvent', { type: 'mousePressed', x: p.x, y: p.y, button, clickCount: 1 });
     await sleep(30 + Math.random() * 40);
@@ -447,12 +670,12 @@ export class AgentBrowser {
   }
 
   private async labelOf(ref: number): Promise<string> {
-    const s = await this.js<string | null>(`(() => { const el = document.querySelector('[data-lmx-ref="${ref}"]'); if (!el) return null; return (el.getAttribute('aria-label') || el.innerText || el.value || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').replace(/\\s+/g, ' ').trim().slice(0, 48); })()`).catch(() => null);
+    const s = await this.js<string | null>(`(() => { const el = document.querySelector('[data-lmx-ref="${ref}"]'); if (!el) return null; return (el.getAttribute('aria-label') || el.innerText || (el.type === 'password' ? '' : el.value) || el.getAttribute('placeholder') || el.getAttribute('title') || el.getAttribute('alt') || '').replace(/\\s+/g, ' ').trim().slice(0, 48); })()`).catch(() => null);
     return s ? `“${s}”` : `element ${ref}`;
   }
 
-  private notFound(ref: string | undefined): BrowserResult {
-    return { ok: false, text: `There is no element [${ref}]. Use read to get fresh refs.`, title: `Element ${ref} not found` };
+  private async notFound(ref: string | undefined): Promise<BrowserResult> {
+    return { ok: false, text: `There is no element [${ref}]. Use only the numbers in this list:\n\n${await this.snapshot(false).catch(() => '')}`, title: `Element ${ref} not found` };
   }
 
   async run(args: Record<string, string>, ctx: { workspace?: string; focus?: string } = {}): Promise<BrowserResult> {
@@ -462,34 +685,99 @@ export class AgentBrowser {
     if (!['scroll', 'read', 'find', 'copy'].includes(action)) this.from = 0;
     if (ctx.workspace) this.downloadDir = path.join(ctx.workspace, 'Downloads');
     this.busy = VERB[action] ?? 'browsing';
+    this.used = Date.now();
     this.emit();
     try {
       if (action === 'search') {
         const q = String(args.query ?? args.text ?? '').trim();
         if (!q) return { ok: false, text: 'search needs a query.', title: 'Search' };
-        const e = encodeURIComponent(q);
-        await this.load(this.engine === 'bing' ? `https://www.bing.com/search?q=${e}` : this.engine === 'brave' ? `https://search.brave.com/search?q=${e}` : `https://duckduckgo.com/?q=${e}`);
-        let r = await this.js<{ results: { title: string; url: string; snippet: string }[]; blocked: boolean }>(RESULTS);
-        if (!r.results.length && !r.blocked) {
-          await sleep(1000);
-          r = await this.js(RESULTS);
+        type Found = { results: { title: string; url: string; site: string; snippet: string }[]; blocked: boolean };
+        let r: Found = { results: [], blocked: false };
+        let checks = 0;
+        for (const site of searchOrder(this.engine)) {
+          r = { results: [], blocked: false };
+          try {
+            await this.load(SEARCH[site] + encodeURIComponent(q));
+            if (await this.js<boolean>(REJECT).catch(() => false)) await sleep(1200);
+            for (let i = 0; i < 10 && !r.results.length && !r.blocked && !this.failed; i++) {
+              if (i) await sleep(400);
+              r = await this.js<Found>(RESULTS).catch(() => r);
+            }
+            if (r.results.length && r.results.length < 6) {
+              await sleep(500);
+              const more = await this.js<Found>(RESULTS).catch(() => r);
+              if (more.results.length > r.results.length) r = more;
+            }
+            for (const x of r.results) {
+              if (!WRAPPED.test(x.url)) continue;
+              const short = `https://${x.site}/#result-${++this.linked}`;
+              this.links.set(short, x.url);
+              x.url = short;
+            }
+            for (const k of this.links.keys()) {
+              if (this.links.size <= 300) break;
+              this.links.delete(k);
+            }
+          } catch {
+            r = { results: [], blocked: false };
+          }
+          if (r.results.length) {
+            resting.delete(site);
+            break;
+          }
+          resting.set(site, Date.now() + REST);
+          if (r.blocked) checks += 1;
         }
-        if (r.blocked) return { ok: false, text: 'The search page wants a human check. Use ask so the user can complete it in the browser panel.', title: `Search blocked for “${q}”` };
+        if (!r.results.length && checks) return { ok: false, text: 'The search pages want a human check. Use ask so the user can complete it in the browser panel.', title: `Search blocked for “${q}”` };
         if (!r.results.length) return { ok: false, text: 'No results found.', title: `No results for “${q}”` };
         return { ok: true, text: r.results.map((x, i) => `${i + 1}. ${x.title}\n   ${x.url}${x.snippet ? `\n   ${x.snippet}` : ''}`).join('\n'), title: `Searched the web for “${q}”` };
       }
       if (action === 'open' || action === 'newtab') {
         let url = String(args.url ?? args.text ?? '').trim();
-        if (url && !/^https?:\/\//i.test(url)) url = `https://${url}`;
-        if (blockedHost(url)) return { ok: false, text: 'That address is not allowed (it is invalid, or on this PC or its local network).', title: 'Blocked address' };
+        const file = localFile(url, ctx.workspace);
+        if (file) {
+          if (!fs.existsSync(file)) return { ok: false, text: `There is no file ${file} yet. Make it first with the write tool (path and content), then open it.`, title: 'File not found' };
+          if (fs.statSync(file).isDirectory()) return { ok: false, text: `${file} is a folder on this PC, not a web page. Use the read tool with this path to see what is in it.`, title: 'That is a folder' };
+          url = pathToFileURL(file).toString();
+        } else {
+          if (url && !/^https?:\/\//i.test(url)) url = `${/^(localhost|127\.0\.0\.1)(:|\/|$)/i.test(url) ? 'http' : 'https'}://${url}`;
+          if (blockedHost(url)) return { ok: false, text: 'That address is not allowed. Web pages, files on this PC and servers on localhost work, other devices in the local network do not.', title: 'Blocked address' };
+        }
+        const inside = file ? null : await this.reach(url);
+        if (inside) return { ...inside, text: inside.text + (await this.looks(focus)) };
         if (action === 'newtab' || this.active < 0) {
           this.newTab();
           this.switchTo(this.tabs.length - 1);
         }
-        await this.load(url);
-        return { ok: true, text: await this.snapshot(true, focus, 2_600, 10), title: `Opened ${hostName(this.cur().view.webContents.getURL() || url)}` };
+        const via = this.links.get(url);
+        await this.load(via ?? url);
+        const at = () => this.cur().view.webContents.getURL();
+        for (let i = 0; via && WRAPPED.test(at()) && i < 24; i++) {
+          resting.set('google', Date.now() + REST);
+          await sleep(500);
+        }
+        if (via && WRAPPED.test(at())) return { ok: false, text: 'The search page wants a human check before it opens this result. Open another result, search again, or use ask so the user can complete it in the browser panel.', title: `${hostName(url)} did not open` };
+        if (via) {
+          await this.settle();
+          await this.consent();
+        }
+        if (this.failed || this.cur().view.webContents.getURL().startsWith('chrome-error:')) {
+          const hint = /REFUSED/.test(this.failed) ? ' Nothing answers at that address. If it is your own server, check that it is running.' : '';
+          return { ok: false, text: `The page did not load: ${this.failed || 'unknown error'}.${hint}`, title: `${file ? path.basename(file) : hostName(url)} did not load` };
+        }
+        if (onThisPc(url)) await sleep(900);
+        if (this.status >= 400 && !file) {
+          const code = this.status;
+          const h = this.cur().view.webContents.navigationHistory;
+          if (h.canGoBack()) {
+            h.goBack();
+            await this.settle();
+          }
+          return { ok: false, text: `${url} does not exist (error ${code}). Do not guess addresses. Click a link, button or row of a page with click and its number to get further. You are back on the page before:\n\n${await this.snapshot(false)}`, title: `${hostName(url)} has no such page` };
+        }
+        return { ok: true, text: (await this.snapshot(true, focus, 2_600, 10)) + (await this.looks(focus)), title: `Opened ${file ? path.basename(file) : hostName(this.cur().view.webContents.getURL() || url)}` };
       }
-      if (action === 'read') return { ok: true, text: await this.snapshot(true, this.from > 0 ? '' : focus), title: `Read ${this.cur().view.webContents.getTitle() || 'the page'}` };
+      if (action === 'read') return { ok: true, text: (await this.snapshot(true, this.from > 0 ? '' : focus)) + (this.from > 0 ? '' : await this.looks(focus)), title: `Read ${titleOf(this.cur()) || 'the page'}` };
       if (action === 'find') {
         const q = String(args.text ?? args.query ?? '').trim();
         if (!q) return { ok: false, text: 'find needs text.', title: 'Find' };
@@ -514,6 +802,9 @@ export class AgentBrowser {
         if (!(await this.mouse(ref, 'left'))) return this.notFound(args.ref);
         await this.js(`(() => { const el = document.querySelector('[data-lmx-ref="${ref}"]'); if (el && typeof el.select === 'function') el.select(); else if (el && el.isContentEditable) document.execCommand('selectAll'); })()`);
         await this.cdp(this.cur(), 'Input.insertText', { text: String(args.text ?? '') });
+        const search = await this.js<boolean>(`(() => { const el = document.querySelector('[data-lmx-ref="${ref}"]'); if (!el) return false; const s = [el.type, el.getAttribute('role'), el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.name, el.id].join(' ').toLowerCase(); return /search|suche|buscar|rechercher/.test(s); })()`).catch(() => false);
+        this.typed = search ? null : { ref, text: String(args.text ?? '') };
+        if (search) return { ok: true, text: `Typed into the search field [${ref}]. Text in this field only searches. It does not write or send a message. Use key with Enter to search.`, title: `Typed into ${what}` };
         return { ok: true, text: `Typed into [${ref}]. Use key with Enter to submit, or click a button.`, title: `Typed into ${what}` };
       }
       if (action === 'select') {
@@ -541,14 +832,26 @@ export class AgentBrowser {
         return this.notFound(args.ref);
       }
       if (action === 'key') {
-        await this.key(String(args.text ?? 'Enter'));
+        if (this.clip && /^(ctrl|control|cmd|meta)\+v$/i.test(String(args.text ?? '').replace(/\s+/g, ''))) await this.cdp(this.cur(), 'Input.insertText', { text: this.clip });
+        else {
+          const was = this.typed && /^\s*(enter|return)?\s*$/i.test(String(args.text ?? 'Enter')) ? this.typed : null;
+          const look = () => this.js<{ page: string; value: string }>(`(() => { const el = document.querySelector('[data-lmx-ref="${was?.ref}"]'); return { page: location.href + (document.body ? document.body.innerText : ''), value: el ? String(el.value ?? el.innerText ?? '') : '' }; })()`).catch(() => null);
+          const before = was ? await look() : null;
+          await this.key(String(args.text ?? 'Enter'));
+          if (was && before) {
+            await this.settle(700);
+            const after = await look();
+            if (after && after.value.trim() === was.text.trim() && after.page.replace(/\s+/g, ' ') === before.page.replace(/\s+/g, ' ')) return { ok: false, text: `Enter did not send anything: the text is still in the field [${was.ref}] and the page did not change. Click the button that sends it.\n\n${await this.snapshot(false)}`, title: 'Enter sent nothing' };
+          }
+        }
         await this.settle(700);
         return { ok: true, text: await this.snapshot(false), title: `Pressed ${args.text ?? 'Enter'}` };
       }
       if (action === 'copy') {
         const text = await this.js<string | null>(`(() => { const el = ${Number.isFinite(ref) ? `document.querySelector('[data-lmx-ref="${ref}"]')` : 'null'}; const s = el ? (el.value || el.innerText || '') : String(getSelection() || ''); return s; })()`);
         if (text === null) return this.notFound(args.ref);
-        clipboard.writeText(text);
+        this.clip = text;
+        if (this.partition === PARTITION) clipboard.writeText(text);
         return { ok: true, text: text.slice(0, 4000) || '(nothing to copy)', title: `Copied ${text.length} characters from the page` };
       }
       if (action === 'scroll') {
@@ -599,22 +902,24 @@ export class AgentBrowser {
         if (!this.tabs[i]) return { ok: false, text: `There is no tab ${args.index}.`, title: 'No such tab' };
         if (action === 'tab') {
           this.switchTo(i);
-          return { ok: true, text: await this.snapshot(false), title: `Switched to ${this.cur().view.webContents.getTitle() || `tab ${i}`}` };
+          return { ok: true, text: await this.snapshot(false), title: `Switched to ${titleOf(this.cur()) || `tab ${i}`}` };
         }
         this.closeTab(i);
         return { ok: true, text: `Closed tab ${i}.`, title: `Closed a tab` };
       }
-      return { ok: false, text: `Unknown browser action "${action}".`, title: 'Unknown action' };
+      return { ok: false, text: `The browser has no action "${action}". It can search, open, newtab, read, find, click, type, select, key, scroll, back, download, upload and handle tabs. To make a page, save it as a file with the write tool, then show it with action open and url set to the path of that file.`, title: 'Unknown action' };
     } catch (e) {
       return { ok: false, text: String(e instanceof Error ? e.message : e), title: 'Browser error' };
     } finally {
       this.busy = null;
+      this.used = Date.now();
       this.emit();
     }
   }
 
   close(): void {
     for (const t of this.tabs) {
+      t.far?.close();
       try {
         if (t.view.webContents.debugger.isAttached()) t.view.webContents.debugger.detach();
       } catch {}

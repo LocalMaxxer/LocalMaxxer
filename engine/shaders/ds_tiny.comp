@@ -23,7 +23,7 @@ const uint NE = 128u;
 const uint NONE = 0xFFFFFFFFu;
 const uint MOST = 15u;
 
-uvec2 plus(uvec2 a, uint n) {
+uvec2 past(uvec2 a, uint n) {
     uint lo = a.x + n;
     return uvec2(lo, a.y + (lo < a.x ? 1u : 0u));
 }
@@ -87,8 +87,8 @@ void main() {
         if (e == NONE) continue;
         uint i = 2u * (p.layer * NE + e);
         uvec2 g = uvec2(p.at.v[i], p.at.v[i + 1u]);
-        uvec2 u = plus(g, p.off_up);
-        uvec2 d = plus(g, p.off_down);
+        uvec2 u = past(g, p.off_up);
+        uvec2 d = past(g, p.off_down);
         uint tb = nx * 8u;
         p.tab.v[tb] = g.x;
         p.tab.v[tb + 1u] = g.y;

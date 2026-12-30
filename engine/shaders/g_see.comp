@@ -1,0 +1,183 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 128) in;
+
+layout(constant_id = 0) const uint HD = 128u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    F32 q;
+    F32 gate;
+    U32 kc;
+    U32 vc;
+    F32 o;
+    F32 sinks;
+    uint pos;
+    uint n;
+    uint n_head;
+    uint n_kv;
+    float scale;
+    uint window;
+    uint has_sink;
+    uint even;
+} p;
+
+const uint NQ = 16u;
+const uint BLOCKS = HD / 32u;
+const uint WORDS = HD / 4u;
+const uint ROW = HD / 4u + HD / 64u;
+const uint PER = WORDS / 8u;
+const float NONE = -3.3e38;
+
+shared uvec4 qq[NQ * BLOCKS * 2u];
+shared float qd[NQ * BLOCKS];
+shared float ps[NQ * 64u];
+shared float vs[64u * BLOCKS];
+shared float red[128];
+shared float top[NQ];
+shared float all[NQ];
+shared float fade[NQ];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint group = p.n_head / p.n_kv;
+    uint total = group * p.n;
+    uint kvh = gl_WorkGroupID.x % p.n_kv;
+    uint first = gl_WorkGroupID.x / p.n_kv * NQ;
+    uint last = min(first + NQ, total) - 1u;
+    uint hi = p.even != 0u ? p.pos : p.pos + last / group + 1u;
+    uint lo = p.even != 0u ? p.pos : p.pos + first / group + 1u;
+    lo = p.window > 0u && lo > p.window ? lo - p.window : 0u;
+    KVP ks = KVP(uvec2(p.kc.v[0], p.kc.v[1]));
+    KVP vk = KVP(uvec2(p.vc.v[0], p.vc.v[1]));
+    uint step = p.n_kv * ROW;
+    for (uint at = tid; at < NQ * BLOCKS; at += 128u) {
+        uint i = first + at / BLOCKS;
+        uint b = at % BLOCKS;
+        uvec4 a = uvec4(0u);
+        uvec4 c = uvec4(0u);
+        float d = 0.0;
+        if (i < total) {
+            uint from = ((i / group) * p.n_head + kvh * group + i % group) * HD + b * 32u;
+            float x[32];
+            [[unroll]] for (uint e = 0u; e < 32u; e++) x[e] = p.q.v[from + e];
+            float most = 0.0;
+            [[unroll]] for (uint e = 0u; e < 32u; e++) most = max(most, abs(x[e]));
+            float r = most > 0.0 ? 127.0 / most : 0.0;
+            d = most / 127.0 * p.scale;
+            [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                uvec4 u = uvec4(ivec4(roundEven(vec4(x[4u * k], x[4u * k + 1u], x[4u * k + 2u], x[4u * k + 3u]) * r))) & 0xFFu;
+                uint w = u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+                if (k < 4u) a[k] = w; else c[k - 4u] = w;
+            }
+        }
+        qq[at * 2u] = a;
+        qq[at * 2u + 1u] = c;
+        qd[at] = d;
+    }
+    if (tid < NQ) {
+        top[tid] = -3.0e38;
+        all[tid] = 0.0;
+    }
+    barrier();
+    vec4 acc[PER];
+    [[unroll]] for (uint k = 0u; k < PER; k++) acc[k] = vec4(0.0);
+    uint jj = tid & 63u;
+    uint half_q = (tid >> 6) * 8u;
+    uint word = tid % WORDS;
+    uint mine = tid / WORDS * PER;
+    uint part = tid & 7u;
+    uint owner = tid >> 3;
+    for (uint j0 = lo; j0 < hi; j0 += 64u) {
+        uint j = j0 + jj;
+        uint many = min(64u, hi - j0);
+        uint base = j * step + kvh * ROW;
+        float s[8];
+        [[unroll]] for (uint k = 0u; k < 8u; k++) s[k] = 0.0;
+        if (jj < many) {
+            [[unroll]] for (uint b = 0u; b < BLOCKS; b++) {
+                uint w[8];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) w[i] = ks.v[base + b * 8u + i];
+                float d = kv_scale(ks, base, HD, b);
+                [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                    uint at = (half_q + k) * BLOCKS + b;
+                    uvec4 a = qq[2u * at];
+                    uvec4 c = qq[2u * at + 1u];
+                    int t = dotPacked4x8EXT(int(w[0]), int(a.x)) + dotPacked4x8EXT(int(w[1]), int(a.y)) + dotPacked4x8EXT(int(w[2]), int(a.z)) + dotPacked4x8EXT(int(w[3]), int(a.w))
+                        + dotPacked4x8EXT(int(w[4]), int(c.x)) + dotPacked4x8EXT(int(w[5]), int(c.y)) + dotPacked4x8EXT(int(w[6]), int(c.z)) + dotPacked4x8EXT(int(w[7]), int(c.w));
+                    s[k] += d * qd[at] * float(t);
+                }
+            }
+            if (tid < 64u) [[unroll]] for (uint b = 0u; b < BLOCKS; b++) vs[jj * BLOCKS + b] = kv_scale(vk, base, HD, b);
+        }
+        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+            uint i = first + half_q + k;
+            uint end = p.even != 0u ? p.pos : p.pos + i / group + 1u;
+            uint begin = p.window > 0u && end > p.window ? end - p.window : 0u;
+            ps[(half_q + k) * 64u + jj] = i < total && j < end && j >= begin ? s[k] : NONE;
+        }
+        barrier();
+        float m = NONE;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) m = max(m, ps[owner * 64u + part * 8u + e]);
+        red[tid] = m;
+        barrier();
+        if (tid < NQ) {
+            m = top[tid];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) m = max(m, red[tid * 8u + e]);
+            fade[tid] = exp(top[tid] - m);
+            top[tid] = m;
+        }
+        barrier();
+        m = 0.0;
+        float t0 = top[owner];
+        [[unroll]] for (uint e = 0u; e < 8u; e++) {
+            uint at = owner * 64u + part * 8u + e;
+            float v = exp(ps[at] - t0);
+            ps[at] = v;
+            m += v;
+        }
+        red[tid] = m;
+        barrier();
+        if (tid < NQ) {
+            m = all[tid] * fade[tid];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) m += red[tid * 8u + e];
+            all[tid] = m;
+        }
+        [[unroll]] for (uint k = 0u; k < PER; k++) acc[k] *= fade[mine + k];
+        for (uint k = 0u; k < many; k += 8u) {
+            uint w[8];
+            [[unroll]] for (uint i = 0u; i < 8u; i++) w[i] = k + i < many ? vk.v[(j0 + k + i) * step + kvh * ROW + word] : 0u;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                if (k + i < many) {
+                    vec4 v = kv_q4(w[i]) * vs[(k + i) * BLOCKS + (word >> 3)];
+                    [[unroll]] for (uint e = 0u; e < PER; e++) acc[e] += ps[(mine + e) * 64u + k + i] * v;
+                }
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint k = 0u; k < PER; k++) {
+        uint i = first + mine + k;
+        if (i >= total) continue;
+        uint head = kvh * group + i % group;
+        uint out0 = ((i / group) * p.n_head + head) * HD + word * 4u;
+        float f = 1.0;
+        float l = all[mine + k];
+        if (p.has_sink != 0u) {
+            float sk = p.sinks.v[head];
+            float m = max(top[mine + k], sk);
+            f = exp(top[mine + k] - m);
+            l = l * f + exp(sk - m);
+        }
+        [[unroll]] for (uint e = 0u; e < 4u; e++) p.o.v[out0 + e] = acc[k][e] * f / l / (1.0 + exp(-p.gate.v[out0 + e]));
+    }
+}

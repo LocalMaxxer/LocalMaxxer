@@ -82,7 +82,7 @@ export function lockScreen(root: HTMLElement, max: number, fails: number): Promi
     const left = max - fails;
     const pad = pinPad({
       title: 'LocalMaxxer is locked',
-      sub: left < max ? `${left} ${left === 1 ? 'try' : 'tries'} left before everything on this ${PC} is erased.` : 'Enter your PIN to open your chats and jobs.',
+      sub: left < max ? `${left} ${left === 1 ? 'try' : 'tries'} left before everything on this ${PC} is erased.` : 'Enter your PIN to open your chats and bots.',
       onSubmit: async (pin) => {
         const r = await window.lmx.unlock(pin);
         if (r.ok) {
@@ -145,7 +145,7 @@ export function setupPin(onPin: (pin: string) => Promise<boolean>): Promise<bool
         return null;
       },
     });
-    const m = modal(h('div', { class: 'modal-body' }, pad.el, h('div', { class: 'pin-note' }, icon('lock', 13), 'Chats and jobs are encrypted with AES-256 using a key made from your PIN. Three wrong PINs erase everything.')), () => {
+    const m = modal(h('div', { class: 'modal-body' }, pad.el, h('div', { class: 'pin-note' }, icon('lock', 13), 'Chats and bots are encrypted with AES-256 using a key made from your PIN. Three wrong PINs erase everything.')), () => {
       pad.destroy();
       resolve(done);
     });

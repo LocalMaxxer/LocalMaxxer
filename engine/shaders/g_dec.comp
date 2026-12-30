@@ -1,0 +1,158 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 64) in;
+
+layout(constant_id = 0) const uint H = 1u;
+layout(constant_id = 1) const uint WIDE = 256u;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    F32 q;
+    U32 kc;
+    U32 vc;
+    F32 part;
+    uint pos;
+    uint n_kv;
+    uint hd;
+    uint group;
+    float scale;
+    uint kvq;
+    uint window;
+    uint n_head;
+} p;
+
+shared float qv[WIDE * H];
+shared float wt[64u * H];
+shared float vs[2u * WIDE];
+shared float red[64u * H];
+shared float top[H];
+
+void main() {
+    uint h0 = gl_WorkGroupID.x * H;
+    uint sp = gl_WorkGroupID.y;
+    uint ns = gl_NumWorkGroups.y;
+    uint lane = gl_LocalInvocationID.x;
+    uint token = h0 / p.n_head;
+    uint kvh = (h0 - token * p.n_head) / p.group;
+    uint end = p.pos + token + 1u;
+    uint k0 = (p.window > 0u && end > p.window ? end - p.window : 0u) + sp * 64u;
+    uint many = k0 < end ? min(64u, end - k0) : 0u;
+    uint hw = kv_words(p.hd, p.kvq);
+    uint step = p.n_kv * hw;
+    uint row = (k0 + lane) * step + kvh * hw;
+    KVP ks = KVP(uvec2(p.kc.v[0], p.kc.v[1]));
+    KVP vk = KVP(uvec2(p.vc.v[0], p.vc.v[1]));
+    uint blocks = p.hd >> 5;
+    bool on = lane < many;
+    for (uint i = lane; i < p.hd; i += 64u) {
+        [[unroll]] for (uint m = 0u; m < H; m++) qv[m * WIDE + i] = p.q.v[(h0 + m) * p.hd + i];
+    }
+    barrier();
+    float s[H];
+    [[unroll]] for (uint m = 0u; m < H; m++) s[m] = 0.0;
+    if (on) {
+        if (p.kvq == 0u) {
+            for (uint b = 0u; b < hw; b += 8u) {
+                uint w[8];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) w[i] = b + i < hw ? ks.v[row + b + i] : 0u;
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    if (b + i < hw) {
+                        vec2 k = unpackHalf2x16(w[i]);
+                        [[unroll]] for (uint m = 0u; m < H; m++) s[m] += dot(k, vec2(qv[m * WIDE + 2u * (b + i)], qv[m * WIDE + 2u * (b + i) + 1u]));
+                    }
+                }
+            }
+        } else {
+            for (uint b = 0u; b < blocks; b++) {
+                uint w[8];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) w[i] = ks.v[row + b * 8u + i];
+                float d = kv_scale(ks, row, p.hd, b);
+                float t[H];
+                [[unroll]] for (uint m = 0u; m < H; m++) t[m] = 0.0;
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    uint at = b * 32u + i * 4u;
+                    vec4 k = kv_q4(w[i]);
+                    [[unroll]] for (uint m = 0u; m < H; m++) t[m] += dot(k, vec4(qv[m * WIDE + at], qv[m * WIDE + at + 1u], qv[m * WIDE + at + 2u], qv[m * WIDE + at + 3u]));
+                }
+                [[unroll]] for (uint m = 0u; m < H; m++) s[m] += t[m] * d;
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < H; m++) {
+        s[m] = on ? s[m] * p.scale : -3.0e38;
+        float most = subgroupMax(s[m]);
+        if (subgroupElect()) red[m * 64u + gl_SubgroupID] = most;
+    }
+    if (p.kvq != 0u && on) {
+        [[unroll]] for (uint b = 0u; b < WIDE / 32u; b++) {
+            if (b < blocks) vs[lane * (WIDE >> 5) + b] = kv_scale(vk, row, p.hd, b);
+        }
+    }
+    barrier();
+    if (lane < H) {
+        float most = -3.0e38;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) most = max(most, red[lane * 64u + i]);
+        top[lane] = most;
+    }
+    barrier();
+    [[unroll]] for (uint m = 0u; m < H; m++) {
+        float e = on ? exp(s[m] - top[m]) : 0.0;
+        wt[m * 64u + lane] = e;
+        float sum = subgroupAdd(e);
+        if (subgroupElect()) red[m * 64u + gl_SubgroupID] = sum;
+    }
+    barrier();
+    uint out0 = (h0 * ns + sp) * (p.hd + 2u);
+    uint next = ns * (p.hd + 2u);
+    uint first = k0 * step + kvh * hw;
+    if (p.kvq == 0u) {
+        for (uint d = lane; d < hw; d += 64u) {
+            vec2 acc[H];
+            [[unroll]] for (uint m = 0u; m < H; m++) acc[m] = vec2(0.0);
+            for (uint k = 0u; k < many; k += 8u) {
+                uint w[8];
+                [[unroll]] for (uint i = 0u; i < 8u; i++) w[i] = k + i < many ? vk.v[first + (k + i) * step + d] : 0u;
+                [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                    if (k + i < many) [[unroll]] for (uint m = 0u; m < H; m++) acc[m] += wt[m * 64u + k + i] * unpackHalf2x16(w[i]);
+                }
+            }
+            [[unroll]] for (uint m = 0u; m < H; m++) {
+                p.part.v[out0 + m * next + 2u + 2u * d] = acc[m].x;
+                p.part.v[out0 + m * next + 3u + 2u * d] = acc[m].y;
+            }
+        }
+    } else for (uint d = lane; d < p.hd >> 2; d += 64u) {
+        uint b = d >> 3;
+        vec4 acc[H];
+        [[unroll]] for (uint m = 0u; m < H; m++) acc[m] = vec4(0.0);
+        for (uint k = 0u; k < many; k += 8u) {
+            uint w[8];
+            [[unroll]] for (uint i = 0u; i < 8u; i++) w[i] = k + i < many ? vk.v[first + (k + i) * step + d] : 0u;
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                if (k + i < many) {
+                    vec4 v = kv_q4(w[i]) * vs[(k + i) * (WIDE >> 5) + b];
+                    [[unroll]] for (uint m = 0u; m < H; m++) acc[m] += wt[m * 64u + k + i] * v;
+                }
+            }
+        }
+        [[unroll]] for (uint m = 0u; m < H; m++) {
+            [[unroll]] for (uint i = 0u; i < 4u; i++) p.part.v[out0 + m * next + 2u + 4u * d + i] = acc[m][i];
+        }
+    }
+    if (lane < H) {
+        float sum = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) sum += red[lane * 64u + i];
+        p.part.v[out0 + lane * next] = top[lane];
+        p.part.v[out0 + lane * next + 1u] = sum;
+    }
+}

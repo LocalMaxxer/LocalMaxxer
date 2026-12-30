@@ -13,6 +13,64 @@ export interface HubRepo {
   variants: { id: string; label: string; note: string; bytes: number; parts: number; status: string }[];
 }
 
+export interface Found {
+  repo: string;
+  name: string;
+  by: string;
+  maker: string;
+  downloads: number;
+  likes: number;
+  updated: string;
+  arch: string;
+  params: number;
+  context: number;
+  moe: boolean | null;
+  free: boolean;
+  gated: boolean;
+  thinks: boolean;
+  sees?: boolean;
+  media?: 'image' | 'video';
+}
+
+export interface Version {
+  id: string;
+  quant: string;
+  bits: number;
+  bytes: number;
+  parts: number;
+  best: boolean;
+  tok_s: number;
+  place: 'gpu' | 'both' | 'ram' | 'disk';
+  vram_gb: number;
+  ram_gb: number;
+  disk_gb: number;
+}
+
+export interface ModelInfo {
+  repo: string;
+  model: string;
+  name: string;
+  short: string;
+  maker: string;
+  arch: string;
+  moe: boolean;
+  params: number;
+  active: number;
+  layers: number;
+  experts: number;
+  used: number;
+  context: number;
+  context_max: number;
+  tools: boolean;
+  thinks: boolean;
+  sees?: boolean;
+  tuned: boolean;
+  runs: boolean;
+  why: string | null;
+  media?: 'image' | 'video';
+  few?: boolean;
+}
+
 export interface LockState {
   enabled: boolean;
   unlocked: boolean;
@@ -51,15 +109,21 @@ export interface LmxBridge {
   chooseModelsDir(): Promise<{ dir: string; error: string | null } | null>;
   reveal(model: string, variant: string): Promise<boolean>;
   setTheme(colors: { bar: string; symbols: string; back: string }): Promise<boolean>;
+  coverButtons(on: boolean): Promise<boolean>;
   copy(text: string): Promise<boolean>;
   openLink(url: string): Promise<boolean>;
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
   chooseWorkspace(): Promise<string | null>;
-  perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
+  perf(patch?: { maxSpeed?: boolean; later?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   api(on?: boolean): Promise<LocalApi | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
   hubSearch(q: string): Promise<{ hits?: HubHit[]; error?: string } | null>;
+  look(q: string, kind: string): Promise<{ hits: Found[]; note?: string } | { open: string; pick?: string; media?: 'image' | 'video' } | { error: string } | null>;
+  face(name: string): Promise<string | null>;
+  openRepo(repo: string, media?: string): Promise<{ info: ModelInfo; versions: Version[]; downloads: number; likes: number; free: boolean } | { error: string } | null>;
+  importModel(file?: string, again?: string): Promise<{ ok: boolean; model?: string; name?: string; error?: string } | null>;
+  getModel(repo: string, variant: string, media?: string): Promise<{ ok: boolean; model?: string; error?: string }>;
   modelRepos(model: string): Promise<{ repos: string[]; error?: string } | null>;
   hubRepo(repo: string, model?: string): Promise<HubRepo | null>;
   hubAdd(repo: string, variant: string, model?: string): Promise<{ ok: boolean; model?: string; error?: string }>;
@@ -76,6 +140,8 @@ export interface LmxBridge {
   lockNow(): Promise<boolean>;
   panic(): Promise<string[] | null>;
   browserBounds(r: { x: number; y: number; width: number; height: number } | null): Promise<boolean>;
+  browserView(owner: string): Promise<boolean>;
+  browserDrop(owner: string): Promise<boolean>;
   browserNav(action: string, arg?: number | string): Promise<unknown>;
   showItem(p: string): Promise<boolean>;
   pickFiles(): Promise<Attachment[]>;
@@ -86,6 +152,10 @@ export interface LmxBridge {
   mediaUrl(p: string): Promise<string | null>;
   videosDir(): Promise<string | null>;
   existing(list: string[]): Promise<string[]>;
+  alert(a: { id: string; name: string; label: string; look: import('./botface.js').Look; text: string; trial?: boolean; ask?: boolean }): Promise<boolean>;
+  botFolder(id: string, name: string): Promise<string | null>;
+  skillSave(id: string | null, text: string): Promise<{ skill?: Skill; error?: string } | null>;
+  skillRaw(id: string): Promise<string | null>;
   openMediaDir(kind: 'videos' | 'images'): Promise<boolean>;
   pcPermission(): Promise<{ platform: string; accessibility: boolean; microphone: string; wayland: boolean } | null>;
   pcPermissionAsk(kind: 'accessibility' | 'microphone' | 'input'): Promise<boolean>;
@@ -108,7 +178,7 @@ export interface LocalApi {
 
 export interface AgentSettings {
   browser: 'hidden' | 'visible';
-  search: 'duckduckgo' | 'bing' | 'brave';
+  search: 'mixed' | 'google' | 'duckduckgo' | 'bing' | 'brave';
   workspace: string;
 }
 
@@ -128,6 +198,9 @@ export interface DlState {
   error: string | null;
   dir: string;
   drafter?: boolean;
+  eyes?: boolean;
+  info?: ModelInfo;
+  own?: string;
 }
 
 declare global {
@@ -232,6 +305,9 @@ export interface ModelRec {
   arch?: string;
   vision?: boolean;
   tools?: boolean;
+  moe?: boolean;
+  thinks?: boolean;
+  own?: boolean;
   maker: string;
   released: string;
   context: string;

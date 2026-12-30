@@ -689,6 +689,34 @@ pub fn observe() -> Result<View, String> {
     })
 }
 
+pub fn shown_by(pids: &[u32]) -> Vec<(String, String)> {
+    with_bus(|b| {
+        let mut out = Vec::new();
+        for f in list_frames(b) {
+            let pid = b.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetConnectionUnixProcessID", &[A::S(&f.acc.bus)]).ok().and_then(|r| R { b: &r, p: 0 }.u32()).unwrap_or(0);
+            if !pids.contains(&pid) {
+                continue;
+            }
+            let (mut said, mut stack, mut seen): (Vec<String>, Vec<Acc>, usize) = (Vec::new(), kids(b, &f.acc), 0);
+            stack.reverse();
+            while let Some(a) = stack.pop().filter(|_| seen < 80) {
+                seen += 1;
+                let n = name(b, &a).trim().to_string();
+                if !n.is_empty() && !said.contains(&n) {
+                    said.push(n);
+                }
+                let mut ks = kids(b, &a);
+                ks.truncate(40);
+                ks.reverse();
+                stack.extend(ks);
+            }
+            out.push((f.title(), said.join("\n").chars().take(1200).collect()));
+        }
+        Ok(out)
+    })
+    .unwrap_or_default()
+}
+
 pub fn windows() -> Vec<(isize, String)> {
     with_bus(|b| {
         Ok(list_frames(b)
@@ -766,6 +794,16 @@ fn activate_focused() -> bool {
     let Some(it) = super::focused_item().filter(|i| i.role == "field") else { return false };
     let Some(a) = acc_of(&it) else { return false };
     with_bus(|b| do_action(b, &a, &["activate"], false)).unwrap_or(false)
+}
+
+pub fn holding() -> usize {
+    let Some(it) = super::focused_item().filter(|i| i.role == "document") else { return 0 };
+    let Some(a) = acc_of(&it) else { return 0 };
+    with_bus(|b| b.call(&a.bus, &a.path, "org.freedesktop.DBus.Properties", "Get", &[A::S("org.a11y.atspi.Text"), A::S("CharacterCount")]))
+        .ok()
+        .and_then(|r| R { b: &r, p: 0 }.variant_str())
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0)
 }
 
 pub fn insert(it: &Item, text: &str) -> bool {

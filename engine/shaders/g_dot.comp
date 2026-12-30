@@ -1,0 +1,98 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x = 64) in;
+
+#include "any.glsl"
+#include "codes.glsl"
+
+layout(constant_id = 1) const uint T = 4u;
+layout(constant_id = 2) const uint R = 4u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Q4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer S4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 sc;
+    U32 grid;
+    Q4 q;
+    S4 s;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n;
+    uint y_stride;
+} p;
+
+shared float part[64u * R * T];
+
+#define TOKENS(M) M(0) if (T > 1u) { M(1) } if (T > 2u) { M(2) M(3) } if (T > 4u) { M(4) M(5) M(6) M(7) }
+#define LINES(M) M(0) if (R > 1u) { M(1) } if (R > 2u) { M(2) M(3) } if (R > 4u) { M(4) M(5) M(6) M(7) }
+
+#define TAKE(t) { uint from = min(uint(t), p.n - 1u) * nb + j; a##t = p.q.v[2u * from]; b##t = p.q.v[2u * from + 1u]; x##t = p.s.v[from]; }
+#define MEET(m) { \
+    int d0 = dotPacked4x8EXT(int(c[0]), int(a##m.x)) + dotPacked4x8EXT(int(c[1]), int(a##m.y)) + dotPacked4x8EXT(int(c[2]), int(a##m.z)) + dotPacked4x8EXT(int(c[3]), int(a##m.w)); \
+    int d1 = dotPacked4x8EXT(int(c[4]), int(b##m.x)) + dotPacked4x8EXT(int(c[5]), int(b##m.y)) + dotPacked4x8EXT(int(c[6]), int(b##m.z)) + dotPacked4x8EXT(int(c[7]), int(b##m.w)); \
+    if (halves()) add.t##m = x##m.x * (s.x * float(d0) + s.y * float(d1)); \
+    else add.t##m = x##m.x * s.x * float(d0 + d1); \
+    if (!plain()) add.t##m -= o.x * x##m.y + o.y * x##m.z; \
+}
+#define NAME(t) uvec4 a##t; uvec4 b##t; vec4 x##t;
+
+struct Row {
+    float t0;
+    float t1;
+    float t2;
+    float t3;
+    float t4;
+    float t5;
+    float t6;
+    float t7;
+};
+
+#define ZERO(r) Row k##r = Row(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+#define STEP(r) { \
+    take32(p.w, p.sc, p.grid, p.cols, min(r0 + set * R + uint(r), p.rows - 1u), j, c, s, o); \
+    TOKENS(MEET) \
+    k##r.t0 += add.t0; if (T > 1u) k##r.t1 += add.t1; if (T > 2u) { k##r.t2 += add.t2; k##r.t3 += add.t3; } \
+    if (T > 4u) { k##r.t4 += add.t4; k##r.t5 += add.t5; k##r.t6 += add.t6; k##r.t7 += add.t7; } \
+}
+#define KEEP(r) { \
+    uint at = uint(r) * T * 64u + lane; \
+    part[at] = k##r.t0; if (T > 1u) part[at + 64u] = k##r.t1; if (T > 2u) { part[at + 128u] = k##r.t2; part[at + 192u] = k##r.t3; } \
+    if (T > 4u) { part[at + 256u] = k##r.t4; part[at + 320u] = k##r.t5; part[at + 384u] = k##r.t6; part[at + 448u] = k##r.t7; } \
+}
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint nb = p.cols >> 5;
+    uint wide = lanes(nb);
+    uint sets = 64u / wide;
+    uint set = lane / wide;
+    uint r0 = gl_WorkGroupID.x * R * sets;
+    ZERO(0) ZERO(1) ZERO(2) ZERO(3) ZERO(4) ZERO(5) ZERO(6) ZERO(7)
+    for (uint j = lane % wide; j < nb; j += wide) {
+        NAME(0) NAME(1) NAME(2) NAME(3) NAME(4) NAME(5) NAME(6) NAME(7)
+        uint c[8];
+        vec2 s;
+        vec2 o;
+        Row add;
+        TOKENS(TAKE)
+        LINES(STEP)
+    }
+    LINES(KEEP)
+    barrier();
+    for (uint k = lane; k < R * sets * T; k += 64u) {
+        uint t = k % T;
+        uint row = k / T;
+        if (t >= p.n || r0 + row >= p.rows) continue;
+        uint at = ((row % R) * T + t) * 64u + (row / R) * wide;
+        float s = 0.0;
+        for (uint i = 0u; i < wide; i++) s += part[at + i];
+        p.y.v[t * p.y_stride + r0 + row] = s;
+    }
+}

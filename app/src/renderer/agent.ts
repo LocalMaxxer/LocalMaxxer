@@ -6,6 +6,7 @@ export type StepStatus = 'prep' | 'pending' | 'ask' | 'running' | 'done' | 'erro
 
 export interface Step {
   t: 'text' | 'tool';
+  hush?: boolean;
   turn: number;
   text?: string;
   call?: string;
@@ -83,7 +84,7 @@ const rowStep = new WeakMap<HTMLElement, Step>();
 const rowShape = new WeakMap<HTMLElement, string>();
 const rowText = new WeakMap<HTMLElement, string>();
 
-const PREP_VERB: Record<string, string> = { write: 'Writing', edit: 'Editing', read: 'Reading', find: 'Searching', shell: 'Preparing a command', browser: 'Preparing a web step', video: 'Preparing the render', ask: 'Writing a question' };
+const PREP_VERB: Record<string, string> = { write: 'Writing', edit: 'Editing', read: 'Reading', find: 'Searching', shell: 'Preparing a command', browser: 'Preparing a web step', video: 'Preparing the render', brief: 'Planning the film', ask: 'Writing a question' };
 
 function prepTitle(s: Step): string {
   const file = fileOf(liveArgs((s.live ?? '').slice(0, 2000)).path?.trim());
@@ -92,7 +93,7 @@ function prepTitle(s: Step): string {
   return `${verb}${what}…${s.chars ? ` ${Math.round(s.chars / 4)} tokens` : ''}`;
 }
 
-const titleOf = (s: Step): string => (s.status === 'prep' ? prepTitle(s) : summary(s));
+const titleOf = (s: Step): string => (s.status === 'prep' ? prepTitle(s) : s.status === 'question' ? 'Question' : summary(s));
 const contentOf = (s: Step): string => (s.status === 'prep' ? liveCode(s.live ?? '').text : s.status === 'ask' ? s.preview ?? '' : s.detail ?? '');
 const shapeOf = (s: Step): string => [s.status, s.kind, s.name, s.path ?? '', s.thumb ?? '', s.added ?? 0, s.removed ?? 0, s.ms ?? '', s.question ?? '', s.status === 'prep' ? '' : contentOf(s).length].join('|');
 
@@ -140,7 +141,7 @@ export function toolRow(s: Step, on: ToolHandlers): HTMLElement {
       s.kind === 'web' ? h('button', { class: 'copy-btn', type: 'button', onclick: () => on.showBrowser() }, icon('globe', 14), h('span', null, 'Show browser')) : null,
     ),
   );
-  const open = openRows.has(s) || s.status === 'ask' || s.status === 'question' || (s.status === 'error' && !!s.detail);
+  const open = openRows.has(s) && s.status !== 'question' || s.status === 'ask' || (s.status === 'error' && !!s.detail);
   const el = h('div', { class: `tool-row k-${s.kind ?? 'other'} s-${s.status ?? 'pending'} ${open ? 'open' : ''}` }, head, videoCard(s, on), body);
   row = el;
   rowStep.set(el, s);
@@ -208,9 +209,13 @@ export function groupTitle(ss: Step[]): string {
   const web = ss.filter((s) => s.kind === 'web');
   if (web.length) {
     const searches = web.filter((s) => actionOf(s) === 'search').map((s) => s.args?.query ?? s.args?.text ?? '');
-    const hosts = [...new Set(web.filter((s) => ['open', 'newtab'].includes(actionOf(s))).map((s) => hostOf(s.args?.url)).filter(Boolean))];
+    const opens = web.filter((s) => ['open', 'newtab'].includes(actionOf(s)) && s.status !== 'error' && s.status !== 'denied').map((s) => s.args?.url ?? '');
+    const isPage = (u: string): boolean => !/^https?:/i.test(u) && /\.html?$/i.test(u);
+    const pages = [...new Set(opens.filter(isPage).map(fileOf))].filter(Boolean);
+    const hosts = [...new Set(opens.filter((u) => !isPage(u)).map((u) => hostOf(u)).filter(Boolean))];
     if (searches.length) parts.push(`searched the web for “${searches[0]}”${searches.length > 1 ? ` and ${searches.length - 1} more` : ''}`);
     if (hosts.length) parts.push(`opened ${hosts[0]}${hosts.length > 1 ? ` and ${hosts.length - 1} more site${hosts.length > 2 ? 's' : ''}` : ''} in browser`);
+    if (pages.length) parts.push(`opened ${pages.length === 1 ? pages[0] : `${pages.length} pages`} in browser`);
     if (!parts.length) parts.push('used the browser');
   }
   const edits = ss.filter((s) => s.kind === 'edit');

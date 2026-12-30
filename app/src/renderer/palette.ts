@@ -16,7 +16,7 @@ function mark(text: string, q: string): (Node | string)[] {
   return [text.slice(0, i), h('mark', null, text.slice(i, i + q.length)), text.slice(i + q.length)];
 }
 
-export function openPalette(items: (q: string) => PaletteItem[], placeholder = 'Search chats, jobs and actions'): void {
+export function openPalette(items: (q: string) => PaletteItem[], placeholder = 'Search chats, bots and cycles'): void {
   if (document.querySelector('.pal-back')) return;
   const input = h('input', { class: 'pal-input', type: 'text', placeholder, spellcheck: 'false' }) as HTMLInputElement;
   const list = h('div', { class: 'pal-list', role: 'listbox' });

@@ -1,7 +1,12 @@
 import { append, h, icon, logo, PC } from './dom.js';
 import { running, variantsOf, watch } from './downloads.js';
+import { select } from './select.js';
 
 export const IMAGE_MODEL = 'qwen-image-2.1-turbo';
+export const IMAGE_HOMES = [IMAGE_MODEL, 'pictures'];
+const SIDES = ['te', 'vae', 'vae2'];
+const states = () => IMAGE_HOMES.flatMap((m) => variantsOf(m));
+export const imageHome = (v: string): string => states().find((s) => s.variant === v && !SIDES.includes(v))?.model ?? IMAGE_MODEL;
 
 export interface ImageItem {
   id: string;
@@ -48,6 +53,7 @@ export interface ImageDeps {
   showItem(p: string): void;
   open(p: string): void;
   chatBusy(): boolean;
+  choose(): void;
   mic(box: HTMLTextAreaElement): HTMLElement;
 }
 
@@ -81,29 +87,51 @@ export const SIZES: { id: string; label: string; w: number; h: number; ic: strin
   { id: 'quick', label: 'Quick', w: 768, h: 768, ic: 'M7 7h10v10H7z' },
 ];
 
-export const IMAGE_VARIANTS: Record<string, { bits: string; vram: number }> = {
+const OURS: Record<string, { bits: string; vram: number }> = {
   dit: { bits: '4-bit', vram: 6 },
   'dit-q8': { bits: '8-bit', vram: 10 },
 };
 
+export interface ImageKind {
+  name: string;
+  bits: string;
+  vram: number;
+  maker: string;
+  few: boolean;
+}
+
+
+export const imageNeeds = (bytes: number): number => Math.ceil(bytes / 1e9 + 1.4);
+
+export function imageKind(v: string): ImageKind | null {
+  if (OURS[v]) return { name: 'Qwen-Image 2.1', ...OURS[v], maker: 'Qwen', few: true };
+  const s = states().find((x) => x.variant === v && x.info);
+  const bits = /Q(\d)/i.exec(s?.label ?? '')?.[1];
+  return s?.info ? { name: s.info.name, bits: bits ? `${bits}-bit` : s.label, vram: imageNeeds(s.total), maker: s.info.maker, few: s.info.few !== false } : null;
+}
+
+export const imageVariants = (): string[] => [...Object.keys(OURS), ...states().filter((s) => s.info).map((s) => s.variant)];
+export const imageName = (): string => imageKind(chosenImage())?.name ?? 'Qwen-Image 2.1';
+
 export function imageParts(variant: string) {
-  return variantsOf(IMAGE_MODEL).filter((s) => s.variant === 'te' || s.variant === 'vae' || s.variant === variant);
+  return variantsOf(imageHome(variant)).filter((s) => SIDES.includes(s.variant) || s.variant === variant);
 }
 
 export function imageDone(variant: string): boolean {
   const p = imageParts(variant);
-  return p.length === 3 && p.every((s) => s.status === 'done');
+  return p.length > 2 && p.some((s) => s.variant === variant) && p.every((s) => s.status === 'done');
 }
 
 export function chosenImage(): string {
   const want = localStorage.getItem('lmx.imageVariant');
-  if (want && IMAGE_VARIANTS[want] && imageDone(want)) return want;
-  const done = Object.keys(IMAGE_VARIANTS).filter((v) => imageDone(v));
-  return done[0] ?? (want && IMAGE_VARIANTS[want] ? want : 'dit');
+  if (want && imageKind(want) && imageDone(want)) return want;
+  const done = imageVariants().filter((v) => imageDone(v));
+  const begun = imageVariants().filter((v) => imageParts(v).some((p) => p.variant === v && (p.done > 0 || running(p))));
+  return done[0] ?? (want && begun.includes(want) ? want : begun[0]) ?? (want && imageKind(want) ? want : 'dit');
 }
 
 export function setImageVariant(v: string): void {
-  if (IMAGE_VARIANTS[v]) localStorage.setItem('lmx.imageVariant', v);
+  if (imageKind(v)) localStorage.setItem('lmx.imageVariant', v);
 }
 
 export function startImageDownload(v: string): void {
@@ -145,14 +173,32 @@ function svgIcon(d: string): SVGElement {
   return s;
 }
 
+export function modelPick(host: HTMLElement, have: { id: string; kind: { name: string; bits: string } }[], now: string, busy: boolean, pick: (v: string) => void, choose: () => void): void {
+  const sig = `${have.map((x) => x.id).join()}|${now}|${busy}`;
+  if (host.dataset.sig === sig) return;
+  host.dataset.sig = sig;
+  host.replaceChildren(...(have.length
+    ? [select([...have.map((x) => ({ value: x.id, label: x.kind.name, sub: x.kind.bits })), { value: '+', label: 'More models' }], now, (v) => {
+        if (v !== '+') return pick(v);
+        host.dataset.sig = '';
+        choose();
+      }, { up: true, disabled: busy, width: 220, cls: 'chip' })]
+    : []));
+}
+
+export function noModel(kind: 'image' | 'video', choose: () => void): HTMLElement {
+  return h('div', { class: 'iv-none' }, h('p', { class: 'sub' }, `You need ${kind === 'image' ? 'an image' : 'a video'} model for this.`), h('button', { class: 'btn btn-primary', type: 'button', onclick: choose }, `Choose ${kind === 'image' ? 'an image' : 'a video'} model`));
+}
+
 export function createImageView(deps: ImageDeps) {
   let size = localStorage.getItem('lmx.imageSize') ?? 'square';
   const input = h('textarea', { class: 'composer-input iv-input', rows: 2, spellcheck: 'true', placeholder: 'Describe the picture: subject, style, light, colors' }) as HTMLTextAreaElement;
   const sizeRow = h('div', { class: 'iv-sizes' });
   const goBtn = h('button', { class: 'btn btn-primary iv-go', type: 'button' }) as HTMLButtonElement;
+  const pickEl = h('div', { class: 'iv-pick' });
   const stage = h('div', { class: 'iv-stage' });
   const errEl = h('div', { class: 'iv-error hidden', role: 'alert' });
-  const composer = h('div', { class: 'iv-composer' }, input, h('div', { class: 'iv-row' }, sizeRow, h('span', { class: 'iv-spacer' }), deps.mic(input), goBtn));
+  const composer = h('div', { class: 'iv-composer' }, input, h('div', { class: 'iv-row' }, sizeRow, h('span', { class: 'iv-spacer' }), pickEl, deps.mic(input), goBtn));
   const el = h('main', { class: 'image-view hidden' }, stage, errEl, composer);
   let tick: number | undefined;
   type Follow = 'change' | 'tweak' | 'fresh';
@@ -196,7 +242,7 @@ export function createImageView(deps: ImageDeps) {
         h('button', { class: `iv-size ${followMode === m ? 'on' : ''}`, type: 'button', title: tip, disabled: !!run, onclick: () => { followMode = m; localStorage.setItem('lmx.imageFollow', m); renderControls(); } }, icon(ic, 14), h('span', null, label));
       sizeRow.replaceChildren(
         opt('change', 'Change it', 'Redraws the picture with your change, keeping the same start so it stays close', 'edit'),
-        opt('tweak', 'Small tweak', 'Keeps the picture almost exactly and only adjusts details. Faster, but it cannot change the style', 'spark'),
+        opt('tweak', 'Small tweak', 'Keeps the picture almost exactly and only adjusts details. Faster, but it cannot change the style', 'settings'),
         opt('fresh', 'New take', 'Draws the updated description again from a new random start', 'retry'),
       );
     } else {
@@ -217,6 +263,7 @@ export function createImageView(deps: ImageDeps) {
       goBtn.removeAttribute('aria-label');
     }
     goBtn.disabled = !run && !imageReady();
+    modelPick(pickEl, imageVariants().filter(imageDone).map((v) => ({ id: v, kind: imageKind(v)! })), chosenImage(), !!run, (v) => { setImageVariant(v); render(); }, deps.choose);
   }
 
   function downloadCard(): HTMLElement {
@@ -251,7 +298,7 @@ export function createImageView(deps: ImageDeps) {
       append(card, [
         h('div', { class: 'iv-dl-ic' }, icon('image', 22)),
         h('div', { class: 'dl-title' }, live ? 'Downloading the image model' : started && !err ? 'Download paused' : 'Download the image model to start'),
-        h('div', { class: 'dl-sub' }, `Qwen-Image-2.1 Turbo, ${IMAGE_VARIANTS[v]?.bits ?? ''} · ${gbs(total)}, saved on this ${PC}. You only do this once.`),
+        h('div', { class: 'dl-sub' }, `${imageName()}, ${imageKind(v)?.bits ?? ''}, ${gbs(total)}. Saved on this ${PC}.`),
         (started && !full) || live ? h('div', { class: 'iv-dl-bar' }, h('div', { class: 'iv-dl-fill', style: { width: `${(frac * 100).toFixed(1)}%` } })) : null,
         started || live ? h('div', { class: 'iv-dl-meta' }, [`${gbs(done)} of ${gbs(total)}`, live && speed > 0 ? `${(speed / 1e6).toFixed(1)} MB/s` : '', live ? mins : ''].filter(Boolean).join(' · ')) : null,
         err ? h('div', { class: 'iv-dl-err' }, err) : null,
@@ -344,7 +391,7 @@ export function createImageView(deps: ImageDeps) {
       wait = null;
       stage.dataset.key = '';
       stage.classList.remove('thread');
-      stage.replaceChildren(h('div', { class: 'iv-empty' }, logo(48), h('h1', { class: 'greet' }, 'What should we draw?'), downloadCard()));
+      stage.replaceChildren(h('div', { class: 'iv-empty' }, logo(48), h('h1', { class: 'greet' }, 'What should we draw?'), imageParts(chosenImage()).some((p) => p.variant === chosenImage() && (p.done > 0 || running(p))) ? downloadCard() : noModel('image', deps.choose)));
       return;
     }
     const run = deps.running();
@@ -359,7 +406,7 @@ export function createImageView(deps: ImageDeps) {
         h('div', { class: 'iv-empty' },
           logo(48),
           h('h1', { class: 'greet' }, 'What should we draw?'),
-          h('p', { class: 'sub' }, deps.chatBusy() ? 'The chat is busy. Images start when it is free.' : run ? 'Another picture is being made. You can describe the next one.' : `Made on your ${PC} with Qwen-Image-2.1. Nothing leaves your computer.`),
+          h('p', { class: 'sub' }, deps.chatBusy() ? 'The chat is busy. Images start when it is free.' : run ? 'Another picture is being made. You can describe the next one.' : `${imageName()} running privately on your ${PC}`),
         ),
       );
       return;

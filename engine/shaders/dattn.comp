@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 
 layout(local_size_x = 256) in;
@@ -47,7 +48,7 @@ void main() {
     }
     barrier();
     float acc[G];
-    for (uint hh = 0u; hh < G; hh++) acc[hh] = 0.0;
+    [[unroll]] for (uint hh = 0u; hh < G; hh++) acc[hh] = 0.0;
     uint jj = tid % TK;
     uint hp = tid / TK;
     for (uint j0 = 0u; j0 < nk; j0 += TK) {
@@ -88,16 +89,16 @@ void main() {
             for (uint k = 0u; k < cnt; k++) s += ps[tid * TK + k];
             lrun[tid] = lrun[tid] * alpha[tid] + s;
         }
-        for (uint hh = 0u; hh < G; hh++) acc[hh] *= alpha[hh];
+        [[unroll]] for (uint hh = 0u; hh < G; hh++) acc[hh] *= alpha[hh];
         if (tid < p.hd) {
             for (uint k = 0u; k < cnt; k++) {
                 float v = p.rv.v[((((k0 + j0 + k) & p.ring_mask) * p.nkv) + kvh) * p.hd + tid];
-                for (uint hh = 0u; hh < G; hh++) acc[hh] += ps[hh * TK + k] * v;
+                [[unroll]] for (uint hh = 0u; hh < G; hh++) acc[hh] += ps[hh * TK + k] * v;
             }
         }
         barrier();
     }
     if (tid < p.hd) {
-        for (uint hh = 0u; hh < G; hh++) p.o.v[(t * p.nh + h0 + hh) * p.hd + tid] = acc[hh] / lrun[hh];
+        [[unroll]] for (uint hh = 0u; hh < G; hh++) p.o.v[(t * p.nh + h0 + hh) * p.hd + tid] = acc[hh] / lrun[hh];
     }
 }

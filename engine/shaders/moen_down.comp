@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
@@ -36,7 +37,7 @@ void main() {
     uint ex = p.tab.v[tb + 7u] >> 16;
     uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;
     float acc[8];
-    for (uint t = 0u; t < 8u; t++) acc[t] = 0.0;
+    [[unroll]] for (uint t = 0u; t < 8u; t++) acc[t] = 0.0;
     float v[8];
     uint nsub = p.cols / 32u;
     if (r < p.rows) {
@@ -48,13 +49,13 @@ void main() {
                 for (uint t = 0u; t < pc; t++) {
                     uint xb = (ps + t) * p.cols + xo;
                     float s = 0.0;
-                    for (uint e = 0u; e < 8u; e++) s += v[e] * p.hh.v[xb + e];
+                    [[unroll]] for (uint e = 0u; e < 8u; e++) s += v[e] * p.hh.v[xb + e];
                     acc[t] += s;
                 }
             }
         }
     }
-    for (uint t = 0u; t < 8u; t++) red[(lr * 8u + t) * 16u + j] = acc[t];
+    [[unroll]] for (uint t = 0u; t < 8u; t++) red[(lr * 8u + t) * 16u + j] = acc[t];
     barrier();
     if (j < pc && r < p.rows) {
         uint t = j;

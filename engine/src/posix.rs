@@ -624,3 +624,7 @@ pub fn lock_file(path: &std::path::Path) -> Option<std::fs::File> {
     let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).ok()?;
     (unsafe { flock(f.as_raw_fd(), 6) } == 0).then_some(f)
 }
+
+pub fn card_memory_taken(_card: [u8; 8]) -> Option<u64> {
+    None
+}

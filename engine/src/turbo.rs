@@ -139,7 +139,13 @@ impl Drafter {
                 continue;
             }
             if shape.len() == 2 && !name.ends_with("base_kernel") {
-                let gw = gpu::upload_weight_q8(g, ty, shape[0], shape[1], shape[1] * es, data)?;
+                let gw = if shape[1] % 256 == 0 {
+                    let w = crate::general::spec::W { ptr: data.as_ptr(), ty, cols: shape[1], rows: shape[0], row_bytes: shape[1] * es, fold: 0 };
+                    let (q, row) = crate::general::small::pack(&w, 12);
+                    gpu::upload_weight(g, 12, shape[0], shape[1], row, &q)?
+                } else {
+                    gpu::upload_weight_q8(g, ty, shape[0], shape[1], shape[1] * es, data)?
+                };
                 w.insert(name.clone(), gw);
             } else {
                 let f: Vec<u8> = (0..count).flat_map(|i| val(i).to_le_bytes()).collect();

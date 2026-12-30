@@ -15,6 +15,7 @@ layout(push_constant) uniform P {
     uint ft;
     uint fs;
     uint rep;
+    uint at;
 } p;
 
 void main() {
@@ -30,7 +31,7 @@ void main() {
     uint sy = Y % p.fs;
     uint xi = X / p.fs;
     uint sx = X % p.fs;
-    uint j = ((o * p.ft + (p.ft - 1u)) * p.fs + sy) * p.fs + sx;
+    uint j = ((o * p.ft + p.at) * p.fs + sy) * p.fs + sx;
     uint src = j / p.rep;
     p.y.v[i] += p.x.v[(yi * p.wi + xi) * p.cin + src];
 }

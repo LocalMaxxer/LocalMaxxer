@@ -14,7 +14,7 @@ export interface FileRef {
 
 const cache = new Map<string, string>();
 const IMG_SIDE = 1344;
-const THUMB_SIDE = 160;
+const THUMB_SIDE = 320;
 
 function blobId(): string {
   return `f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
@@ -130,7 +130,37 @@ function kindIcon(r: FileRef): string {
   return 'file';
 }
 
+export async function openPicture(r: FileRef): Promise<void> {
+  const full = cache.get(r.id) || (await window.lmx.blobGet(r.id)) || r.thumb;
+  if (!full || document.querySelector('.pv')) return;
+  const was = document.activeElement as HTMLElement | null;
+  const close = () => {
+    document.removeEventListener('keydown', keys, true);
+    box.remove();
+    was?.focus?.({ preventScroll: true });
+  };
+  const keys = (e: KeyboardEvent) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault();
+    e.stopPropagation();
+    close();
+  };
+  const x = h('button', { class: 'pv-x', type: 'button', 'aria-label': 'Close', onclick: close }, icon('close', 18));
+  const box = h('div', { class: 'pv', role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': 'Picture', onclick: (e: Event) => { if (e.target === box) close(); } }, h('img', { class: 'pv-img', src: full, alt: r.name }), x);
+  document.addEventListener('keydown', keys, true);
+  document.body.append(box);
+  box.focus({ preventScroll: true });
+}
+
+function pictureChip(r: FileRef, opts: { onRemove?: () => void; note?: string; sub?: string }): HTMLElement {
+  return h('div', { class: `pic ${opts.note ? 'warn' : ''}` },
+    h('button', { class: 'pic-open', type: 'button', 'aria-label': `Open ${r.name}`, onclick: () => void openPicture(r) }, h('img', { src: r.thumb, alt: '' })),
+    opts.note ? h('span', { class: 'pic-note', title: opts.note }, opts.sub ?? opts.note) : null,
+    opts.onRemove ? h('button', { class: 'pic-x', type: 'button', 'aria-label': 'Remove', onclick: opts.onRemove }, icon('close', 11)) : null);
+}
+
 export function fileChip(r: FileRef, opts: { onRemove?: () => void; onOpen?: () => void; note?: string; sub?: string } = {}): HTMLElement {
+  if (r.kind === 'image' && r.thumb && !r.error) return pictureChip(r, opts);
   const tip = r.error ? `${r.name}: ${r.error}` : opts.note ? `${r.name} · ${opts.note}` : r.path || r.name;
   return h('div', { class: `fchip ${r.error || opts.note ? 'warn' : ''} ${r.thumb ? 'has-thumb' : ''}`, [opts.onRemove ? 'title' : 'data-tip']: tip },
     r.thumb ? h('img', { class: 'fchip-thumb', src: r.thumb, alt: '' }) : h('span', { class: 'fchip-ic' }, icon(kindIcon(r), 15)),

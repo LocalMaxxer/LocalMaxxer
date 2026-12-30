@@ -2,6 +2,7 @@ import { BrowserWindow } from 'electron';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as zlib from 'zlib';
+import { pdfText } from './pdf.js';
 
 export interface DocResult {
   ok: boolean;
@@ -205,79 +206,6 @@ function odtText(z: Map<string, () => Buffer>): string {
   return Array.from(xml.matchAll(/<text:(p|h)\b[^>]*>([\s\S]*?)<\/text:\1>/g)).map((m) => unxml(m[2].replace(/<text:tab\/>/g, '\t').replace(/<[^>]+>/g, ''))).join('\n');
 }
 
-function pdfString(s: string): string {
-  let out = '';
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch !== '\\') {
-      out += ch;
-      continue;
-    }
-    const n = s[++i];
-    if (n === 'n') out += '\n';
-    else if (n === 'r') out += '';
-    else if (n === 't') out += '\t';
-    else if (n === 'b' || n === 'f') out += '';
-    else if (/[0-7]/.test(n)) {
-      let oct = n;
-      while (oct.length < 3 && /[0-7]/.test(s[i + 1] ?? '')) oct += s[++i];
-      out += String.fromCharCode(parseInt(oct, 8));
-    } else if (n === '\n' || n === '\r') out += '';
-    else out += n ?? '';
-  }
-  return out;
-}
-
-function pdfText(buf: Buffer): string {
-  const bin = buf.toString('latin1');
-  const chunks: string[] = [];
-  const re = /<<([\s\S]{0,600}?)>>\s*stream\r?\n/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(bin))) {
-    const start = m.index + m[0].length;
-    const end = bin.indexOf('endstream', start);
-    if (end < 0) break;
-    const dict = m[1];
-    if (/\/Subtype\s*\/Image|\/Type\s*\/XObject|\/FontFile|\/Length1/.test(dict)) continue;
-    let data = buf.subarray(start, end);
-    if (/FlateDecode/.test(dict)) {
-      try {
-        data = zlib.inflateSync(data);
-      } catch {
-        try {
-          data = zlib.inflateSync(data.subarray(0, data.length - 2));
-        } catch {
-          continue;
-        }
-      }
-    } else if (/\/Filter/.test(dict)) continue;
-    const s = data.toString('latin1');
-    if (!/\bBT\b/.test(s)) continue;
-    let line = '';
-    const lines: string[] = [];
-    const tok = /\((?:\\.|[^\\)])*\)|\[(?:\((?:\\.|[^\\)])*\)|[^\]])*\]\s*TJ|\bT[dD*]\b|\bET\b|'|"/g;
-    let t: RegExpExecArray | null;
-    while ((t = tok.exec(s))) {
-      const x = t[0];
-      if (x.startsWith('[')) {
-        for (const p of x.matchAll(/\((?:\\.|[^\\)])*\)|(-?\d+(?:\.\d+)?)/g)) {
-          if (p[1] !== undefined) {
-            if (Number(p[1]) < -200) line += ' ';
-          } else line += pdfString(p[0].slice(1, -1));
-        }
-      } else if (x.startsWith('(')) line += pdfString(x.slice(1, -1));
-      else if (x === 'ET' || x === 'T*' || x === 'Td' || x === 'TD' || x === "'" || x === '"') {
-        if (line.trim()) lines.push(line);
-        line = '';
-      }
-    }
-    if (line.trim()) lines.push(line);
-    chunks.push(lines.join('\n'));
-  }
-  const text = chunks.join('\n').replace(/[^\S\n]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-  return text;
-}
-
 function window_(text: string, offset?: number, limit?: number, room = 40_000): { body: string; note: string } {
   const lines = text.split('\n');
   const s = Math.max(0, (offset ?? 1) - 1);
@@ -295,7 +223,7 @@ export function docPlainText(file: string): string | null {
   try {
     const ext = path.extname(file).toLowerCase();
     const buf = fs.readFileSync(file);
-    if (ext === '.pdf') return pdfText(buf) || null;
+    if (ext === '.pdf') return pdfText(buf).text || null;
     const z = readZip(buf);
     const t = ext === '.docx' ? docxText(z) : ext === '.xlsx' || ext === '.xlsm' ? xlsxText(z) : ext === '.pptx' ? pptxText(z) : ext === '.odt' ? odtText(z) : '';
     return t || null;
@@ -304,15 +232,63 @@ export function docPlainText(file: string): string | null {
   }
 }
 
+function plain(b: Buffer): string | null {
+  if (b[0] === 0xff && b[1] === 0xfe) return b.toString('utf16le', 2);
+  if (b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return b.toString('utf8', 3);
+  if (b.subarray(0, 4096).includes(0)) return null;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(b);
+  } catch {
+    return new TextDecoder('windows-1252').decode(b);
+  }
+}
+
+function readMany(pattern: string, offset = 1, limit = 1000, room = 40_000): DocResult {
+  const dir = path.dirname(pattern);
+  const like = new RegExp(`^${path.basename(pattern).replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, 'i');
+  if (dir.includes('*') || !fs.existsSync(dir)) return { ok: false, text: `The folder ${dir} does not exist. A pattern works only for the file name, for example folder/*.txt.`, title: 'Folder not found' };
+  const names = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isFile() && like.test(e.name)).map((e) => e.name).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  if (!names.length) return { ok: false, text: `No file in ${dir} matches ${path.basename(pattern)}.`, title: 'No matching files' };
+  const out: string[] = [];
+  let size = 0;
+  let i = Math.max(0, offset - 1);
+  const first = i;
+  for (; i < names.length && i - first < limit; i++) {
+    const file = path.join(dir, names[i]);
+    let text: string;
+    try {
+      if (/\.(docx|xlsx|xlsm|pptx|odt|pdf)$/i.test(names[i])) {
+        const r = readDoc(file, undefined, undefined, room);
+        text = r.ok ? r.text : `(${r.text})`;
+      } else text = plain(fs.readFileSync(file)) ?? '(not a text file)';
+    } catch {
+      text = '(damaged: this file cannot be opened)';
+    }
+    text = text.trim() || '(empty)';
+    const most = Math.max(1500, Math.floor(room / 6));
+    const part = `### ${names[i]}\n${text.length > most ? `${text.slice(0, most)}\n… ${text.length - most} more characters in this file` : text}`;
+    if (size + part.length > room && i > first) break;
+    size += part.length + 2;
+    out.push(part);
+  }
+  const more = i < names.length ? `\n\n[These are files ${first + 1} to ${i} of ${names.length}. For the next ones read the same pattern with offset=${i + 1}.]` : `\n\n[These are all ${names.length} files.]`.replace('all 1 files', 'the only file');
+  const body = out.join('\n\n');
+  return { ok: true, text: body.slice(0, UI_MAX), model: body + more, title: `Read ${i - first} files`, path: dir };
+}
+
 export function readDoc(file: string, offset?: number, limit?: number, room?: number): DocResult {
+  if (/[*?]/.test(path.basename(file)) && !fs.existsSync(file)) return readMany(file, offset, limit, room);
   const ext = path.extname(file).toLowerCase();
   const name = path.basename(file);
   if (!fs.existsSync(file)) return { ok: false, text: `File not found: ${file}`, title: `${name} not found` };
   const buf = fs.readFileSync(file);
   let text: string;
   if (ext === '.pdf') {
-    text = pdfText(buf);
-    if (!text) return { ok: false, text: 'No readable text found in this PDF. It may be scanned images or use embedded fonts this reader cannot decode.', title: `No text in ${name}` };
+    const p = pdfText(buf);
+    text = p.text;
+    if (p.locked) return { ok: false, text: 'This PDF is locked with a password, so it cannot be read without it.', title: `${name} is locked` };
+    if (!p.readable) return { ok: false, text: 'This file is damaged: it has no readable PDF pages in it.', title: `${name} is damaged` };
+    if (!text) return { ok: false, text: `This PDF has ${p.pages} page${p.pages === 1 ? '' : 's'} but no text in it. Its pages are most likely pictures, for example a scan.`, title: `No text in ${name}` };
   } else {
     const z = readZip(buf);
     text = ext === '.docx' ? docxText(z) : ext === '.xlsx' || ext === '.xlsm' ? xlsxText(z) : ext === '.pptx' ? pptxText(z) : ext === '.odt' ? odtText(z) : '';

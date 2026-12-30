@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -29,7 +30,7 @@ void main() {
     uint row = gl_WorkGroupID.x;
     uint nt = min(p.n_tok, 8u);
     float acc[8];
-    for (uint t = 0u; t < 8u; t++) acc[t] = 0.0;
+    [[unroll]] for (uint t = 0u; t < 8u; t++) acc[t] = 0.0;
     float v[8];
     uint nblk = p.cols / 32u;
     for (uint j = gl_LocalInvocationID.x; j < nblk; j += 64u) {
@@ -40,7 +41,7 @@ void main() {
             for (uint t = 0u; t < nt; t++) {
                 uint xb = t * p.x_stride + xo;
                 float s = 0.0;
-                for (uint e = 0u; e < 8u; e++) s += v[e] * p.x.v[xb + e];
+                [[unroll]] for (uint e = 0u; e < 8u; e++) s += v[e] * p.x.v[xb + e];
                 acc[t] += s;
             }
         }

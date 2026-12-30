@@ -7,6 +7,7 @@ mod tools;
 mod deepseek;
 mod fetch;
 mod form;
+mod general;
 mod gguf;
 mod gmodel;
 mod gpu;
@@ -17,10 +18,12 @@ mod iq1grid;
 mod iqgrid;
 mod json;
 mod kernels;
+mod many;
 mod model;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 mod pool;
+mod pics;
 mod quant;
 mod leash;
 mod runtime;
@@ -28,6 +31,15 @@ mod simd;
 mod tokenizer;
 mod tuner;
 mod tts;
+mod chores;
+mod eyes;
+mod sight;
+mod plan;
+mod yard;
+mod files;
+mod rx;
+mod video;
+mod wan;
 mod whisper;
 #[cfg(windows)]
 #[path = "win32.rs"]
@@ -76,8 +88,10 @@ struct State {
     bench: Option<hw::BenchReport>,
     bench_running: bool,
     gens: HashMap<String, Arc<AtomicBool>>,
+    line: HashMap<String, Arc<AtomicBool>>,
     agents: HashMap<String, std::sync::mpsc::Sender<runtime::AgentMsg>>,
     model: Option<LoadedModel>,
+    others: Vec<LoadedModel>,
     last_activity: Instant,
     idle_unload_secs: u64,
 }
@@ -89,8 +103,10 @@ impl Default for State {
             bench: None,
             bench_running: false,
             gens: HashMap::new(),
+            line: HashMap::new(),
             agents: HashMap::new(),
             model: None,
+            others: Vec::new(),
             last_activity: Instant::now(),
             idle_unload_secs: 0,
         }
@@ -137,8 +153,11 @@ fn model_state(s: &State, reason: &str) -> Json {
         .set("turbo", s.model.as_ref().map(|m| if m.engine.deep.is_some() { m.turbo } else { m.engine.turbo }))
         .set("gpu_off", s.model.as_ref().and_then(|m| m.engine.slow.clone()))
         .set("idle_unload_secs", s.idle_unload_secs)
+        .set("models", s.model.iter().chain(&s.others).map(|m| Json::obj().set("id", m.id.as_str()).set("variant", m.variant.clone()).set("context", m.context).set("gpu_off", m.engine.slow.clone())).collect::<Vec<Json>>())
         .set("image", image::ACTIVE.load(Ordering::SeqCst))
         .set("image_busy", image::BUSY.load(Ordering::SeqCst))
+        .set("video", video::ACTIVE.load(Ordering::SeqCst))
+        .set("video_busy", video::BUSY.load(Ordering::SeqCst))
         .set("reason", reason)
 }
 
@@ -146,7 +165,46 @@ fn unload(s: &mut State) -> bool {
     for flag in s.gens.values() {
         flag.store(true, Ordering::Relaxed);
     }
-    s.model.take().is_some()
+    let had = !s.others.is_empty();
+    s.others.clear();
+    eyes::reserve(None, 0);
+    s.model.take().is_some() || had
+}
+
+fn stumbled(s: &mut State, id: &str) {
+    unload(s);
+    ipc::send(&error(Some(id), "The engine hit an internal error, so the model was unloaded. Send your message again and it is loaded fresh."));
+    ipc::send(&model_state(s, "user"));
+}
+
+fn drop_one(s: &mut State, id: &str, variant: Option<&str>) {
+    let same = |m: &LoadedModel| m.id == id && variant.map(|v| m.variant.as_deref() == Some(v)).unwrap_or(true);
+    s.others.retain(|m| !same(m));
+    if s.model.as_ref().map(same).unwrap_or(false) {
+        s.model = None;
+    }
+    if s.model.is_none() {
+        s.model = s.others.pop();
+    }
+}
+
+fn bring_up(s: &mut State, id: &str, variant: Option<&str>) -> bool {
+    let Some(i) = s.others.iter().position(|m| m.id == id && variant.map(|v| runtime::variant_for(id, v) == m.variant).unwrap_or(true)) else { return false };
+    let next = s.others.remove(i);
+    if let Some(old) = s.model.replace(next) {
+        s.others.push(old);
+    }
+    true
+}
+
+fn held(state: &Shared) -> (f64, f64) {
+    if lock(state).model.is_none() {
+        return (0.0, 0.0);
+    }
+    let gpu = ensure_hw(state).primary_gpu().map(|g| g.index);
+    let vram = gpu.and_then(hw::gpu::process_vram_usage).unwrap_or(0) as f64;
+    let ram = os::process_memory().map(|m| m.0).unwrap_or(0) as f64;
+    (vram / 1073741824.0, ram / 1073741824.0)
 }
 
 const DEFAULT_CONTEXT: usize = 32768;
@@ -159,7 +217,47 @@ fn context_of(msg: &Json) -> usize {
     msg.num_of("context").map(|v| (v as usize).clamp(2048, 1 << 20)).unwrap_or(DEFAULT_CONTEXT)
 }
 
-fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool) -> Result<(), String> {
+fn room_beside(state: &Shared, id: &str, context: usize, variant: Option<&str>) -> bool {
+    if lock(state).model.as_ref().map(|m| m.id == id || m.engine.deep.is_some()).unwrap_or(true) {
+        return false;
+    }
+    let h = ensure_hw(state);
+    let bench = lock(state).bench.clone();
+    let b = tuner::Budget::from(&h, bench.as_ref());
+    let paths = runtime::files_of(id, variant);
+    let (hv, hr) = held(state);
+    let speed = |v: f64, r: f64| general::judge::judge(&paths, &b, Some(context), v, r, &[]).ok().and_then(|j| j.num_of("tok_s")).unwrap_or(0.0);
+    let alone = speed(0.0, 0.0);
+    alone > 0.0 && speed(hv, hr) >= 0.8 * alone
+}
+
+const LATER: &str = "another model is still working";
+
+fn wait_in_line(state: &Shared, gid: &str, msg: Json) {
+    static NEXT: Mutex<()> = Mutex::new(());
+    let stop = Arc::new(AtomicBool::new(false));
+    lock(state).line.insert(gid.to_string(), Arc::clone(&stop));
+    ipc::send(&Json::obj().set("type", "gen_wait").set("id", gid));
+    let (state, gid) = (Arc::clone(state), gid.to_string());
+    std::thread::spawn(move || {
+        let _next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+        while !lock(&state).gens.is_empty() && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        lock(&state).line.remove(&gid);
+        if stop.load(Ordering::Relaxed) {
+            ipc::send(&Json::obj().set("type", "done").set("id", gid.as_str()).set("cancelled", true));
+        } else {
+            handle(msg, &state);
+        }
+    });
+}
+
+fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool, keep: bool) -> Result<(), String> {
+    load_when(state, id, context, variant, turbo, keep, false)
+}
+
+fn load_when(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: bool, keep: bool, polite: bool) -> Result<(), String> {
     let context = match catalog::MODELS.iter().find(|m| m.id == id && m.arch == deepseek::ARCH) {
         Some(_) => context.min(deepseek::most_context(ensure_hw(state).primary_gpu().map(|g| g.usable_vram_bytes()).unwrap_or(0))),
         None => context,
@@ -169,25 +267,55 @@ fn load(state: &Shared, id: &str, context: usize, variant: Option<&str>, turbo: 
     if let Some(m) = lock(state).model.as_mut().filter(|m| m.engine.deep.is_some()) {
         m.turbo = turbo;
     }
+    bring_up(&mut lock(state), id, variant);
     if lock(state).model.as_ref().map(|m| m.id == id && m.context == context && m.turbo == turbo && variant.map(|v| runtime::variant_for(id, v) == m.variant).unwrap_or(true)).unwrap_or(false) {
         return Ok(());
+    }
+    if polite && !keep && !lock(state).gens.is_empty() {
+        return Err(LATER.into());
     }
     if image::BUSY.load(Ordering::SeqCst) {
         return Err("An image is being made right now. Wait for it to finish, or stop it in the Image tab.".into());
     }
+    if video::BUSY.load(Ordering::SeqCst) {
+        return Err("A video is being made right now. Wait for it to finish, or stop it in the Video tab.".into());
+    }
     let old = lock(state).model.as_ref().filter(|m| m.engine.deep.is_some()).map(|m| Arc::downgrade(&m.engine));
-    unload(&mut lock(state));
+    let same = lock(state).model.as_ref().map(|m| m.id == id).unwrap_or(false);
+    if keep {
+        let mut s = lock(state);
+        if same {
+            s.model = None;
+        } else if let Some(m) = s.model.take() {
+            s.others.push(m);
+        }
+    } else {
+        unload(&mut lock(state));
+    }
     if let Some(old) = old {
         runtime::let_go(old);
     }
     image::ACTIVE.store(false, Ordering::SeqCst);
+    video::ACTIVE.store(false, Ordering::SeqCst);
     let prefer = {
         let h = ensure_hw(state);
         let bench = lock(state).bench.clone();
         let b = tuner::Budget::from(&h, bench.as_ref());
         variant.map(|v| v.to_string()).or_else(|| catalog::MODELS.iter().find(|m| m.id == id).and_then(|m| tuner::best_plan(m, &b)).map(|p| p.pack_id.to_string()))
     };
-    let (engine, used) = runtime::load(id, compute_threads(), context, prefer.as_deref(), turbo)?;
+    let taken = if lock(state).others.is_empty() { 0 } else { ensure_hw(state).primary_gpu().and_then(|g| hw::gpu::process_vram_usage(g.index)).unwrap_or(0) };
+    runtime::HELD.store(taken, Ordering::Relaxed);
+    let loaded = runtime::load(id, compute_threads(), context, prefer.as_deref(), turbo);
+    let (engine, used) = match loaded {
+        Ok(v) => v,
+        Err(e) => {
+            let mut s = lock(state);
+            if s.model.is_none() {
+                s.model = s.others.pop();
+            }
+            return Err(e);
+        }
+    };
     let engine = Arc::new(engine);
     let weak = Arc::downgrade(&engine);
     if !cfg!(target_os = "macos") {
@@ -291,7 +419,7 @@ fn handle(msg: Json, state: &Shared) {
                 ipc::send(&error(id.as_deref(), "load needs a model id"));
                 return;
             };
-            if let Err(e) = load(state, model, context_of(&msg), msg.str_of("variant"), turbo_of(&msg)) {
+            if let Err(e) = load(state, model, context_of(&msg), msg.str_of("variant"), turbo_of(&msg), msg.bool_of("keep").unwrap_or(false)) {
                 ipc::send(&error(id.as_deref(), e));
             }
             ipc::send(&model_state(&lock(state), "user").set("id", id.as_deref()));
@@ -343,6 +471,7 @@ fn handle(msg: Json, state: &Shared) {
         "prime" => {
             let effort = tokenizer::Effort::parse(msg.str_of("effort").unwrap_or("off")).unwrap_or(tokenizer::Effort::Off);
             let video = msg.bool_of("video").unwrap_or(false);
+            let plain = msg.bool_of("plain").unwrap_or(false);
             let engine = lock(state).model.as_ref().map(|m| Arc::clone(&m.engine));
             if let Some(engine) = engine {
                 let shared = Arc::clone(state);
@@ -359,8 +488,8 @@ fn handle(msg: Json, state: &Shared) {
                         engine
                     };
                     let t = Instant::now();
-                    let r = runtime::prime(&engine, effort, video);
-                    if !runtime::has_tool_base(&engine, effort, video) {
+                    let r = runtime::prime(&engine, effort, video, plain);
+                    if !plain && !runtime::has_tool_base(&engine, effort, video) {
                         ipc::send(&Json::obj().set("type", "prime_stopped"));
                     }
                     match r {
@@ -407,13 +536,19 @@ fn handle(msg: Json, state: &Shared) {
         }
 
         "unload" => {
-            if image::BUSY.load(Ordering::SeqCst) {
-                ipc::send(&error(id.as_deref(), "An image is being made right now. Stop it first."));
+            if image::BUSY.load(Ordering::SeqCst) || video::BUSY.load(Ordering::SeqCst) {
+                ipc::send(&error(id.as_deref(), "An image or video is being made right now. Stop it first."));
                 return;
             }
             let mut s = lock(state);
-            unload(&mut s);
+            match msg.str_of("model") {
+                Some(m) => drop_one(&mut s, m, msg.str_of("variant")),
+                None => {
+                    unload(&mut s);
+                }
+            }
             image::ACTIVE.store(false, Ordering::SeqCst);
+            video::ACTIVE.store(false, Ordering::SeqCst);
             ipc::send(&model_state(&s, "user").set("id", id.as_deref()));
         }
 
@@ -424,8 +559,38 @@ fn handle(msg: Json, state: &Shared) {
             }
             let mut s = lock(state);
             unload(&mut s);
-            image::ACTIVE.store(image::files().is_some(), Ordering::SeqCst);
+            image::ACTIVE.store(image_ready(msg.str_of("model"), msg.str_of("variant")), Ordering::SeqCst);
+            video::ACTIVE.store(false, Ordering::SeqCst);
             ipc::send(&model_state(&s, "user").set("id", id.as_deref()));
+        }
+
+        "forecast" => {
+            let state = Arc::clone(state);
+            std::thread::spawn(move || {
+                let h = ensure_hw(&state);
+                let bench = lock(&state).bench.clone();
+                let b = tuner::Budget::from(&h, bench.as_ref());
+                let (hv, hr) = if msg.bool_of("beside").unwrap_or(false) { held(&state) } else { (0.0, 0.0) };
+                let paths: Vec<String> = match msg.get("paths").and_then(|p| p.as_arr()) {
+                    Some(v) => v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                    None => runtime::files_of(msg.str_of("model").unwrap_or(""), msg.str_of("variant")),
+                };
+                let ctx = msg.num_of("context").map(|v| v as usize);
+                let sizes: Vec<f64> = msg.get("sizes").and_then(|p| p.as_arr()).map(|v| v.iter().filter_map(|x| x.as_f64()).collect()).unwrap_or_default();
+                match general::judge::judge(&paths, &b, ctx, hv, hr, &sizes) {
+                    Ok(j) => ipc::send(&j.set("type", "forecast_result").set("id", id.as_deref()).set("held_vram_gb", hv).set("held_ram_gb", hr).set("free_vram_gb", (b.usable_vram_gib - hv).max(0.0)).set("free_ram_gb", (b.ram_total_gib - 5.0 - hr).max(0.0))),
+                    Err(e) => ipc::send(&error(id.as_deref(), e)),
+                }
+            });
+        }
+
+        "sees" => {
+            let read = gguf::Gguf::open(msg.str_of("path").unwrap_or("")).and_then(|g| sight::Form::read(&g).map(|f| f.kind));
+            let j = json::Json::obj().set("type", "sees_result").set("id", id.as_deref()).set("ok", read.is_ok());
+            ipc::send(&match read {
+                Ok(k) => j.set("kind", k),
+                Err(e) => j.set("why", e),
+            });
         }
 
         "memory" => {
@@ -442,18 +607,26 @@ fn handle(msg: Json, state: &Shared) {
                 ipc::send(&error(Some(&iid), "The chat is still answering. Make the image when it is done."));
                 return;
             }
+            if video::BUSY.load(Ordering::SeqCst) {
+                ipc::send(&error(Some(&iid), "A video is being made right now. Make the image when it is done."));
+                return;
+            }
             if image::BUSY.swap(true, Ordering::SeqCst) {
                 ipc::send(&error(Some(&iid), "An image is already being made. Wait for it or stop it."));
                 return;
             }
             image::CANCEL.store(false, Ordering::SeqCst);
+            let vram = ensure_hw(state).primary_gpu().map(|g| g.vram_budget_bytes.unwrap_or(g.vram_bytes)).unwrap_or(8 << 30);
             let job = image::Job {
+                vram,
+                few: msg.bool_of("few").unwrap_or(true),
                 prompt: msg.str_of("prompt").unwrap_or("").to_string(),
                 width: msg.num_of("width").unwrap_or(1024.0).max(0.0) as usize,
                 height: msg.num_of("height").unwrap_or(1024.0).max(0.0) as usize,
                 seed: msg.num_of("seed").map(|v| v.max(0.0) as u64).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7) % 4_294_967_291),
                 out: std::path::PathBuf::from(msg.str_of("out").unwrap_or("")),
                 variant: msg.str_of("variant").map(str::to_string),
+                home: image_home(msg.str_of("model")),
                 init: msg.str_of("init").filter(|s| !s.is_empty()).map(std::path::PathBuf::from),
                 init_step: msg.num_of("init_step").unwrap_or(4.0).max(0.0) as usize,
                 latent_out: msg.str_of("latent_out").filter(|s| !s.is_empty()).map(std::path::PathBuf::from),
@@ -486,12 +659,105 @@ fn handle(msg: Json, state: &Shared) {
             });
         }
 
+        "video_load" => {
+            if !lock(state).gens.is_empty() {
+                ipc::send(&error(id.as_deref(), "The chat is still answering. Load the video model when it is done."));
+                return;
+            }
+            if image::BUSY.load(Ordering::SeqCst) {
+                ipc::send(&error(id.as_deref(), "An image is being made right now. Stop it in the Image tab first."));
+                return;
+            }
+            let mut s = lock(state);
+            unload(&mut s);
+            image::ACTIVE.store(false, Ordering::SeqCst);
+            video::ACTIVE.store(video::files().is_some() || wan::files(None).is_some(), Ordering::SeqCst);
+            ipc::send(&model_state(&s, "user").set("id", id.as_deref()));
+        }
+
+        "video" => {
+            let Some(vid) = id.clone() else {
+                ipc::send(&error(None, "video needs an id"));
+                return;
+            };
+            if !lock(state).gens.is_empty() {
+                ipc::send(&error(Some(&vid), "The chat is still answering. Make the video when it is done."));
+                return;
+            }
+            if image::BUSY.load(Ordering::SeqCst) {
+                ipc::send(&error(Some(&vid), "An image is being made right now. Make the video when it is done."));
+                return;
+            }
+            if video::BUSY.swap(true, Ordering::SeqCst) {
+                ipc::send(&error(Some(&vid), "A video is already being made. Wait for it or stop it."));
+                return;
+            }
+            video::CANCEL.store(false, Ordering::SeqCst);
+            let out = std::path::PathBuf::from(msg.str_of("out").unwrap_or(""));
+            if out.as_os_str().is_empty() {
+                video::BUSY.store(false, Ordering::SeqCst);
+                ipc::send(&error(Some(&vid), "video needs an output path"));
+                return;
+            }
+            let hwi = ensure_hw(state);
+            let gpu0 = hwi.primary_gpu();
+            let gidx = gpu0.map(|g| g.index);
+            let vram = gpu0.map(|g| g.vram_budget_bytes.unwrap_or(g.vram_bytes)).unwrap_or(8 << 30);
+            let job = video::Job {
+                prompt: msg.str_of("prompt").unwrap_or("").to_string(),
+                width: msg.num_of("width").unwrap_or(832.0).max(0.0) as usize,
+                height: msg.num_of("height").unwrap_or(480.0).max(0.0) as usize,
+                frames: video::frames_for(msg.num_of("seconds").unwrap_or(5.0).clamp(1.0, 15.0)),
+                seed: msg.num_of("seed").map(|v| v.max(0.0) as u64).unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7) % 4_294_967_291),
+                out: out.clone(),
+                variant: msg.str_of("variant").map(str::to_string),
+                vram,
+            };
+            {
+                let mut s = lock(state);
+                unload(&mut s);
+                image::ACTIVE.store(false, Ordering::SeqCst);
+                video::ACTIVE.store(true, Ordering::SeqCst);
+                ipc::send(&model_state(&s, "video"));
+            }
+            let st = Arc::clone(state);
+            std::thread::spawn(move || {
+                let r = match gidx {
+                    Some(gi) => video::generate(&job, gi, &mut |stage, frac| ipc::send(&Json::obj().set("type", "video_progress").set("id", vid.as_str()).set("stage", stage).set("progress", frac as f64))),
+                    None => Err("No graphics card was found.".to_string()),
+                };
+                let sent = match r {
+                    Ok(c) => {
+                        let raw = std::env::temp_dir().join("LocalMaxxer").join(format!("{}.rgb", vid.chars().filter(|ch| ch.is_ascii_alphanumeric()).collect::<String>()));
+                        match video::save_raw(&raw, &c) {
+                            Ok(wav) => Json::obj().set("type", "video_frames").set("id", vid.as_str()).set("raw", raw.to_string_lossy().as_ref()).set("wav", wav.as_ref().map(|w| w.to_string_lossy().to_string())).set("width", c.width).set("height", c.height).set("frames", c.frames).set("fps", c.fps).set("seed", c.seed as f64).set("ms", c.ms).set("out", job.out.to_string_lossy().as_ref()),
+                            Err(e) => error(Some(&vid), e),
+                        }
+                    }
+                    Err(e) if e == "stopped" => Json::obj().set("type", "video_done").set("id", vid.as_str()).set("cancelled", true),
+                    Err(e) => error(Some(&vid), e),
+                };
+                video::BUSY.store(false, Ordering::SeqCst);
+                ipc::send(&model_state(&lock(&st), "video"));
+                ipc::send(&sent);
+            });
+        }
+
+        "video_stop" => {
+            video::CANCEL.store(true, Ordering::SeqCst);
+        }
+
+        "video_status" => {
+            let ready = video::files().is_some() || wan::files(None).is_some();
+            ipc::send(&Json::obj().set("type", "video_status").set("id", id.as_deref()).set("ready", ready).set("busy", video::BUSY.load(Ordering::SeqCst)).set("dir", video::dir().to_string_lossy().as_ref()));
+        }
+
         "image_stop" => {            image::CANCEL.store(true, Ordering::SeqCst);
         }
 
         "image_status" => {
-            let f = image::files();
-            ipc::send(&Json::obj().set("type", "image_status").set("id", id.as_deref()).set("ready", f.is_some()).set("busy", image::BUSY.load(Ordering::SeqCst)).set("dir", image::dir().to_string_lossy().as_ref()));
+            let ready = image_ready(msg.str_of("model"), msg.str_of("variant"));
+            ipc::send(&Json::obj().set("type", "image_status").set("id", id.as_deref()).set("ready", ready).set("busy", image::BUSY.load(Ordering::SeqCst)).set("dir", image::dir().to_string_lossy().as_ref()));
         }
 
         "generate" => {
@@ -517,7 +783,12 @@ fn handle(msg: Json, state: &Shared) {
             }
             let resolved = wanted.as_deref().zip(want_variant.as_deref()).map(|(m, v)| runtime::variant_for(m, v));
             let mismatch = {
-                let s = lock(state);
+                let mut s = lock(state);
+                if let Some(w) = &wanted {
+                    if s.model.as_ref().map(|m| &m.id != w || want_variant.as_deref().map(|v| runtime::variant_for(w, v) != m.variant).unwrap_or(false)).unwrap_or(false) {
+                        bring_up(&mut s, w, want_variant.as_deref());
+                    }
+                }
                 match (&s.model, &wanted) {
                     (None, _) => true,
                     (Some(m), Some(w)) => &m.id != w || resolved.as_ref().map(|v| v != &m.variant).unwrap_or(false),
@@ -526,7 +797,12 @@ fn handle(msg: Json, state: &Shared) {
             };
             if mismatch {
                 let model = wanted.unwrap_or_else(|| "qwen4-35b-a3b".to_string());
-                let r = load(state, &model, context_of(&msg), want_variant.as_deref(), turbo_of(&msg));
+                let keep = msg.bool_of("keep").unwrap_or_else(|| room_beside(state, &model, context_of(&msg), want_variant.as_deref()));
+                let r = load_when(state, &model, context_of(&msg), want_variant.as_deref(), turbo_of(&msg), keep, true);
+                if r.as_ref().is_err_and(|e| e == LATER) {
+                    wait_in_line(state, &gid, msg);
+                    return;
+                }
                 ipc::send(&model_state(&lock(state), "auto"));
                 if let Err(e) = r {
                     ipc::send(&error(Some(&gid), e));
@@ -566,16 +842,19 @@ fn handle(msg: Json, state: &Shared) {
                 cfg.bypass = a.bool_of("bypass").unwrap_or(false);
                 cfg.video = a.bool_of("video").unwrap_or(false);
                 cfg.pc = a.bool_of("pc").unwrap_or(false);
-                cfg.used = a.bool_of("used").unwrap_or(false);
+                cfg.bot = a.bool_of("bot").unwrap_or(false);
+                cfg.used = cfg.bot || a.bool_of("used").unwrap_or(false);
                 cfg.session = a.str_of("session").unwrap_or("").to_string();
+                cfg.chat = msg.str_of("chat").unwrap_or("").to_string();
                 cfg.skills = a.get("skills").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(std::path::PathBuf::from)).filter(|p| p.is_dir()).collect()).unwrap_or_default();
                 if cfg.pc {
                     cfg.video = false;
                     cfg.bypass = true;
                 }
                 if let Some(r) = a.get("research") {
-                    cfg.web_max = r.num_of("lookups").map(|v| v.clamp(1.0, 100.0) as usize).unwrap_or(cfg.web_max);
-                    cfg.web_secs = r.num_of("secs").map(|v| v.clamp(20.0, 7200.0) as u64).unwrap_or(cfg.web_secs);
+                    let free = |v: f64| v <= 0.0;
+                    cfg.web_max = r.num_of("lookups").map(|v| if free(v) { usize::MAX } else { v as usize }).unwrap_or(cfg.web_max);
+                    cfg.web_secs = r.num_of("secs").map(|v| if free(v) { u64::MAX } else { v.max(20.0) as u64 }).unwrap_or(cfg.web_secs);
                 }
                 cfg
             });
@@ -590,19 +869,26 @@ fn handle(msg: Json, state: &Shared) {
                     lock(&state).agents.insert(gid.clone(), tx);
                     std::thread::spawn(move || {
                         runtime::await_warm(&cancel);
-                        runtime::generate_agent(engine, gid.clone(), messages, params, cancel, cfg, rx);
+                        runtime::await_fill(&cancel);
+                        let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime::generate_agent(engine, gid.clone(), messages, params, cancel, cfg, rx))).is_err();
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
                         s.agents.remove(&gid);
+                        if fell {
+                            stumbled(&mut s, &gid);
+                        }
                         s.last_activity = Instant::now();
                     });
                 }
                 None => {
                     std::thread::spawn(move || {
                         runtime::await_warm(&cancel);
-                        runtime::generate(engine, gid.clone(), messages, params, cancel);
+                        let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime::generate(engine, gid.clone(), messages, params, cancel))).is_err();
                         let mut s = lock(&state);
                         s.gens.remove(&gid);
+                        if fell {
+                            stumbled(&mut s, &gid);
+                        }
                         s.last_activity = Instant::now();
                     });
                 }
@@ -613,7 +899,7 @@ fn handle(msg: Json, state: &Shared) {
             let Some(call) = msg.str_of("call").map(str::to_string) else { return };
             let am = match typ.as_str() {
                 "tool_decision" => runtime::AgentMsg::Decision { call, allow: msg.bool_of("allow").unwrap_or(false), always: msg.bool_of("always").unwrap_or(false) },
-                "tool_output" => runtime::AgentMsg::Output { call, ok: msg.bool_of("ok").unwrap_or(false), text: msg.str_of("text").unwrap_or("").to_string(), title: msg.str_of("title").map(str::to_string), model: msg.str_of("model").map(str::to_string), path: msg.str_of("path").map(str::to_string), added: msg.num_of("added").unwrap_or(0.0) as usize, removed: msg.num_of("removed").unwrap_or(0.0) as usize },
+                "tool_output" => runtime::AgentMsg::Output { call, ok: msg.bool_of("ok").unwrap_or(false), text: msg.str_of("text").unwrap_or("").to_string(), title: msg.str_of("title").map(str::to_string), model: msg.str_of("model").map(str::to_string), path: msg.str_of("path").map(str::to_string), added: msg.num_of("added").unwrap_or(0.0) as usize, removed: msg.num_of("removed").unwrap_or(0.0) as usize, shots: runtime::shots_of(msg.get("shots")) },
                 _ => runtime::AgentMsg::Answer { call, text: msg.str_of("text").unwrap_or("").to_string() },
             };
             if let Some(tx) = id.as_deref().and_then(|i| lock(state).agents.get(i).cloned()) {
@@ -632,13 +918,15 @@ fn handle(msg: Json, state: &Shared) {
         }
 
         "cancel" => {
-            if let Some(flag) = id.as_deref().and_then(|i| lock(state).gens.get(i).cloned()) {
+            let s = lock(state);
+            if let Some(flag) = id.as_deref().and_then(|i| s.gens.get(i).or_else(|| s.line.get(i))) {
                 flag.store(true, Ordering::Relaxed);
             }
         }
 
         "shutdown" => {
             unload(&mut lock(state));
+            tools::stop_all();
             std::process::exit(0);
         }
 
@@ -665,15 +953,20 @@ fn generate_api(msg: &Json, gid: String, engine: Arc<runtime::Engine>, messages:
     if engine.tok.lfm_tools {
         params = params.small();
     }
-    params.api = true;
+    params = runtime::fitted(&engine, &params);
+    params.api = Some(Arc::new(tools.as_deref().map(general::talk::tool_names).unwrap_or_default()));
     params.tools = tools.is_some();
     params.temp = msg.num_of("temperature").map(|v| v as f32).unwrap_or(params.temp);
     params.top_p = msg.num_of("top_p").map(|v| v as f32).unwrap_or(params.top_p);
     std::thread::spawn(move || {
         runtime::await_warm(&cancel);
-        runtime::generate_api(engine, gid.clone(), messages, params, cancel, tools);
+        runtime::await_fill(&cancel);
+        let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime::generate_api(engine, gid.clone(), messages, params, cancel, tools))).is_err();
         let mut s = lock(&state);
         s.gens.remove(&gid);
+        if fell {
+            stumbled(&mut s, &gid);
+        }
         s.last_activity = Instant::now();
     });
 }
@@ -702,6 +995,7 @@ fn spawn_parent_watch(pid: u32) {
     std::thread::spawn(move || {
         os::wait_for_process_exit(pid);
         ipc::log("info", "app process exited; engine shutting down");
+        tools::stop_all();
         std::process::exit(0);
     });
 }
@@ -729,6 +1023,7 @@ fn serve(parent_pid: Option<u32>) {
         }
     }
     unload(&mut lock(&state));
+    tools::stop_all();
     std::process::exit(0);
 }
 
@@ -1243,6 +1538,18 @@ per verify pass: draft {:.1} ms · verify {:.1} ms · MTP fill {:.1} ms · rollb
     Ok((n, tries, acc))
 }
 
+fn image_home(model: Option<&str>) -> Option<std::path::PathBuf> {
+    let m = model.filter(|m| !m.is_empty() && *m != "qwen-image-2.1-turbo" && !m.contains(['/', '\\', ':']) && !m.contains(".."))?;
+    Some(runtime::models_dir().join(m))
+}
+
+fn image_ready(model: Option<&str>, variant: Option<&str>) -> bool {
+    match image_home(model) {
+        Some(d) => pics::files(&d, variant).is_some(),
+        None => image::files_for(variant).is_some(),
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg_f = |i: usize| args.get(i).and_then(|s| s.parse::<f64>().ok());
@@ -1250,6 +1557,69 @@ fn main() {
         None | Some("serve") | Some("--parent-pid") => {
             let pid = args.iter().position(|a| a == "--parent-pid").and_then(|i| args.get(i + 1)).and_then(|p| p.parse().ok());
             serve(pid);
+        }
+        Some("video") => {
+            let (Some(prompt), Some(out)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: lmx-engine video <prompt> <out-dir> [width] [height] [seconds] [seed]");
+                std::process::exit(2);
+            };
+            let h = hw::probe();
+            let gpu0 = h.primary_gpu();
+            let gi = gpu0.map(|g| g.index).unwrap_or(0);
+            let vram = gpu0.map(|g| g.vram_budget_bytes.unwrap_or(g.vram_bytes)).unwrap_or(8 << 30);
+            let job = video::Job { prompt: prompt.clone(), width: arg_f(3).unwrap_or(640.0) as usize, height: arg_f(4).unwrap_or(352.0) as usize, frames: video::frames_for(arg_f(5).unwrap_or(3.0)), seed: arg_f(6).unwrap_or(42.0) as u64, out: std::path::PathBuf::from(out), variant: None, vram };
+            let mut last = String::new();
+            let t0 = std::time::Instant::now();
+            match video::generate(&job, gi, &mut |stage, frac| {
+                let s = format!("{stage} {:.0}%", frac * 100.0);
+                if s != last {
+                    eprintln!("[video {:.0}s] {s}", t0.elapsed().as_secs_f64());
+                    last = s;
+                }
+            }) {
+                Ok(c) => {
+                    let dir = std::path::PathBuf::from(out);
+                    let n = video::save_frames(&dir, &c, 8).unwrap_or(0);
+                    let _ = video::save_raw(&dir.join("frames.rgb"), &c);
+                    println!("made {} frames {}x{} in {:.1} s, saved {n} preview frames to {}", c.frames, c.width, c.height, c.ms / 1000.0, out);
+                }
+                Err(e) => {
+                    eprintln!("video failed: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("see") => {
+            let size = |i: usize| args.get(i).and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+            let gi = hw::probe().compute_gpu().map(|g| g.index).unwrap_or(0);
+            let done = args.get(1).zip(args.get(2)).ok_or("usage: lmx-engine see <vision file> <picture.rgb> <width> <height>".to_string()).and_then(|(m, p)| eyes::see(std::path::Path::new(m), Some(gi).filter(|_| std::env::var("LMX_CPU").is_err()), &std::fs::read(p).map_err(|e| e.to_string())?, size(3), size(4)));
+            match done {
+                Ok(s) => {
+                    println!("{} x {} words of {} numbers, first {:?}", s.gw, s.gh, s.dim, &s.emb[..6]);
+                    if let Some(to) = args.get(5) {
+                        let _ = std::fs::write(to, s.emb.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+                    }
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Some("tool") => {
+            let (Some(name), Some(text)) = (args.get(1), args.get(2)) else {
+                eprintln!("usage: lmx-engine tool <name> <arguments as json>");
+                std::process::exit(2);
+            };
+            let from = if let Some(p) = text.strip_prefix('@') { std::fs::read_to_string(p).unwrap_or_default() } else { text.clone() };
+            let Ok(Json::Obj(items)) = json::parse(&from) else {
+                eprintln!("the arguments are not json");
+                std::process::exit(2);
+            };
+            let list = items.into_iter().map(|(k, v)| { let v = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()); (k, v) }).collect();
+            let cfg = tools::AgentCfg::new(std::env::current_dir().unwrap_or_default());
+            let o = tools::run_local(&tokenizer::ToolCall { name: name.clone(), args: list }, &cfg);
+            println!("{} · {}\n{}", if o.ok { "ok" } else { "failed" }, o.title, o.model);
         }
         Some("pc") => {
             desktop::arm();
@@ -1330,13 +1700,18 @@ fn main() {
                 std::process::exit(2);
             };
             let env_path = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+            let vram = hw::probe().primary_gpu().map(|g| g.vram_budget_bytes.unwrap_or(g.vram_bytes)).unwrap_or(8 << 30);
+            let vram = std::env::var("LMX_IMG_ROOM").ok().and_then(|v| v.parse::<u64>().ok()).map(|m| m << 20).unwrap_or(vram);
             let job = image::Job {
+                vram,
+                few: std::env::var("LMX_IMG_FULL").is_err(),
                 prompt: prompt.clone(),
                 width: arg_f(3).unwrap_or(1024.0) as usize,
                 height: arg_f(4).unwrap_or(1024.0) as usize,
                 seed: arg_f(5).unwrap_or(42.0) as u64,
                 out: std::path::PathBuf::from(out),
                 variant: args.get(6).cloned(),
+                home: env_path("LMX_IMG_HOME"),
                 init: env_path("LMX_IMG_INIT"),
                 init_step: std::env::var("LMX_IMG_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(4),
                 latent_out: env_path("LMX_IMG_LAT"),

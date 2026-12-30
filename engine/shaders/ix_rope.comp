@@ -23,8 +23,9 @@ void main() {
     uint h = (i / p.pairs) % p.heads;
     uint t = i / (p.pairs * p.heads);
     uint base = t * p.stride + h * (2u * p.pairs);
-    uint ia = p.mode == 0u ? base + 2u * pr : base + pr;
-    uint ib = p.mode == 0u ? ia + 1u : ia + p.pairs;
+    uint q = p.pairs / 2u;
+    uint ia = p.mode == 0u ? base + 2u * pr : p.mode == 1u ? base + pr : base + pr / q * p.pairs + pr % q;
+    uint ib = p.mode == 0u ? ia + 1u : p.mode == 1u ? ia + p.pairs : ia + q;
     float c = p.cs.v[(t * p.pairs + pr) * 2u];
     float s = p.cs.v[(t * p.pairs + pr) * 2u + 1u];
     float a = p.x.v[ia];

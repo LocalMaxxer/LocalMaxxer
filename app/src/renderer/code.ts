@@ -139,6 +139,86 @@ function pythonArgs(raw: string): Record<string, string> {
   return out;
 }
 
+const SLIPS: Record<string, string> = { n: '\n', t: '\t', r: '', b: '', f: '' };
+const HEAD = /\{\s*(?:"(?:name|type|id|tool_name)"\s*:\s*"[^"]*"\s*,\s*|"function"\s*:\s*\{\s*)*"(?:arguments|parameters|args)"\s*:\s*(?=\{)/;
+const WIDE = '<|"|>';
+
+function objectArgs(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const head = HEAD.exec(raw.slice(0, 400));
+  let i = head ? head.index + head[0].length : raw.indexOf('{');
+  const gap = () => {
+    while (i < raw.length && /[\s,]/.test(raw[i])) i++;
+  };
+  const text = (): string => {
+    if (raw.startsWith(WIDE, i)) {
+      i += WIDE.length;
+      const end = raw.indexOf(WIDE, i);
+      const s = raw.slice(i, end < 0 ? raw.length : end);
+      i = end < 0 ? raw.length : end + WIDE.length;
+      return s;
+    }
+    i += 1;
+    const parts: string[] = [];
+    while (i < raw.length && raw[i] !== '"') {
+      if (raw[i] === '\\') {
+        const c = raw[i + 1];
+        if (c === undefined || (c === 'u' && i + 6 > raw.length)) {
+          i = raw.length;
+          break;
+        }
+        parts.push(c === 'u' ? String.fromCharCode(parseInt(raw.slice(i + 2, i + 6), 16) || 32) : SLIPS[c] ?? c);
+        i += c === 'u' ? 6 : 2;
+        continue;
+      }
+      let e = i + 1;
+      while (e < raw.length && raw[e] !== '\\' && raw[e] !== '"') e++;
+      parts.push(raw.slice(i, e));
+      i = e;
+    }
+    i += 1;
+    return parts.join('');
+  };
+  const quoted = () => raw[i] === '"' || raw.startsWith(WIDE, i);
+  i += 1;
+  while (i < raw.length) {
+    gap();
+    if (i >= raw.length || raw[i] === '}') break;
+    let key: string;
+    if (quoted()) key = text();
+    else {
+      const end = raw.indexOf(':', i);
+      if (end < 0) break;
+      key = raw.slice(i, end).trim();
+      i = end;
+    }
+    gap();
+    if (raw[i] !== ':') break;
+    i += 1;
+    gap();
+    if (quoted()) {
+      out[key] = text();
+      continue;
+    }
+    let deep = 0;
+    const from = i;
+    while (i < raw.length) {
+      if (raw[i] === '"') {
+        text();
+        continue;
+      }
+      if (raw[i] === '{' || raw[i] === '[') deep += 1;
+      else if (raw[i] === '}' || raw[i] === ']') {
+        if (!deep) break;
+        deep -= 1;
+      } else if (raw[i] === ',' && !deep) break;
+      i += 1;
+    }
+    out[key] = raw.slice(from, i).trim();
+  }
+  return out;
+}
+
 export function liveArgs(raw: string): Record<string, string> {
   const out: Record<string, string> = {};
   const tag = /<(?:｜DSML｜ ?)?parameter(?:=([^>]*)| name="([^"]*)"[^>]*)>\n?/g;
@@ -152,8 +232,17 @@ export function liveArgs(raw: string): Record<string, string> {
     out[(m[1] ?? m[2] ?? '').trim()] = end < 0 ? openEnd(rest) : rest.slice(0, end);
     tag.lastIndex = end < 0 ? raw.length : from + end;
   }
-  if (any || /<(?:function|｜DSML｜)/.test(raw)) return out;
-  return pythonArgs(raw);
+  const pair = /<arg_key>([^<]*)<\/arg_key>\s*<arg_value>/g;
+  while (!any && (m = pair.exec(raw))) {
+    const rest = raw.slice(pair.lastIndex);
+    const end = rest.indexOf('</arg_value>');
+    out[m[1].trim()] = end < 0 ? rest.replace(/<\/?[a-z_]*$/, '') : rest.slice(0, end);
+    if (end < 0) return out;
+    pair.lastIndex += end;
+  }
+  if (any || Object.keys(out).length || /<(?:function|｜DSML｜)/.test(raw)) return out;
+  const first = raw.search(/[({]/);
+  return first >= 0 && raw[first] === '{' ? objectArgs(raw) : pythonArgs(raw);
 }
 
 export function liveCode(raw: string): { text: string; lines: CodeLine[] } {

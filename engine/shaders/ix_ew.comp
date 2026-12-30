@@ -19,6 +19,12 @@ float silu(float v) { return v / (1.0 + exp(-v)); }
 
 float th(float v) { return tanh(clamp(v, -15.0, 15.0)); }
 
+float erf(float v) {
+    float t = 1.0 / (1.0 + 0.3275911 * abs(v));
+    float r = 1.0 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-v * v);
+    return v < 0.0 ? -r : r;
+}
+
 void main() {
     uint i = (gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
     if (i >= p.n) return;
@@ -47,5 +53,15 @@ void main() {
         p.y.v[i] = silu(p.x.v[i]) * p.g.v[i];
     } else if (p.op == 9u) {
         p.x.v[i] = clamp(p.x.v[i], -1.0, 1.0);
+    } else if (p.op == 10u) {
+        p.x.v[i] += p.g.v[i % p.dim] * p.y.v[i];
+    } else if (p.op == 13u) {
+        float a = p.x.v[i];
+        p.x.v[i] = 0.5 * a * (1.0 + erf(a * 0.7071067812));
+    } else if (p.op == 12u) {
+        p.y.v[i] = clamp(p.x.v[i], p.g.v[0], p.g.v[1]);
+    } else if (p.op == 11u) {
+        float a = p.x.v[i];
+        p.y.v[i] *= 0.5 * a * (1.0 + th(0.7978845608 * (a + 0.044715 * a * a * a)));
     }
 }

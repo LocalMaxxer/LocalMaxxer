@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
@@ -37,7 +38,7 @@ void main() {
     uint row0 = gl_WorkGroupID.x * 16u + wv * 4u;
     uint nt = min(p.n_tok, 4u);
     float acc[16];
-    for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
     float v[8];
     for (uint c0 = 0u; c0 < p.cols; c0 += CH) {
         uint cw = min(CH, p.cols - c0);
@@ -60,15 +61,15 @@ void main() {
                 for (uint part = 0u; part < 4u; part++) {
                     dec8(p.w, p.sc, p.kind, p.cols, row, k0, part, v);
                     uint xo = b * 33u + part * 8u;
-                    for (uint e = 0u; e < 8u; e++) s0 += v[e] * xs[xo + e];
+                    [[unroll]] for (uint e = 0u; e < 8u; e++) s0 += v[e] * xs[xo + e];
                     if (nt > 1u) {
-                        for (uint e = 0u; e < 8u; e++) s1 += v[e] * xs[CP + xo + e];
+                        [[unroll]] for (uint e = 0u; e < 8u; e++) s1 += v[e] * xs[CP + xo + e];
                     }
                     if (nt > 2u) {
-                        for (uint e = 0u; e < 8u; e++) s2 += v[e] * xs[2u * CP + xo + e];
+                        [[unroll]] for (uint e = 0u; e < 8u; e++) s2 += v[e] * xs[2u * CP + xo + e];
                     }
                     if (nt > 3u) {
-                        for (uint e = 0u; e < 8u; e++) s3 += v[e] * xs[3u * CP + xo + e];
+                        [[unroll]] for (uint e = 0u; e < 8u; e++) s3 += v[e] * xs[3u * CP + xo + e];
                     }
                 }
                 acc[r * 4u] += s0;
@@ -80,7 +81,7 @@ void main() {
     }
     uint spw = 64u / gl_SubgroupSize;
     uint sl = gl_SubgroupID % spw;
-    for (uint i = 0u; i < 16u; i++) {
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
         float t = subgroupAdd(acc[i]);
         if (subgroupElect()) red[((wv * 4u + (i >> 2)) * 4u + (i & 3u)) * 2u + sl] = t;
     }

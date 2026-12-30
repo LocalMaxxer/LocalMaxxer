@@ -2,39 +2,56 @@ import { PC } from './dom.js';
 import { HwReport, Plan } from './api.js';
 import { variantsOf } from './downloads.js';
 
+export interface HubPick {
+  repo: string;
+  version: string;
+  name: string;
+  maker: string;
+  params: string;
+  context: number;
+  size: number;
+  sees?: boolean;
+}
+
+const BOLT: HubPick = { repo: 'turintech/Nemotron-3.5-Bolt-E4B-Artemis-GGUF', version: 'turintech-Q4_K_XL', name: 'Nemotron 3.5 Bolt', maker: 'nvidia', params: 'E4B', context: 131072, size: 5059042304 + 398892032, sees: true };
+
 export interface Tier {
   ram: number;
   title: string;
   picks: [string, string | null][];
+  hub?: HubPick[];
   image: string;
 }
 
+const NEMO = 'nemochonk-nano-95b';
+const FREE = 'qwen4-35b-a3b-uncensored';
 const DEEP: [string, string] = ['deepseek-v4.1-flash', 'ud_iq1_s'];
 
 export function tiers(): Tier[] {
   const lfm = variantsOf('lfm2.5-8b-a1b').find((x) => x.status === 'done')?.variant ?? 'LiquidAI-Q4_K_M';
   return [
-    { ram: 128, title: '128 GB RAM or more', picks: [['qwen4-35b-a3b', 'q8_0'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
-    { ram: 64, title: '64 GB RAM', picks: [['qwen4-35b-a3b', 'q8_0'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
-    { ram: 32, title: '32 GB RAM', picks: [['qwen4-35b-a3b', 'ud_q5_k_m'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
-    { ram: 24, title: '24 GB RAM', picks: [['qwen4-35b-a3b', 'q4_k_m'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
-    { ram: 16, title: '16 GB RAM', picks: [['qwen4-35b-a3b', 'ud_iq2_xxs'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
-    { ram: 8, title: '8 GB RAM', picks: [['lfm2.5-8b-a1b', lfm]], image: 'dit' },
+    { ram: 128, title: '128 GB RAM or more', picks: [['qwen4-35b-a3b', 'q8_0'], [FREE, 'q8_0'], [NEMO, 'ud_q4_k_xl'], DEEP, ['lfm2.5-8b-a1b', lfm]], hub: [BOLT], image: 'dit-q8' },
+    { ram: 64, title: '64 GB RAM', picks: [['qwen4-35b-a3b', 'q8_0'], [FREE, 'q8_0'], [NEMO, 'ud_q4_k_xl'], DEEP, ['lfm2.5-8b-a1b', lfm]], hub: [BOLT], image: 'dit-q8' },
+    { ram: 32, title: '32 GB RAM', picks: [['qwen4-35b-a3b', 'ud_q4_k_xl_35'], [FREE, 'q5_k_m'], [NEMO, 'ud_iq2_xxs'], DEEP, ['lfm2.5-8b-a1b', lfm]], hub: [BOLT], image: 'dit-q8' },
+    { ram: 24, title: '24 GB RAM', picks: [['qwen4-35b-a3b', 'q4_k_m'], [FREE, 'q4_k_m'], [NEMO, 'ud_iq2_xxs'], DEEP, ['lfm2.5-8b-a1b', lfm]], hub: [BOLT], image: 'dit' },
+    { ram: 16, title: '16 GB RAM', picks: [['qwen4-35b-a3b', 'ud_iq2_xxs_35'], [FREE, 'iq2_xxs'], [NEMO, 'ud_iq2_xxs'], DEEP, ['lfm2.5-8b-a1b', lfm]], hub: [BOLT], image: 'dit' },
+    { ram: 8, title: '8 GB RAM', picks: [['qwen4-35b-a3b', 'ud_iq2_xxs_35'], [FREE, 'iq2_xxs'], ['lfm2.5-8b-a1b', lfm]], hub: [BOLT], image: 'dit' },
   ];
 }
 
+export const hubId = (repo: string): string => `hf--${repo.replace('/', '--')}`;
+
+export const inTurbo = (id: string): boolean => tiers().some((t) => t.picks.some(([i]) => i === id) || t.hub?.some((x) => hubId(x.repo) === id));
+
+const FIRST: Record<string, number> = { iq2_xxs: 16, ud_iq2_xxs: 16, ud_iq2_xxs_35: 16, q4_k_m: 24, ud_q5_k_m: 32 };
+
 export function needRam(id: string, vid: string | null): number {
+  if (id.startsWith('qwen4-35b-a3b') && vid && FIRST[vid]) return FIRST[vid];
   const rams = tiers().filter((t) => t.picks.some(([i, v]) => i === id && v === vid)).map((t) => t.ram);
   return rams.length ? Math.min(...rams) : 8;
 }
 
-export function wontFit(id: string, vid: string | null, pc: { ram: number; vram: number }): string | null {
-  if (id === DEEP[0] && window.lmx.platform === 'darwin') return 'DeepSeek does not run on a Mac yet';
-  const need = needRam(id, vid);
-  if (pc.ram + 1 < need) return `Won't fit this ${PC}: needs ${need} GB of RAM, this ${PC} has ${Math.round(pc.ram)} GB`;
-  if (id === DEEP[0] && pc.vram + 0.5 < 8) return `Won't fit this ${PC}: needs a graphics card with 8 GB of memory`;
-  return null;
-}
+export const fromDrive = (id: string, vid: string | null, ram: number): boolean => ram + 1 < needRam(id, vid);
 
 export function bitsOf(variant: string | null | undefined): number | null {
   const m = /i?q(\d)/i.exec(variant ?? '');

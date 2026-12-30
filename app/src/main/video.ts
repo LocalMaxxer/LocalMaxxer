@@ -11,6 +11,7 @@ const RUNNER_FILES: Record<string, string> = {
   '/js/videoRunner.js': 'text/javascript; charset=utf-8',
   '/js/mp4.js': 'text/javascript; charset=utf-8',
   '/js/videoKit.js': 'text/javascript; charset=utf-8',
+  '/js/videoCheck.js': 'text/javascript; charset=utf-8',
   '/js/videoAudio.js': 'text/javascript; charset=utf-8',
 };
 const RUNNER_CSP = "default-src 'none'; script-src 'self' 'unsafe-eval'; img-src blob: data:; media-src blob: data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
@@ -22,7 +23,9 @@ const MEDIA_TYPES: Record<string, string> = { '.mp4': 'video/mp4', '.m4v': 'vide
 const SCRIPT_EXT = ['.js', '.mjs'];
 const MAX_SCRIPT = 600_000;
 const MAX_ASSET = 80 * 1024 * 1024;
+const START_LIMIT_MS = 30_000;
 const IDLE_LIMIT_MS = 90_000;
+const NOT_THE_SCRIPT = 'The script is fine and was not even read, so do not change it. Render it once more. If that fails too, tell the user that the video renderer of the app did not start.';
 const TOTAL_LIMIT_MS = 20 * 60_000;
 
 interface RunResult {
@@ -39,6 +42,7 @@ interface RunResult {
   audio?: boolean;
   warnings?: string[];
   ms?: number;
+  sheet?: { data: ArrayBuffer; w: number; h: number; at: number[] };
 }
 
 export interface VideoInfo {
@@ -63,6 +67,7 @@ export interface VideoToolResult {
   model?: string;
   path?: string;
   video?: VideoInfo;
+  shots?: { file: string; w: number; h: number }[];
 }
 
 export interface RawClip {
@@ -87,6 +92,8 @@ interface Pending {
   sound?: boolean;
   resolve: (r: RunResult) => void;
   touch: (p: number) => void;
+  begun: () => void;
+  missing: (file: string) => void;
 }
 
 const inside = (root: string, p: string): boolean => {
@@ -114,6 +121,7 @@ export class VideoMaker {
     ses.setPermissionCheckHandler(() => false);
     ipcMain.handle('lmxv:job', (e) => {
       const j = this.jobs.get(e.sender.id);
+      j?.begun();
       return j ? { script: j.script, name: j.name, size: j.size ?? null, format: j.format ?? null, voice: j.voice ?? 'off', length: j.length ?? null, sound: j.sound !== false, raw: j.raw ? { width: j.raw.width, height: j.raw.height, frames: j.raw.frames, fps: j.raw.fps, audio: j.raw.wav ? path.basename(j.raw.wav) : null } : null } : null;
     });
     ipcMain.handle('lmxv:frame', async (e, i: unknown) => {
@@ -144,12 +152,16 @@ export class VideoMaker {
   private async serveRunner(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const type = url.host === 'render' ? RUNNER_FILES[url.pathname] : undefined;
-    if (!type) return new Response('not found', { status: 404 });
+    const lost = () => {
+      if (/\.js$/.test(url.pathname)) for (const j of this.jobs.values()) j.missing(url.pathname.split('/').pop() ?? '');
+      return new Response('not found', { status: 404 });
+    };
+    if (!type) return lost();
     try {
       const data = await fs.readFile(path.join(this.uiRoot, url.pathname));
       return new Response(data, { status: 200, headers: { 'Content-Type': type, 'Content-Security-Policy': RUNNER_CSP, 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' } });
     } catch {
-      return new Response('not found', { status: 404 });
+      return lost();
     }
   }
 
@@ -319,7 +331,12 @@ export class VideoMaker {
 
   async render(scriptArg: string, workspace: string, onProgress: (p: number) => void, outDir?: string, opts: { size?: { width: number; height: number }; format?: string; voice?: string; length?: number; sound?: boolean } = {}): Promise<VideoToolResult> {
     const ws = path.resolve(workspace);
-    const script = path.resolve(ws, scriptArg.trim().replace(/^["']|["']$/g, ''));
+    const said = scriptArg.trim().replace(/^["']|["']$/g, '');
+    let script = path.resolve(ws, process.platform === 'win32' ? said.replace(/([^\\/.])\.+(?=[\\/])/g, '$1') : said);
+    if (!fsSync.existsSync(script)) {
+      const near = path.join(ws, path.basename(said));
+      if (fsSync.existsSync(near)) script = near;
+    }
     const fail = (text: string): VideoToolResult => ({ ok: false, text, title: 'Video not rendered' });
     if (!SCRIPT_EXT.includes(path.extname(script).toLowerCase())) return fail('Give the path of the .js animation script to render, for example video(action="render", path="intro.js").');
     let text: string;
@@ -353,8 +370,25 @@ export class VideoMaker {
     const info: VideoInfo = { path: out, name: path.basename(out), script, thumb, width: result.width ?? 0, height: result.height ?? 0, fps: result.fps ?? 0, duration: result.duration ?? 0, bytes, codec: result.codec ?? '', audio: !!result.audio, created: Date.now() };
     const secs = ((result.ms ?? Date.now() - started) / 1000).toFixed(1);
     const warn = result.warnings?.length ? ` Notes: ${result.warnings.join(' ')}` : '';
-    const model = `Rendered ${info.name}: ${info.duration.toFixed(1)} s, ${info.width}×${info.height}, ${info.fps} fps, ${info.codec}${info.audio ? ' with sound' : ', no sound'}, ${human(bytes)}, in ${secs} s. It is open in the player for the user.${warn} You cannot watch it; if the user asks for changes, edit the script and render again.`;
-    return { ok: true, text: model, model, title: `Rendered ${info.name}`, path: out, video: info };
+    const model = `Rendered ${info.name}: ${info.duration.toFixed(1)} s, ${info.width}×${info.height}, ${info.fps} fps, ${info.codec}${info.audio ? ' with sound' : ', no sound'}, ${human(bytes)}, in ${secs} s. It is open in the player for the user.${warn}`;
+    const shots = result.sheet ? await this.saveSheet(result.sheet) : [];
+    return { ok: true, text: model, model, title: `Rendered ${info.name}`, path: out, video: info, shots };
+  }
+
+  sheets: (() => string) | null = null;
+
+  private async saveSheet(s: { data: ArrayBuffer; w: number; h: number }): Promise<{ file: string; w: number; h: number }[]> {
+    if (!this.sheets || s.data.byteLength !== s.w * s.h * 3) return [];
+    try {
+      const dir = this.sheets();
+      await fs.mkdir(dir, { recursive: true });
+      const buf = Buffer.from(s.data);
+      const file = path.join(dir, `${crypto.createHash('sha256').update(buf).digest('hex').slice(0, 24)}-${s.w}x${s.h}.rgb`);
+      await fs.writeFile(file, buf);
+      return [{ file, w: s.w, h: s.h }];
+    } catch {
+      return [];
+    }
   }
 
   private async saveThumb(out: string, data?: ArrayBuffer): Promise<string | undefined> {
@@ -384,7 +418,7 @@ export class VideoMaker {
     return { ok: true, video: { path: out, name: path.basename(out), script: prompt, thumb, width: result.width ?? clip.width, height: result.height ?? clip.height, fps: result.fps ?? clip.fps, duration: result.duration ?? clip.frames / clip.fps, bytes: result.mp4.byteLength, codec: result.codec ?? '', audio: !!result.audio, created: Date.now() } };
   }
 
-  private async runWindow(job: Omit<Pending, 'resolve' | 'touch'>, onProgress: (p: number) => void): Promise<RunResult> {
+  private async runWindow(job: Omit<Pending, 'resolve' | 'touch' | 'begun' | 'missing'>, onProgress: (p: number) => void): Promise<RunResult> {
     const win = new BrowserWindow({
       show: false,
       width: 320,
@@ -397,6 +431,8 @@ export class VideoMaker {
     const id = win.webContents.id;
     const started = Date.now();
     let last = Date.now();
+    let ready = false;
+    let hint = '';
     try {
       return await new Promise<RunResult>((resolve) => {
         const done = (r: RunResult) => {
@@ -404,19 +440,32 @@ export class VideoMaker {
           resolve(r);
         };
         const watch = setInterval(() => {
+          if (!ready && Date.now() - started > START_LIMIT_MS) {
+            done({ ok: false, error: `The video renderer did not start${hint ? ` (${hint})` : ''}. ${NOT_THE_SCRIPT}` });
+            return;
+          }
           if (Date.now() - last > IDLE_LIMIT_MS) done({ ok: false, error: 'Rendering stopped responding. draw() may contain an endless loop or be far too slow; simplify it and render again.' });
           else if (Date.now() - started > TOTAL_LIMIT_MS) done({ ok: false, error: 'Rendering took longer than 20 minutes and was stopped. Make the video shorter or simpler.' });
         }, 1000);
+        win.webContents.on('preload-error', (_e, _p, err) => { hint ||= err.message.slice(0, 200); });
+        win.webContents.on('console-message', (d) => { if (!ready && d.level === 'error') hint ||= d.message.slice(0, 200); });
         win.webContents.on('render-process-gone', (_e, d) => done({ ok: false, error: `The renderer crashed (${d.reason}). The script may use too much memory.` }));
         this.jobs.set(id, {
           ...job,
           resolve: done,
+          begun: () => {
+            ready = true;
+            last = Date.now();
+          },
+          missing: (file) => {
+            if (!ready) done({ ok: false, error: `The video renderer could not start because ${file} is missing. ${NOT_THE_SCRIPT}` });
+          },
           touch: (p) => {
             last = Date.now();
             onProgress(Math.max(0, Math.min(1, p)));
           },
         });
-        void win.loadURL('lmxv://render/video.html').catch(() => done({ ok: false, error: 'The video renderer could not start.' }));
+        void win.loadURL('lmxv://render/video.html').catch(() => done({ ok: false, error: `The video renderer could not start. ${NOT_THE_SCRIPT}` }));
       });
     } finally {
       this.jobs.delete(id);

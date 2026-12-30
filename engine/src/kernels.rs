@@ -102,7 +102,7 @@ unsafe fn quantize_k_avx2(x: &[f32]) -> Q8K {
 }
 
 pub fn k_path(ty: u32, cols: usize) -> bool {
-    matches!(ty, 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23) && cols % 256 == 0 && has_avx2() && !exact()
+    matches!(ty, 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 21 | 22 | 23 | 41 | 42 | 142 | 143) && cols % 256 == 0 && has_avx2() && !exact()
 }
 
 fn exact() -> bool {
@@ -113,6 +113,8 @@ fn exact() -> bool {
 macro_rules! dispatch_k {
     ($ty:expr, $n:literal, $row:expr, $qx:expr) => {
         match $ty {
+            10 => dot_q2k_n::<$n>($row, $qx),
+            11 => dot_q3k_n::<$n>($row, $qx),
             12 => dot_q4k_q8k_n::<$n>($row, $qx),
             13 => dot_q5k_q8k_n::<$n>($row, $qx),
             14 => dot_q6k_q8k_n::<$n>($row, $qx),
@@ -122,6 +124,10 @@ macro_rules! dispatch_k {
             19 => dot_iq1s_n::<$n>($row, $qx),
             18 => dot_iq3xxs_n::<$n>($row, $qx),
             21 => dot_iq3s_n::<$n>($row, $qx),
+            41 => dot_low_n::<$n, 41>($row, $qx),
+            42 => dot_low_n::<$n, 42>($row, $qx),
+            142 => dot_low_n::<$n, 142>($row, $qx),
+            143 => dot_tern_n::<$n>($row, $qx),
             _ => dot_iq4xs_n::<$n>($row, $qx),
         }
     };
@@ -135,6 +141,10 @@ pub fn dot_k_multi(ty: u32, row: &[u8], qxs: &[&Q8K], out: &mut [f32]) {
     let n = qxs.len();
     let mut i = 0;
     unsafe {
+        while i + 8 <= n && matches!(ty, 17..=23) {
+            out[i..i + 8].copy_from_slice(&dispatch_k!(ty, 8, row, std::array::from_fn(|k| qxs[i + k])));
+            i += 8;
+        }
         while i + 4 <= n {
             out[i..i + 4].copy_from_slice(&dispatch_k!(ty, 4, row, [qxs[i], qxs[i + 1], qxs[i + 2], qxs[i + 3]]));
             i += 4;
@@ -268,6 +278,9 @@ unsafe fn two_scales(lo: i16, hi: i16) -> __m256i {
 
 macro_rules! iq_dot {
     ($name:ident, $bsz:expr, $dmul:expr, |$b:ident, $ib:ident| $decode:block) => {
+        iq_dot!($name, $bsz, $dmul, 0, |$b, $ib| $decode);
+    };
+    ($name:ident, $bsz:expr, $dmul:expr, $dat:expr, |$b:ident, $ib:ident| $decode:block) => {
         #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
         unsafe fn $name<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
             let nsb = row.len() / $bsz;
@@ -275,7 +288,7 @@ macro_rules! iq_dot {
             let p = row.as_ptr();
             for sb in 0..nsb {
                 let $b = p.add(sb * $bsz);
-                let d = quant::f16_to_f32(rd16p($b)) * $dmul;
+                let d = quant::f16_to_f32(rd16p($b.add($dat))) * $dmul;
                 let mut sumi = [_mm256_setzero_si256(); N];
                 for $ib in 0..8usize {
                     let (w, sg, sc): (__m256i, __m256i, __m256i) = $decode;
@@ -298,7 +311,7 @@ macro_rules! iq_dot {
     };
 }
 
-static IQ1_CODES: [u64; 2048] = {
+pub static IQ1_CODES: [u64; 2048] = {
     let mut t = [0u64; 2048];
     let mut i = 0;
     while i < 2048 {
@@ -396,7 +409,7 @@ iq1_dot!(dot_iq1s_shuffle, "avx2,fma,f16c", |b, k| {
 });
 
 #[cfg(target_arch = "x86_64")]
-fn deposits() -> bool {
+pub fn deposits() -> bool {
     static BEST: OnceLock<bool> = OnceLock::new();
     *BEST.get_or_init(|| {
         if !is_x86_feature_detected!("bmi2") {
@@ -469,6 +482,159 @@ unsafe fn axpy_avx(a: f32, x: &[f32], y: &mut [f32]) {
         y[i] += a * x[i];
         i += 1;
     }
+}
+
+iq_dot!(dot_q3k_n, 110, 1.0, 108, |b, ib| {
+    let q = _mm256_loadu_si256(b.add(32 + 32 * (ib / 4)) as *const __m256i);
+    let low = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128((2 * (ib % 4)) as i32)), _mm256_set1_epi8(3));
+    let bit = _mm256_set1_epi8((1u8 << ib) as i8);
+    let set = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_loadu_si256(b as *const __m256i), bit), bit);
+    let four = _mm256_set1_epi8(4);
+    let v = _mm256_sub_epi8(low, _mm256_xor_si256(four, _mm256_and_si256(set, four)));
+    let sc = |j: usize| {
+        let raw = *b.add(96 + j % 8) as i16;
+        let lo = if j < 8 { raw & 15 } else { raw >> 4 };
+        (lo | ((*b.add(104 + j % 4) as i16 >> (2 * (j / 4))) & 3) << 4) - 32
+    };
+    (_mm256_sign_epi8(v, v), v, two_scales(sc(2 * ib), sc(2 * ib + 1)))
+});
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+unsafe fn dot_tern_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
+    let zero = _mm256_setzero_si256();
+    let (flip, two, first, second) = (_mm256_set1_epi8(-128), _mm256_set1_epi8(2), _mm256_set1_epi8(-42), _mm256_set1_epi8(43));
+    let one = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); N];
+    let mut off = [0f32; N];
+    let pair = |a: *const u8, b: *const u8| _mm256_set_m128i(_mm_loadu_si128(b as *const __m128i), _mm_loadu_si128(a as *const __m128i));
+    for sb in 0..row.len() / 56 {
+        let b = row.as_ptr().add(sb * 56);
+        let (d0, d1) = (quant::f16_to_f32(rd16p(b.add(26))), quant::f16_to_f32(rd16p(b.add(54))));
+        let mut s = [zero; N];
+        let mut x = pair(b, b.add(28));
+        for n in 0..5 {
+            let y = _mm256_xor_si256(x, flip);
+            let w = _mm256_add_epi8(two, _mm256_add_epi8(_mm256_cmpgt_epi8(first, y), _mm256_cmpgt_epi8(second, y)));
+            x = _mm256_add_epi8(x, _mm256_add_epi8(x, x));
+            for t in 0..N {
+                let q = qx[t].q.as_ptr().add(sb * 256 + n * 16) as *const u8;
+                s[t] = _mm256_add_epi16(s[t], _mm256_maddubs_epi16(w, pair(q, q.add(128))));
+            }
+        }
+        let order = _mm256_broadcastsi128_si256(_mm_setr_epi8(4, 5, 6, 7, 8, 9, 10, 11, -1, -1, -1, -1, 12, 13, -1, -1));
+        let mut x = pair(b.add(12), b.add(40));
+        for n in 0..5 {
+            let y = _mm256_xor_si256(x, flip);
+            let w = _mm256_add_epi8(two, _mm256_add_epi8(_mm256_cmpgt_epi8(first, y), _mm256_cmpgt_epi8(second, y)));
+            let w = _mm256_shuffle_epi8(w, order);
+            x = _mm256_add_epi8(x, _mm256_add_epi8(x, x));
+            for t in 0..N {
+                let q = qx[t].q.as_ptr().add(sb * 256) as *const u8;
+                let side = |q: *const u8| {
+                    let tail = if n < 4 { rd16p(q.add(120 + 2 * n)) as i64 } else { 0 };
+                    _mm_set_epi64x(tail << 32, std::ptr::read_unaligned(q.add(80 + 8 * n) as *const i64))
+                };
+                let q = _mm256_set_m128i(side(q.add(128)), side(q));
+                s[t] = _mm256_add_epi16(s[t], _mm256_maddubs_epi16(w, q));
+            }
+        }
+        for t in 0..N {
+            let dx = *qx[t].d.get_unchecked(sb);
+            let sums = &qx[t].bsum[sb * 8..sb * 8 + 8];
+            let low = |r: std::ops::Range<usize>| sums[r].iter().map(|v| *v as i32).sum::<i32>() as f32;
+            off[t] += dx * (d0 * low(0..4) + d1 * low(4..8));
+            let ds = _mm256_set_m128(_mm_set1_ps(d1 * dx), _mm_set1_ps(d0 * dx));
+            acc[t] = _mm256_fmadd_ps(ds, _mm256_cvtepi32_ps(_mm256_madd_epi16(s[t], one)), acc[t]);
+        }
+    }
+    std::array::from_fn(|t| hsum(acc[t]) - off[t])
+}
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+unsafe fn unpack_low<const T: u32>(b: *const u8, size: usize, to: *mut u8) {
+    if T == 41 {
+        for i in 0..16 {
+            let v = (*b.add(2 + i) as u64).wrapping_mul(0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
+            let v = (v + 0x7f7f_7f7f_7f7f_7f7f) >> 7 & 0x0101_0101_0101_0101;
+            std::ptr::write_unaligned(to.add(8 * i) as *mut u64, v.to_le());
+        }
+    } else {
+        for i in 0..size / 4 {
+            let v = *b.add(2 + i) as u32;
+            let v = (v | v << 6 | v << 12 | v << 18) & 0x0303_0303;
+            std::ptr::write_unaligned(to.add(4 * i) as *mut u32, v.to_le());
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+unsafe fn dot_low_n<const N: usize, const T: u32>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
+    let (size, bytes) = match T {
+        41 => (128, 18),
+        42 => (64, 18),
+        _ => (128, 34),
+    };
+    let (blocks, per) = (row.len() / bytes, 1024 / size);
+    let twice = if T == 41 { 2.0 } else { 1.0 };
+    let one = _mm256_set1_epi16(1);
+    let mut acc = [_mm256_setzero_ps(); N];
+    let mut off = [0f32; N];
+    let mut w = [0u8; 1024];
+    for b0 in (0..blocks).step_by(per) {
+        let many = per.min(blocks - b0);
+        for i in 0..many {
+            unpack_low::<T>(row.as_ptr().add((b0 + i) * bytes), size, w.as_mut_ptr().add(i * size));
+        }
+        for i in 0..many {
+            let d = quant::f16_to_f32(rd16p(row.as_ptr().add((b0 + i) * bytes)));
+            let at = (b0 + i) * size;
+            for t in 0..N {
+                let mut s = _mm256_setzero_si256();
+                let mut low = 0i32;
+                for j in 0..size / 32 {
+                    let v = _mm256_loadu_si256(w.as_ptr().add(i * size + j * 32) as *const __m256i);
+                    let x = _mm256_loadu_si256(qx[t].q.as_ptr().add(at + j * 32) as *const __m256i);
+                    s = _mm256_add_epi32(s, dot_scaled!(v, x, one));
+                    low += *qx[t].bsum.get_unchecked(at / 32 + j) as i32;
+                }
+                let dx = d * *qx[t].d.get_unchecked(at / 256);
+                acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * twice), _mm256_cvtepi32_ps(s), acc[t]);
+                off[t] += dx * low as f32;
+            }
+        }
+    }
+    std::array::from_fn(|t| hsum(acc[t]) - off[t])
+}
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
+unsafe fn dot_q2k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
+    let mut acc = [_mm256_setzero_ps(); N];
+    let three = _mm256_set1_epi8(3);
+    let one = _mm256_set1_epi8(1);
+    for sb in 0..row.len() / 84 {
+        let b = row.as_ptr().add(sb * 84);
+        let (d, dmin) = (quant::f16_to_f32(rd16p(b.add(80))), quant::f16_to_f32(rd16p(b.add(82))));
+        let mut sumi = [_mm256_setzero_si256(); N];
+        let mut summ = [_mm256_setzero_si256(); N];
+        for ib in 0..8usize {
+            let q = _mm256_loadu_si256(b.add(16 + 32 * (ib / 4)) as *const __m256i);
+            let w = _mm256_and_si256(_mm256_srl_epi16(q, _mm_cvtsi32_si128((2 * (ib % 4)) as i32)), three);
+            let (s0, s1) = (*b.add(2 * ib) as i16, *b.add(2 * ib + 1) as i16);
+            let sc = two_scales(s0 & 15, s1 & 15);
+            let mn = two_scales(s0 >> 4, s1 >> 4);
+            for t in 0..N {
+                let x = _mm256_loadu_si256(qx[t].q.as_ptr().add(sb * 256 + 32 * ib) as *const __m256i);
+                sumi[t] = _mm256_add_epi32(sumi[t], dot_scaled!(w, x, sc));
+                summ[t] = _mm256_add_epi32(summ[t], dot_scaled!(one, x, mn));
+            }
+        }
+        for t in 0..N {
+            let dx = *qx[t].d.get_unchecked(sb);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * dx), _mm256_cvtepi32_ps(sumi[t]), acc[t]);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(-dmin * dx), _mm256_cvtepi32_ps(summ[t]), acc[t]);
+        }
+    }
+    std::array::from_fn(|t| hsum(acc[t]))
 }
 
 iq_dot!(dot_iq2xxs_n, 66, 0.125, |b, ib| {
@@ -690,12 +856,16 @@ unsafe fn dot_q4k_q8k_n<const N: usize>(row: &[u8], qx: [&Q8K; N]) -> [f32; N] {
 }
 pub fn needs_q8(ty: u32) -> bool {
     static EXACT: OnceLock<bool> = OnceLock::new();
-    has_avx2() && matches!(ty, 2 | 8 | 12 | 39) && !*EXACT.get_or_init(|| std::env::var("LMX_EXACT").is_ok())
+    has_avx2() && matches!(ty, 2 | 3 | 6 | 7 | 8 | 12 | 39) && !*EXACT.get_or_init(|| std::env::var("LMX_EXACT").is_ok())
+}
+
+pub fn ready() -> bool {
+    has_avx2()
 }
 
 fn has_avx2() -> bool {
     static F: OnceLock<bool> = OnceLock::new();
-    *F.get_or_init(|| crate::simd::ready())
+    *F.get_or_init(|| crate::simd::ready() && std::env::var("LMX_PLAINCPU").is_err())
 }
 
 pub fn dot_row(ty: u32, row: &[u8], x: &[f32], qx: Option<&Q8Act>, scratch: &mut Vec<f32>) -> f32 {
@@ -794,9 +964,97 @@ pub fn dot_rows_multi(ty: u32, row: &[u8], xs: &[&[f32]], qxs: &[Option<&Q8Act>]
         }
         return;
     }
+    if matches!(ty, 2 | 3 | 6 | 7 | 8 | 39) && has_avx2() && qxs.iter().all(|q| q.is_some()) {
+        let mut i = 0;
+        while i < n {
+            let m = [8, 4, 2, 1].into_iter().find(|m| i + m <= n).unwrap();
+            let q = |k: usize| qxs[i + k].unwrap();
+            unsafe {
+                match m {
+                    8 => out[i..i + 8].copy_from_slice(&dot_block(ty, row, std::array::from_fn::<_, 8, _>(q))),
+                    4 => out[i..i + 4].copy_from_slice(&dot_block(ty, row, std::array::from_fn::<_, 4, _>(q))),
+                    2 => out[i..i + 2].copy_from_slice(&dot_block(ty, row, std::array::from_fn::<_, 2, _>(q))),
+                    _ => out[i] = dot_block(ty, row, [q(0)])[0],
+                }
+            }
+            i += m;
+        }
+        return;
+    }
     for k in 0..n {
         out[k] = dot_row(ty, row, xs[k], qxs[k], scratch);
     }
+}
+
+unsafe fn dot_block<const N: usize>(ty: u32, row: &[u8], qx: [&Q8Act; N]) -> [f32; N] {
+    match ty {
+        2 => dot_block_n::<N, 2>(row, qx),
+        3 => dot_block_n::<N, 3>(row, qx),
+        6 => dot_block_n::<N, 6>(row, qx),
+        7 => dot_block_n::<N, 7>(row, qx),
+        8 => dot_block_n::<N, 8>(row, qx),
+        _ => dot_block_n::<N, 39>(row, qx),
+    }
+}
+
+#[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma,f16c"))]
+unsafe fn dot_block_n<const N: usize, const T: u32>(row: &[u8], qx: [&Q8Act; N]) -> [f32; N] {
+    let size = match T {
+        2 => 18,
+        3 => 20,
+        6 => 22,
+        7 => 24,
+        8 => 34,
+        _ => 17,
+    };
+    let half = |p: *const u8| _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(rd16p(p) as i32)));
+    let one = _mm256_set1_epi16(1);
+    let nib = _mm_set1_epi8(15);
+    let spread = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let lut = _mm_loadu_si128(quant::KVALUES_MXFP4.as_ptr() as *const __m128i);
+    let mut acc = [_mm256_setzero_ps(); N];
+    let mut low = [0f32; N];
+    for b in 0..row.len() / size {
+        let p = row.as_ptr().add(b * size);
+        let two = |at: usize| {
+            let q = _mm_loadu_si128(p.add(at) as *const __m128i);
+            (_mm_and_si128(q, nib), _mm_and_si128(_mm_srli_epi16(q, 4), nib))
+        };
+        let fifth = |at: usize| {
+            let s = _mm256_shuffle_epi8(_mm256_set1_epi32(rd32(p.add(at)) as i32), spread);
+            _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(s, bits), bits), _mm256_set1_epi8(16))
+        };
+        let (w, d, m) = match T {
+            2 | 3 => {
+                let (lo, hi) = two(if T == 2 { 2 } else { 4 });
+                let d = half(p);
+                (_mm256_set_m128i(hi, lo), d, if T == 2 { -8.0 * d } else { half(p.add(2)) })
+            }
+            6 | 7 => {
+                let (lo, hi) = two(if T == 6 { 6 } else { 8 });
+                let d = half(p);
+                (_mm256_or_si256(_mm256_set_m128i(hi, lo), fifth(if T == 6 { 2 } else { 4 })), d, if T == 6 { -16.0 * d } else { half(p.add(2)) })
+            }
+            8 => (_mm256_loadu_si256(p.add(2) as *const __m256i), half(p), 0.0),
+            _ => {
+                let (lo, hi) = two(1);
+                (_mm256_set_m128i(_mm_shuffle_epi8(lut, hi), _mm_shuffle_epi8(lut, lo)), quant::e8m0_half(*p), 0.0)
+            }
+        };
+        let signed = T == 8 || T == 39;
+        let aw = if signed { _mm256_sign_epi8(w, w) } else { w };
+        for t in 0..N {
+            let x = _mm256_loadu_si256(qx[t].q.as_ptr().add(32 * b) as *const __m256i);
+            let x = if signed { _mm256_sign_epi8(x, w) } else { x };
+            let dx = *qx[t].d.get_unchecked(b);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * dx), _mm256_cvtepi32_ps(dot_scaled!(aw, x, one)), acc[t]);
+            if !signed {
+                low[t] += m * dx * *qx[t].sum.get_unchecked(b) as f32;
+            }
+        }
+    }
+    std::array::from_fn(|t| hsum(acc[t]) + low[t])
 }
 
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]

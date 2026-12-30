@@ -1,0 +1,46 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 x;
+    V4 w;
+    V4 y;
+    uint len;
+    float eps;
+} p;
+
+shared float red[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint many = p.len >> 2;
+    uint base = gl_WorkGroupID.x * many;
+    vec4 x[4];
+    vec4 w[4];
+    float sum = 0.0;
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        uint at = lane + 256u * i;
+        x[i] = at < many ? p.x.v[base + at] : vec4(0.0);
+        w[i] = at < many ? p.w.v[at] : vec4(0.0);
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; i++) sum += dot(x[i], x[i]);
+    sum = subgroupAdd(sum);
+    if (gl_NumSubgroups > 1u) {
+        if (subgroupElect()) red[gl_SubgroupID] = sum;
+        barrier();
+        sum = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) sum += red[i];
+    }
+    float r = inversesqrt(sum / float(p.len) + p.eps);
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        uint at = lane + 256u * i;
+        if (at < many) p.y.v[base + at] = x[i] * w[i] * r;
+    }
+}

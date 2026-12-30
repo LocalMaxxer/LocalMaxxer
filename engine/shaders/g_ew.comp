@@ -1,0 +1,73 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 a;
+    F32 b;
+    F32 y;
+    uint n;
+    uint act;
+    uint gated;
+    uint add;
+    float scale;
+    float cap;
+    uint a_stride;
+    uint b_stride;
+    uint y_stride;
+    uint width;
+} p;
+
+float erf_like(float x) {
+    float t = 1.0 / (1.0 + 0.3275911 * abs(x));
+    float r = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-x * x);
+    return x < 0.0 ? -r : r;
+}
+
+float act(float x) {
+    if (p.act == 1u) return x / (1.0 + exp(-x));
+    if (p.act == 2u) return 0.5 * x * (1.0 + tanh(clamp(0.7978846 * (x + 0.044715 * x * x * x), -20.0, 20.0)));
+    if (p.act == 3u) return 0.5 * x * (1.0 + erf_like(x * 0.70710678));
+    if (p.act == 4u) return max(x, 0.0);
+    if (p.act == 5u) {
+        float r = max(x, 0.0);
+        return r * r;
+    }
+    if (p.act == 6u) {
+        float r = max(x, 0.0);
+        r = p.cap * tanh(r / p.cap);
+        return r * r;
+    }
+    if (p.act == 7u) return 1.0 / (1.0 + exp(-x));
+    if (p.act == 8u) return x / (1.0 + exp(-1.702 * x));
+    if (p.act == 9u) return p.cap * tanh(clamp(x / p.cap, -20.0, 20.0));
+    if (p.act == 10u) return tanh(clamp(x, -20.0, 20.0));
+    if (p.act == 11u) return exp(x);
+    if (p.act == 12u) {
+        x = min(x, p.cap);
+        return x / (1.0 + exp(-1.702 * x));
+    }
+    return x;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    uint t = i / p.width;
+    uint j = i - t * p.width;
+    float v = act(p.a.v[t * p.a_stride + j]);
+    if (p.gated == 1u) {
+        float b = p.b.v[t * p.b_stride + j];
+        v *= p.act == 12u ? clamp(b, -p.cap, p.cap) + 1.0 : b;
+    }
+    else if (p.gated == 2u) v += p.b.v[t * p.b_stride + j];
+    else if (p.gated == 3u) v += p.b.v[j];
+    else if (p.gated == 4u) v *= p.b.v[j];
+    else if (p.gated == 5u) v *= p.b.v[t * p.b_stride];
+    v *= p.scale;
+    uint o = t * p.y_stride + j;
+    p.y.v[o] = p.add != 0u ? p.y.v[o] + v : v;
+}

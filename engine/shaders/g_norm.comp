@@ -1,0 +1,64 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 x;
+    F32 w;
+    F32 b;
+    F32 y;
+    uint group;
+    uint wlen;
+    float eps;
+    uint center;
+    uint has_w;
+    uint has_b;
+    uint power;
+    float scale;
+} p;
+
+shared float red[256];
+
+float total(float v) {
+    uint t = gl_LocalInvocationID.x;
+    red[t] = v;
+    barrier();
+    if (t < 16u) {
+        float s = 0.0;
+        for (uint i = t; i < 256u; i += 16u) s += red[i];
+        red[t] = s;
+    }
+    barrier();
+    float s = 0.0;
+    for (uint i = 0u; i < 16u; i++) s += red[i];
+    barrier();
+    return s;
+}
+
+void main() {
+    uint base = gl_WorkGroupID.x * p.group;
+    float mean = 0.0;
+    if (p.center != 0u) {
+        float m = 0.0;
+        for (uint i = gl_LocalInvocationID.x; i < p.group; i += 256u) m += p.x.v[base + i];
+        mean = total(m) / float(p.group);
+    }
+    float ss = 0.0;
+    for (uint i = gl_LocalInvocationID.x; i < p.group; i += 256u) {
+        float v = p.x.v[base + i] - mean;
+        ss += v * v;
+    }
+    ss = total(ss);
+    float r = p.power == 1u ? inversesqrt(max(ss, p.eps * p.eps)) : p.power == 2u ? inversesqrt(ss + p.eps) : inversesqrt(ss / float(p.group) + p.eps);
+    r *= p.scale;
+    for (uint i = gl_LocalInvocationID.x; i < p.group; i += 256u) {
+        float v = (p.x.v[base + i] - mean) * r;
+        uint at = (base + i) % p.wlen;
+        if (p.has_w != 0u) v *= p.w.v[at];
+        if (p.has_b != 0u) v += p.b.v[at];
+        p.y.v[base + i] = v;
+    }
+}

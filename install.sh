@@ -192,13 +192,13 @@ EOF
 }
 
 install_macos() {
-  [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ] || die "LocalMaxxer needs a Mac with Apple Silicon (M1 or newer). Intel Macs are not supported."
+  if [ "$(sysctl -n hw.optional.arm64 2>/dev/null || echo 0)" = 1 ]; then chip=arm64; kind="Apple Silicon"; else chip=x64; kind="an Intel processor"; fi
   [ "$(sw_vers -productVersion | cut -d. -f1)" -ge 13 ] || die "LocalMaxxer needs macOS 13 or newer. Update macOS, then try again."
-  say "Detected a Mac with Apple Silicon."
+  say "Detected a Mac with $kind."
   tmp="$(mktemp -d)"
   trap 'hdiutil detach -quiet "$tmp/vol" 2>/dev/null; rm -rf "$tmp"' EXIT
   trap 'exit 130' INT TERM
-  asset=LocalMaxxer-macos-arm64.dmg
+  asset="LocalMaxxer-macos-$chip.dmg"
   pkg="$tmp/$asset"
   if [ -n "${LMX_DMG:-}" ]; then
     [ -f "$LMX_DMG" ] || die "$LMX_DMG does not exist."

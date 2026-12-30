@@ -18,7 +18,11 @@ impl HwReport {
     }
 
     pub fn compute_gpu(&self) -> Option<&gpu::GpuInfo> {
-        self.primary_gpu().filter(|g| g.discrete || cfg!(target_os = "macos"))
+        self.primary_gpu().filter(|g| (g.discrete || cfg!(all(target_os = "macos", target_arch = "aarch64"))) && std::env::var("LMX_BUILTIN").is_err())
+    }
+
+    pub fn shared_gpu(&self) -> Option<&gpu::GpuInfo> {
+        self.gpus.iter().find(|g| g.integrated || std::env::var("LMX_BUILTIN").is_ok())
     }
 
     pub fn to_json(&self) -> Json {

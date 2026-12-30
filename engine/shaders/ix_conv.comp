@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 
 layout(local_size_x = 256) in;
@@ -36,7 +37,7 @@ void main() {
     uint tr = tid & 15u;
     uint tt = tid >> 4;
     float acc[16];
-    for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+    [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
     uint co = r0 + lr;
     uint pix = t0 + lr;
     int oy = int(pix / p.W);
@@ -90,11 +91,11 @@ void main() {
             barrier();
         }
     }
-    for (uint i = 0u; i < 4u; i++) {
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
         uint row = r0 + tr + 16u * i;
         if (row >= p.cout) continue;
         float bias = p.hasb != 0u ? p.b.v[row] : 0.0;
-        for (uint j = 0u; j < 4u; j++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
             uint tok = t0 + tt + 16u * j;
             if (tok >= npix) continue;
             uint idx = tok * p.cout + row;

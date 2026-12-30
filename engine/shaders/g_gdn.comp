@@ -1,0 +1,78 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 state;
+    F32 qkv;
+    F32 ba;
+    F32 a_neg;
+    F32 dt;
+    F32 o;
+    uint d;
+    uint k_heads;
+    uint v_heads;
+    uint n_tok;
+    uint qkv_stride;
+    uint ba_stride;
+    uint o_stride;
+    F32 to;
+} p;
+
+const uint R = 32u;
+
+shared float qs[128];
+shared float ks[128];
+shared float rkv[128];
+shared float ro[128];
+
+void main() {
+    uint tiles = p.d / 32u;
+    uint n = gl_WorkGroupID.x / tiles;
+    uint lid = gl_LocalInvocationID.x;
+    uint lc = lid & 31u;
+    uint rg = lid >> 5;
+    uint j = (gl_WorkGroupID.x % tiles) * 32u + lc;
+    uint d = p.d;
+    uint kh = n % p.k_heads;
+    uint qk = p.k_heads * d;
+    uint sbase = n * d * d;
+    uint r0 = rg * R;
+    float an = p.a_neg.v[n];
+    float dtb = p.dt.v[n];
+    float st[R];
+    [[unroll]] for (uint i = 0u; i < R; i++) st[i] = p.state.v[sbase + (r0 + i) * d + j];
+    for (uint t = 0; t < p.n_tok; t++) {
+        uint qb = t * p.qkv_stride;
+        barrier();
+        qs[lid] = p.qkv.v[qb + kh * d + lid];
+        ks[lid] = p.qkv.v[qb + qk + kh * d + lid];
+        barrier();
+        uint bb = t * p.ba_stride;
+        float beta = 1.0 / (1.0 + exp(-p.ba.v[bb + n]));
+        float x = p.ba.v[bb + p.v_heads + n] + dtb;
+        float sp = x > 20.0 ? x : log(1.0 + exp(x));
+        float decay = exp(an * sp);
+        float kv = 0.0;
+        [[unroll]] for (uint i = 0u; i < R; i++) kv += st[i] * decay * ks[r0 + i];
+        rkv[lid] = kv;
+        barrier();
+        kv = rkv[lc] + rkv[32u + lc] + rkv[64u + lc] + rkv[96u + lc];
+        float vj = p.qkv.v[qb + 2 * qk + n * d + j];
+        float delta = beta * (vj - kv);
+        float o = 0.0;
+        [[unroll]] for (uint i = 0u; i < R; i++) {
+            float s = st[i] * decay + ks[r0 + i] * delta;
+            st[i] = s;
+            o += s * qs[r0 + i];
+        }
+        ro[lid] = o;
+        barrier();
+        if (rg == 0u) p.o.v[t * p.o_stride + n * d + j] = ro[lc] + ro[32u + lc] + ro[64u + lc] + ro[96u + lc];
+    }
+    [[unroll]] for (uint i = 0u; i < R; i++) p.to.v[sbase + (r0 + i) * d + j] = st[i];
+}

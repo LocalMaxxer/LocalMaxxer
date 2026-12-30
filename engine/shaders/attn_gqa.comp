@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
@@ -63,7 +64,7 @@ void main() {
     barrier();
     float acc[G];
     float acc2[G];
-    for (uint h = 0u; h < G; h++) {
+    [[unroll]] for (uint h = 0u; h < G; h++) {
         acc[h] = 0.0;
         acc2[h] = 0.0;
     }
@@ -126,7 +127,7 @@ void main() {
             for (uint k = 0u; k < cnt; k++) s += ps[tid * TK + k];
             lrun[tid] = lrun[tid] * alpha[tid] + s;
         }
-        for (uint h = 0u; h < G; h++) {
+        [[unroll]] for (uint h = 0u; h < G; h++) {
             acc[h] *= alpha[h];
             acc2[h] *= alpha[h];
         }
@@ -136,7 +137,7 @@ void main() {
                 uint kq = sparse ? (jx < p.nsel * 4u ? p.sel.v[tk * p.nsel + (jx >> 2)] * 4u + (jx & 3u) : cb * 4u + (jx - p.nsel * 4u)) : jx + wk0;
                 float v = kv_val(kv_page(p.vc, kq, p.pt), kv_row(kq, p.pt, p.n_kv, kvh, hw), tid, p.hd, p.kvq);
                 float v2 = tid + 256u < p.hd ? kv_val(kv_page(p.vc, kq, p.pt), kv_row(kq, p.pt, p.n_kv, kvh, hw), tid + 256u, p.hd, p.kvq) : 0.0;
-                for (uint h = 0u; h < G; h++) {
+                [[unroll]] for (uint h = 0u; h < G; h++) {
                     acc[h] += ps[h * TK + k] * v;
                     acc2[h] += ps[h * TK + k] * v2;
                 }
@@ -145,22 +146,23 @@ void main() {
         barrier();
     }
     if (tid < p.hd) {
-        for (uint h = 0u; h < G; h++) {
-            if (h >= p.group) break;
-            uint ob = (tk * p.n_head + h0 + h) * p.hd;
-            float a = acc[h];
-            float a2 = acc2[h];
-            float l = lrun[h];
-            if (p.has_sink != 0u) {
-                float sk = p.sinks.v[h0 + h];
-                float m2 = max(mrun[h], sk);
-                float f = exp(mrun[h] - m2);
-                a *= f;
-                a2 *= f;
-                l = l * f + exp(sk - m2);
+        [[unroll]] for (uint h = 0u; h < G; h++) {
+            if (h < p.group) {
+                uint ob = (tk * p.n_head + h0 + h) * p.hd;
+                float a = acc[h];
+                float a2 = acc2[h];
+                float l = lrun[h];
+                if (p.has_sink != 0u) {
+                    float sk = p.sinks.v[h0 + h];
+                    float m2 = max(mrun[h], sk);
+                    float f = exp(mrun[h] - m2);
+                    a *= f;
+                    a2 *= f;
+                    l = l * f + exp(sk - m2);
+                }
+                p.o.v[ob + tid] = a / l / (1.0 + exp(-p.gate.v[ob + tid]));
+                if (tid + 256u < p.hd) p.o.v[ob + tid + 256u] = a2 / l / (1.0 + exp(-p.gate.v[ob + tid + 256u]));
             }
-            p.o.v[ob + tid] = a / l / (1.0 + exp(-p.gate.v[ob + tid]));
-            if (tid + 256u < p.hd) p.o.v[ob + tid + 256u] = a2 / l / (1.0 + exp(-p.gate.v[ob + tid + 256u]));
         }
     }
 }

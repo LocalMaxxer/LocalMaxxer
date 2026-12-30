@@ -7,7 +7,7 @@ const MAX_STRING: u64 = 8 << 20;
 const MAX_ARRAY: u64 = 16_000_000;
 const MAX_KV: u64 = 100_000;
 const MAX_TENSORS: u64 = 1_000_000;
-const MAX_DIMS: u32 = 4;
+const MAX_DIMS: u32 = 5;
 
 #[derive(Clone, Debug)]
 pub enum Value {
@@ -140,6 +140,10 @@ pub const TYPES: &[(u32, &str, u64, u64)] = &[
     (29, "IQ1_M", 256, 56),
     (30, "BF16", 1, 2),
     (39, "MXFP4", 32, 17),
+    (41, "Q1_0", 128, 18),
+    (42, "Q2_0", 64, 18),
+    (142, "PQ2_0", 128, 34),
+    (143, "PTQ1_0", 128, 28),
 ];
 
 pub fn type_info(id: u32) -> Option<(&'static str, u64, u64)> {

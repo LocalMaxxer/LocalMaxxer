@@ -1,0 +1,66 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    V4 q;
+    V4 k;
+    V4 v;
+    V4 o;
+    uint n;
+    uint stride;
+    uint ostride;
+    uint heads;
+    float scale;
+} p;
+
+const uint D = 20u;
+const uint T = 16u;
+
+shared vec4 ks[T * D];
+shared vec4 vs[T * D];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint qi = gl_WorkGroupID.x * 64u + tid;
+    uint h = gl_WorkGroupID.y;
+    bool live = qi < p.n;
+    vec4 q[D];
+    vec4 acc[D];
+    uint qb = (live ? qi : 0u) * p.stride + h * D;
+    [[unroll]] for (uint d = 0u; d < D; d++) {
+        q[d] = p.q.v[qb + d] * p.scale;
+        acc[d] = vec4(0.0);
+    }
+    float m = -1.0e30;
+    float l = 0.0;
+    for (uint kb = 0u; kb < p.n; kb += T) {
+        for (uint e = tid; e < T * D; e += 64u) {
+            uint kk = min(kb + e / D, p.n - 1u);
+            uint src = kk * p.stride + h * D + e % D;
+            ks[e] = p.k.v[src];
+            vs[e] = p.v.v[src];
+        }
+        barrier();
+        [[unroll]] for (uint j = 0u; j < T; j++) {
+            float s = 0.0;
+            [[unroll]] for (uint d = 0u; d < D; d++) s += dot(q[d], ks[j * D + d]);
+            s = kb + j < p.n ? s : -1.0e30;
+            float mx = max(m, s);
+            float c = exp(m - mx);
+            float w = kb + j < p.n ? exp(s - mx) : 0.0;
+            [[unroll]] for (uint d = 0u; d < D; d++) acc[d] = acc[d] * c + vs[j * D + d] * w;
+            l = l * c + w;
+            m = mx;
+        }
+        barrier();
+    }
+    if (!live) return;
+    float inv = 1.0 / max(l, 1.0e-30);
+    uint ob = qi * p.ostride + h * D;
+    [[unroll]] for (uint d = 0u; d < D; d++) p.o.v[ob + d] = acc[d] * inv;
+}

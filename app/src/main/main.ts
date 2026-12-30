@@ -5,10 +5,17 @@ import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
-import { AgentBrowser, SearchEngine } from './agentBrowser';
+import { AgentBrowser, SearchEngine, agentSessions, isEngine, onThisPc } from './agentBrowser';
 import { API_PORT, ApiServer, Serving } from './apiServer';
 import { DocResult, readDoc, writeDoc } from './docs';
+import { type Framed, framed } from './pictures';
 import { Downloads, VariantSpec } from './downloads';
+import { importModel } from './importer';
+import { BotAlerts } from './botAlert';
+import { findDrafter, worthIt } from './drafters';
+import { eyeCheck, face, findEyes, look, openRepo } from './finder';
+import type { Forecast, ModelInfo } from './finder';
+import { mediaList, openMedia } from './media';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
 import { PcOverlay } from './pcOverlay';
@@ -52,7 +59,7 @@ const MIME: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-const ALLOWED = new Set(['hello', 'probe', 'bench', 'recommend', 'generate', 'cancel', 'load', 'unload', 'memory', 'config', 'tool_decision', 'tool_answer', 'task_stop', 'task_output', 'prime', 'transcribe', 'image', 'image_stop', 'image_status', 'image_load']);
+const ALLOWED = new Set(['hello', 'probe', 'bench', 'recommend', 'generate', 'cancel', 'load', 'unload', 'memory', 'forecast', 'config', 'tool_decision', 'tool_answer', 'task_stop', 'task_output', 'prime', 'transcribe', 'image', 'image_stop', 'image_status', 'image_load', 'video', 'video_stop', 'video_load']);
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'lmx', privileges: { standard: true, secure: true, supportFetchAPI: true, codeCache: true, stream: true } },
@@ -60,6 +67,7 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 let win: BrowserWindow | null = null;
+let lightTheme = false;
 let engine: EngineProcess | null = null;
 let engineStatus: { running: boolean; error: string | null } = { running: false, error: null };
 const engineWait = new Map<string, { types: string[]; done: (m: Record<string, unknown>) => void }>();
@@ -178,7 +186,27 @@ async function repoInfo(repo: string, model: string) {
   repoCache.set(repo, out);
   return out;
 }
-const agentBrowser = new AgentBrowser((s) => toUI({ type: 'browser_state', ...s }));
+const browsers = new Map<string, AgentBrowser>();
+const owners = new Map<string, string>();
+let viewing = '';
+let viewBox: Electron.Rectangle | null = null;
+function browserOf(owner: string): AgentBrowser {
+  let b = browsers.get(owner);
+  if (!b) {
+    b = new AgentBrowser((s) => toUI({ type: 'browser_state', owner, ...s }), owner ? `persist:lmx-bot-${owner}` : undefined);
+    b.engine = settings.agentSearch ?? 'mixed';
+    b.setHost(win);
+    browsers.set(owner, b);
+  }
+  return b;
+}
+function closeBrowsers(): void {
+  for (const b of browsers.values()) b.close();
+}
+setInterval(() => {
+  const busy = new Set(owners.values());
+  for (const [owner, b] of browsers) if (owner && owner !== viewing && !busy.has(owner) && b.idle() && Date.now() - b.used > 10 * 60_000) b.close();
+}, 60_000).unref();
 const vault = new Vault(() => app.getPath('userData'));
 const BOOK = (): string => path.join(app.getPath('userData'), 'chats.json');
 
@@ -215,10 +243,12 @@ function dropBook(): void {
 const skills = new Skills(() => path.join(app.getPath('userData'), 'skills'));
 const videoMaker = new VideoMaker(UI_ROOT, () => path.join(app.getPath('userData'), 'video-thumbs'), path.join(__dirname, 'videoPreload.js'));
 videoMaker.speaker = (voice, lines, files) => speak(voice, lines, files);
+videoMaker.sheets = () => path.join(app.getPath('userData'), 'eyes');
 
 const saveDirs = new Map<string, string>();
 
 function saveRoots(kind: 'Videos' | 'Images'): string[] {
+  if (process.env.LMX_SAVED) return [path.join(process.env.LMX_SAVED, kind)];
   return ['home', 'documents', 'userData'].flatMap((n) => {
     try {
       return [path.join(app.getPath(n as 'home'), n === 'userData' ? 'saved' : 'LocalMaxxer', kind)];
@@ -248,7 +278,7 @@ function saveDir(kind: 'Videos' | 'Images'): string {
 
 const videosDir = (): string => saveDir('Videos');
 const imagesDir = (): string => saveDir('Images');
-const latentOf = (p: string): string => path.join(app.getPath('userData'), 'image-latents', `${path.basename(p, path.extname(p))}.lat`);
+const latentOf = (p: string, home: unknown): string => path.join(app.getPath('userData'), 'image-latents', `${path.basename(p, path.extname(p))}${home === 'pictures' ? '.pictures' : ''}.lat`);
 
 async function finishImage(m: { path: string; bytes?: number; thumb?: string }): Promise<void> {
   try {
@@ -268,6 +298,29 @@ async function finishImage(m: { path: string; bytes?: number; thumb?: string }):
 }
 
 const videoProjectsDir = (): string => path.join(app.getPath('userData'), 'video-projects');
+
+const clipPrompts = new Map<string, string>();
+const clipQuiet = new Set<string>();
+
+async function finishClip(m: { id?: string; raw: string; wav?: string | null; width?: number; height?: number; frames?: number; fps?: number; out?: string; seed?: number; ms?: number }): Promise<void> {
+  const id = String(m.id ?? '');
+  const out = typeof m.out === 'string' && m.out ? m.out : path.join(videosDir(), `video-${Date.now()}.mp4`);
+  toUI({ type: 'video_progress', id, stage: 'encode', progress: 0 });
+  const r = await videoMaker.encodeRaw(
+    { raw: m.raw, wav: clipQuiet.has(id) ? null : m.wav ?? null, width: Number(m.width) || 0, height: Number(m.height) || 0, frames: Number(m.frames) || 0, fps: Number(m.fps) || 24 },
+    out,
+    clipPrompts.get(id) ?? '',
+    (p) => toUI({ type: 'video_progress', id, stage: 'encode', progress: p }),
+  );
+  for (const f of [m.raw, m.wav]) if (f) await fs.rm(f, { force: true }).catch(() => {});
+  clipPrompts.delete(id);
+  clipQuiet.delete(id);
+  if (!r.ok) {
+    toUI({ type: 'error', id, message: r.error });
+    return;
+  }
+  toUI({ type: 'video_done', id, path: r.video.path, url: videoMaker.mediaUrl(ORIGIN, r.video.path), thumb: r.video.thumb ?? null, thumbUrl: r.video.thumb ? videoMaker.mediaUrl(ORIGIN, r.video.thumb) : null, width: r.video.width, height: r.video.height, fps: r.video.fps, duration: r.video.duration, bytes: r.video.bytes, codec: r.video.codec, audio: r.video.audio, seed: m.seed ?? 0, ms: m.ms ?? 0 });
+}
 
 async function runVideoTool(m: { id: string; call: string; args?: Record<string, string>; workspace?: string }): Promise<void> {
   const a = m.args ?? {};
@@ -290,7 +343,7 @@ async function runVideoTool(m: { id: string; call: string; args?: Record<string,
   } catch (e) {
     r = { ok: false, text: `Rendering failed: ${e instanceof Error ? e.message : String(e)}`, title: 'Video not rendered' };
   }
-  engine?.send({ type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, path: r.path, added: 0, removed: 0 });
+  engine?.send({ type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, path: r.path, added: 0, removed: 0, shots: r.shots });
 }
 let wiping = false;
 
@@ -316,8 +369,9 @@ async function panic(): Promise<string[]> {
   vault.lock();
   engine?.stop();
   engine = null;
-  agentBrowser.close();
-  for (const s of [session.defaultSession, session.fromPartition('persist:lmx-agent')]) {
+  closeBrowsers();
+  const bots = await fs.readdir(path.join(app.getPath('userData'), 'Partitions')).then((l) => l.filter((n) => n.startsWith('lmx-bot-'))).catch(() => [] as string[]);
+  for (const s of [session.defaultSession, session.fromPartition('persist:lmx-agent'), ...bots.map((n) => session.fromPartition(`persist:${n}`))]) {
     await Promise.allSettled([s.clearStorageData(), s.clearCache()]);
   }
   scheduleWipe(job);
@@ -343,6 +397,16 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   return targets;
 }
 
+function keepPage(html: string): string {
+    const dir = path.join(app.getPath('userData'), 'pages');
+    fsSync.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${crypto.createHash('sha256').update(html).digest('hex').slice(0, 16)}.html`);
+    fsSync.writeFileSync(file, html);
+    const old = fsSync.readdirSync(dir).filter((f) => /^[0-9a-f]{16}\.html$/.test(f)).map((f) => ({ f, at: fsSync.statSync(path.join(dir, f)).mtimeMs })).sort((a, b) => b.at - a.at);
+    for (const x of old.slice(20)) fsSync.rmSync(path.join(dir, x.f), { force: true });
+    return file;
+}
+
 function defaultWorkspace(): string {
   const dir = path.join(app.getPath('documents'), 'LocalMaxxer');
   try {
@@ -363,7 +427,7 @@ async function runBrowserTool(m: { id: string; call: string; name: string; args?
       const args = m.name === 'web_search' ? { action: 'search', query: a.query ?? '' } : m.name === 'web_fetch' ? { action: 'open', url: a.url ?? '' } : a;
       const limit = String(args.action ?? '').toLowerCase() === 'download' ? 150_000 : 60_000;
       r = await Promise.race([
-        agentBrowser.run(args, { workspace: m.workspace, focus: m.focus }),
+        browserOf(owners.get(m.id) ?? '').run(args, { workspace: m.workspace, focus: m.focus }),
         new Promise<DocResult>((resolve) => setTimeout(() => resolve({ ok: false, text: 'The page took too long and was skipped. Try another page or answer with what you have.', title: 'Page timed out' }), limit)),
       ]);
     }
@@ -455,10 +519,11 @@ function createWindow(): void {
   });
   win.webContents.on('render-process-gone', (_e, d) => note(`renderer gone: ${d.reason}`));
   win.webContents.on('unresponsive', () => note('renderer unresponsive'));
-  agentBrowser.setHost(win);
+  for (const b of browsers.values()) b.setHost(win);
+  for (const ev of ['minimize', 'restore', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'] as const) win.on(ev as 'minimize', () => browsers.get(viewing)?.relayout());
   pcOverlay.setHost(win);
   win.on('closed', () => {
-    agentBrowser.close();
+    closeBrowsers();
     pcOverlay.setHost(null);
     pcOverlay.close();
     win = null;
@@ -493,8 +558,36 @@ function speak(voice: string, lines: string[], files: string[]): Promise<Record<
   });
 }
 
+let ranFull = true;
+let speedStart: NodeJS.Timeout | undefined;
+
+const CHAT_CACHE = () => path.join(app.getPath('userData'), 'chat-cache');
+function keepsChats(): Record<string, string> {
+  if (vault.state().enabled) {
+    fsSync.rmSync(CHAT_CACHE(), { recursive: true, force: true });
+    return {};
+  }
+  try {
+    const s = fsSync.statfsSync(app.getPath('userData'));
+    const free = (s.bavail * s.bsize) / 2 ** 30;
+    return free > 5 ? { LMX_CHATS: CHAT_CACHE(), LMX_CHATS_KEEP: free > 12 ? '3' : '0' } : {};
+  } catch {
+    return {};
+  }
+}
+function pruneChats(text: string): void {
+  try {
+    for (const f of fsSync.readdirSync(CHAT_CACHE())) {
+      const id = /^chat-(\w+)\./.exec(f)?.[1];
+      if (id && !text.includes(`"${id}"`)) fsSync.rmSync(path.join(CHAT_CACHE(), f), { force: true });
+    }
+  } catch {
+  }
+}
+
 function startEngine(): void {
-  engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
+  ranFull = fullSpeed();
+  engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), LMX_HOST: path.basename(process.execPath), LMX_HOST_PID: String(process.pid), ...keepsChats(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
     if (m && m.type === 'model_state') rememberModel(m);
@@ -522,7 +615,12 @@ function startEngine(): void {
       pcOverlay.onEngine(m);
       if (hidden) return;
     }
+    if (m && (m.type === 'done' || m.type === 'error') && typeof m.id === 'string') owners.delete(m.id);
     if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
+    if (m && m.type === 'video_frames' && typeof m.raw === 'string') {
+      void finishClip(m as unknown as Parameters<typeof finishClip>[0]);
+      return;
+    }
     if (m && m.type === 'image_done' && typeof m.path === 'string') {
       void finishImage(m).then(() => toUI(m));
       return;
@@ -595,7 +693,6 @@ if (!gotLock) {
 
   app.whenReady().then(() => {
     settings = loadSettings();
-    agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
     protocol.handle('lmx', serveUI);
     videoMaker.init();
     ipcMain.handle('lmx:mediaUrl', (e, p: unknown) => (fromOurUI(e.senderFrame?.url) && typeof p === 'string' ? videoMaker.mediaUrl(ORIGIN, p) : null));
@@ -636,7 +733,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         try {
           if (under(f, thumbs) || under(f, ithumbs)) fsSync.rmSync(f, { force: true });
           else await shell.trashItem(path.resolve(f));
-          if (/\.png$/i.test(f) && saveRoots('Images').some((d) => under(f, d))) fsSync.rmSync(latentOf(f), { force: true });
+          if (/\.png$/i.test(f) && saveRoots('Images').some((d) => under(f, d))) for (const home of ['', 'pictures']) fsSync.rmSync(latentOf(f, home), { force: true });
           n += 1;
         } catch {
         }
@@ -667,28 +764,44 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
     session.defaultSession.setPermissionCheckHandler((_wc, perm, origin) => perm === 'media' && (origin ?? '').startsWith(ORIGIN));
 
-    ipcMain.handle('lmx:send', (e, msg: unknown) => {
+    ipcMain.handle('lmx:send', async (e, msg: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return false;
       if (!msg || typeof msg !== 'object') return false;
       const type = (msg as { type?: unknown }).type;
       if (typeof type !== 'string' || !ALLOWED.has(type)) return false;
+      if (type === 'video') {
+        const v = msg as { id?: unknown; prompt?: unknown; sound?: unknown };
+        if (typeof v.id === 'string') {
+          clipPrompts.set(v.id, String(v.prompt ?? ''));
+          if (v.sound === false) clipQuiet.add(v.id);
+        }
+      }
       if (type === 'image') {
         const im = msg as Record<string, unknown>;
-        if (typeof im.out === 'string' && im.out) im.latent_out = latentOf(im.out);
+        if (typeof im.out === 'string' && im.out) im.latent_out = latentOf(im.out, im.model);
         if (typeof im.edit_of === 'string' && im.edit_of) {
-          const l = latentOf(im.edit_of);
+          const l = latentOf(im.edit_of, im.model);
           if (fsSync.existsSync(l)) im.init = l;
         }
         delete im.edit_of;
       }
       if (type === 'generate') {
-        const g = msg as { id?: unknown; agent?: { pc?: unknown } };
+        try {
+          await framed(msg as { messages?: Framed[] }, path.join(app.getPath('userData'), 'eyes'));
+        } catch (err) {
+          console.error('a picture could not be prepared', err);
+        }
+        const g = msg as { id?: unknown; agent?: { pc?: unknown; quiet?: unknown; browser?: unknown } };
+        if (typeof g.id === 'string') owners.set(g.id, typeof g.agent?.browser === 'string' && /^[\w-]{1,40}$/.test(g.agent.browser) ? g.agent.browser : '');
         if (g.agent?.pc === true && typeof g.id === 'string') {
+          const quiet = g.agent.quiet === true;
+          delete g.agent.quiet;
           const ok = engine?.send(msg) ?? false;
-          if (ok) pcOverlay.start(g.id);
+          if (ok && !quiet) pcOverlay.start(g.id);
           return ok;
         }
       }
+      if (type === 'forecast') delete (msg as Record<string, unknown>).paths;
       if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
       return engine?.send(msg) ?? false;
     });
@@ -706,6 +819,84 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         return { hits: await hubSearch(q.trim() || 'MoE GGUF') };
       } catch (err) {
         return { error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+
+    const tmpDir = () => path.join(app.getPath('userData'), 'model-heads');
+    const asked = async (msg: Record<string, unknown>) => {
+      const r = await engineRequest({ ...msg, id: `f${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}` }, ['forecast_result', 'sees_result', 'error'], 30_000);
+      if (r.type === 'error') throw new Error(String(r.message));
+      return r;
+    };
+
+    const speedUp = async (info: ModelInfo, size: number, fit: Forecast, card: number, near: VariantSpec | null) => {
+      const has = downloads.drafter(info.model);
+      if (has) {
+        void downloads.start(has.model, has.id);
+        return;
+      }
+      const d = near ?? (await findDrafter(info.model, info.repo).catch(() => null));
+      if (!d || !worthIt(d, size, fit, card, info.moe) || downloads.drafter(info.model)) return;
+      downloads.register(d);
+      void downloads.start(d.model, d.id);
+    };
+    const speedUpOld = async () => {
+      const file = path.join(app.getPath('userData'), 'drafters.json');
+      const seen = await fs.readFile(file, 'utf8').then((t) => JSON.parse(t) as Record<string, number>).catch(() => ({}) as Record<string, number>);
+      for (const it of await downloads.list()) {
+        const { info } = it;
+        if (!info || it.drafter || it.status !== 'done' || info.tuned || info.media || !/^[\w.-]+\/[\w.-]+$/.test(info.repo) || downloads.drafter(it.model) || Date.now() - (seen[it.model] ?? 0) < 14 * 86_400_000) continue;
+        const spec = downloads.find(it.model, it.variant);
+        if (!spec) continue;
+        try {
+          const paths = spec.from ?? spec.files.map((f) => path.join(it.dir, path.basename(f.path)));
+          const got = await asked({ type: 'forecast', paths, sizes: [it.total] });
+          const eyes = downloads.helpers(it.model).some((x) => x.id === 'eyes') ? null : await findEyes(it.model, info.repo, null, eyeCheck(tmpDir(), asked)).catch(() => null);
+          if (eyes) {
+            downloads.register(eyes);
+            downloads.register({ ...spec, info: { ...info, sees: true } });
+          }
+          if (got.ahead !== true) await speedUp(info, it.total, (got.each as Forecast[])[0], Number(got.free_vram_gb ?? 0) + Number(got.held_vram_gb ?? 0), null);
+          seen[it.model] = Date.now();
+          await fs.writeFile(file, JSON.stringify(seen));
+        } catch {
+          return;
+        }
+      }
+    };
+
+    ipcMain.handle('lmx:look', (e, q: unknown, kind: unknown) => (fromOurUI(e.senderFrame?.url) && typeof q === 'string' && q.length <= 600 ? (!q.trim() && (kind === 'image' || kind === 'video') ? mediaList(kind) : look(q, typeof kind === 'string' ? kind : '')) : null));
+    ipcMain.handle('lmx:face', (e, name: unknown) => (fromOurUI(e.senderFrame?.url) && typeof name === 'string' ? face(name, path.join(app.getPath('userData'), 'model-logos')) : null));
+    const openAny = (repo: string, media: unknown) => (media === 'image' || media === 'video' ? openMedia(repo, media) : openRepo(repo, tmpDir(), asked));
+    ipcMain.handle('lmx:openRepo', async (e, repo: unknown, media: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
+      try {
+        const o = await openAny(repo, media);
+        return { info: o.info, versions: o.versions, downloads: o.downloads, likes: o.likes, free: o.free };
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    });
+    ipcMain.handle('lmx:getModel', async (e, repo: unknown, variant: unknown, media: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof repo !== 'string' || typeof variant !== 'string') return { ok: false, error: 'bad request' };
+      try {
+        const o = await openAny(repo, media);
+        const v = o.specs.find((x) => x.id === variant);
+        const v2 = o.versions.find((x) => x.id === variant);
+        if (!v || !v2) return { ok: false, error: 'That version is no longer on Hugging Face.' };
+        if (!o.info.runs) return { ok: false, error: o.info.why ?? 'This model does not run yet.' };
+        downloads.register({ ...v, info: o.info });
+        void downloads.start(v.model, v.id);
+        const size = v.files.reduce((s, f) => s + f.bytes, 0);
+        if (!o.info.tuned && !o.info.media && !o.ahead) void speedUp(o.info, size, v2, o.card ?? 0, o.drafter ?? null);
+        if (o.eyes) {
+          downloads.register(o.eyes);
+          void downloads.start(o.eyes.model, o.eyes.id);
+        }
+        if (o.info.media) for (const part of downloads.sideParts(v.model)) void downloads.start(v.model, part);
+        return { ok: true, model: v.model };
+      } catch (err) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     });
 
@@ -743,7 +934,6 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       const id = typeof model === 'string' && model ? model : hfModelId(repo);
       try {
         const info = await repoInfo(repo, id);
-        if (!info.probe?.moe) return { ok: false, error: 'LocalMaxxer only runs mixture-of-experts (MoE) models, and this one is not MoE.' };
         const v = info.variants.find((x) => x.id === variant);
         if (!v) return { ok: false, error: 'That version is no longer in the repository.' };
         downloads.register(v);
@@ -754,30 +944,64 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       }
     });
 
+    ipcMain.handle('lmx:importModel', async (e, file: unknown, again: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !win) return null;
+      let p = typeof file === 'string' && file ? file : '';
+      if (!p) {
+        const r = await dialog.showOpenDialog(win, { title: 'Choose a GGUF file', filters: [{ name: 'GGUF models', extensions: ['gguf'] }], properties: ['openFile'] });
+        if (r.canceled || !r.filePaths[0]) return null;
+        p = r.filePaths[0];
+      }
+      return importModel(p, downloads, asked, typeof again === 'string' ? again : undefined);
+    });
+
     ipcMain.handle('lmx:download', async (e, req: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return false;
       const { action, model, variant } = req as { action?: unknown; model?: unknown; variant?: unknown };
       if (typeof model !== 'string' || typeof variant !== 'string' || !downloads.find(model, variant)) return false;
       if (action === 'start') {
         void downloads.start(model, variant);
-        const extra = downloads.drafter(model);
-        if (extra && extra !== variant) void downloads.start(model, extra);
+        for (const extra of downloads.helpers(model)) if (extra.id !== variant) void downloads.start(extra.model, extra.id);
       }
       else if (action === 'pause') downloads.pause(model, variant);
       else if (action === 'remove') {
-        engine?.send({ type: 'unload' });
+        engine?.send({ type: 'unload', model });
         await new Promise((r) => setTimeout(r, 1500));
         await downloads.remove(model, variant);
+        const sides = downloads.sideParts(model);
+        if (sides.length && !sides.includes(variant) && !(await downloads.list()).some((x) => x.model === model && !sides.includes(x.variant) && x.status !== 'missing')) for (const part of sides) await downloads.remove(model, part);
+        for (const extra of downloads.helpers(model)) if (extra.id !== variant && !(await downloads.list()).some((x) => extra.users.includes(x.model) && !x.drafter && x.status !== 'missing')) await downloads.remove(extra.model, extra.id);
       } else return false;
       return true;
     });
 
+    let buttons = { bar: '#00000000', symbols: '#00000000' };
+    let covered = false;
+    let coverEnd: NodeJS.Timeout | undefined;
+    const dressButtons = () => {
+      if (!win || win.isDestroyed()) return;
+      if (process.platform === 'darwin') win.setWindowButtonVisibility(!covered);
+      else win.setTitleBarOverlay({ color: covered ? '#00000000' : buttons.bar, symbolColor: covered ? '#00000000' : buttons.symbols, height: BAR_HEIGHT });
+    };
+    ipcMain.handle('lmx:cover', (e, on: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return false;
+      clearTimeout(coverEnd);
+      covered = on === true;
+      dressButtons();
+      if (covered) coverEnd = setTimeout(() => {
+        covered = false;
+        dressButtons();
+      }, 45_000);
+      return true;
+    });
     ipcMain.handle('lmx:theme', (e, colors: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !win || !colors || typeof colors !== 'object') return false;
       const { bar, symbols, back } = colors as Record<string, unknown>;
       if (!isColor(bar) || !isColor(symbols) || !isColor(back)) return false;
-      if (process.platform !== 'darwin') win.setTitleBarOverlay({ color: bar, symbolColor: symbols, height: BAR_HEIGHT });
+      buttons = { bar, symbols };
+      dressButtons();
       win.setBackgroundColor(back);
+      lightTheme = parseInt(back.slice(1, 3), 16) > 127;
       return true;
     });
 
@@ -786,27 +1010,31 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (patch && typeof patch === 'object') {
         const p = patch as { browser?: unknown; search?: unknown; workspace?: unknown };
         if (p.browser === 'hidden' || p.browser === 'visible') settings.agentBrowser = p.browser;
-        if (p.search === 'duckduckgo' || p.search === 'bing' || p.search === 'brave') settings.agentSearch = p.search;
+        if (isEngine(p.search)) settings.agentSearch = p.search;
         if (typeof p.workspace === 'string' && fsSync.existsSync(p.workspace)) settings.agentWorkspace = p.workspace;
         saveSettings(settings);
       }
-      agentBrowser.engine = settings.agentSearch ?? 'duckduckgo';
-      return { browser: settings.agentBrowser ?? 'hidden', search: settings.agentSearch ?? 'duckduckgo', workspace: settings.agentWorkspace ?? defaultWorkspace() };
+      for (const b of browsers.values()) b.engine = settings.agentSearch ?? 'mixed';
+      return { browser: settings.agentBrowser ?? 'hidden', search: settings.agentSearch ?? 'mixed', workspace: settings.agentWorkspace ?? defaultWorkspace() };
     });
 
     ipcMain.handle('lmx:perf', (e, patch: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
       if (patch && typeof patch === 'object' && typeof (patch as { maxSpeed?: unknown }).maxSpeed === 'boolean') {
-        const want = (patch as { maxSpeed: boolean }).maxSpeed;
+        const { maxSpeed: want, later } = patch as { maxSpeed: boolean; later?: boolean };
         if (want !== fullSpeed()) {
           settings = { ...settings, maxSpeed: want };
           saveSettings(settings);
+        }
+        if (!later && want !== ranFull) {
+          ranFull = want;
           const old = engine;
           engine = null;
           old?.removeAllListeners();
           api.engineStopped();
           old?.stop();
-          setTimeout(startEngine, 900);
+          clearTimeout(speedStart);
+          speedStart = setTimeout(startEngine, 900);
         }
       }
       return { maxSpeed: fullSpeed() };
@@ -872,6 +1100,43 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       return r.filePaths.slice(0, 20).map(readAttachment);
     });
 
+    const alerts = new BotAlerts(ORIGIN, (id) => {
+      if (win && !win.isDestroyed()) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      }
+      toUI({ type: 'bot_open', bot: id });
+    });
+    app.on('before-quit', () => alerts.clear());
+    ipcMain.handle('lmx:alert', (e, a: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !a || typeof a !== 'object') return false;
+      const x = a as Record<string, unknown>;
+      if (typeof x.id !== 'string' || typeof x.name !== 'string' || typeof x.text !== 'string') return false;
+      const l = (x.look ?? {}) as Record<string, unknown>;
+      const n = (k: string) => (typeof l[k] === 'number' ? (l[k] as number) : 0);
+      alerts.show({ id: x.id, name: x.name.slice(0, 60), label: String(x.label ?? '').slice(0, 80), look: { color: n('color') }, text: x.text.slice(0, 40000), theme: lightTheme ? 'light' : 'dark', trial: x.trial === true, ask: x.ask === true });
+      return true;
+    });
+    ipcMain.handle('lmx:botFolder', async (e, id: unknown, name: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string' || typeof name !== 'string') return null;
+      const root = path.join(app.getPath('documents'), 'LocalMaxxer', 'MaxxBot');
+      const plain = name.replace(/[^\p{L}\p{N} _-]/gu, '').trim().slice(0, 40) || 'Bot';
+      for (let i = 1; i < 200; i++) {
+        const dir = path.join(root, i === 1 ? plain : `${plain} ${i}`);
+        try {
+          await fs.mkdir(root, { recursive: true });
+          await fs.mkdir(dir);
+          return dir;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+        }
+      }
+      return null;
+    });
+    ipcMain.handle('lmx:skillSave', (e, id: unknown, text: unknown) => (fromOurUI(e.senderFrame?.url) && typeof text === 'string' ? skills.write(typeof id === 'string' ? id : null, text) : null));
+    ipcMain.handle('lmx:skillRaw', (e, id: unknown) => (fromOurUI(e.senderFrame?.url) && typeof id === 'string' ? skills.raw(id) : null));
+
     ipcMain.handle('lmx:skills', (e) => (fromOurUI(e.senderFrame?.url) ? skills.list() : null));
   ipcMain.handle('lmx:skillPick', async (e) => {
     if (!fromOurUI(e.senderFrame?.url) || !win) return null;
@@ -902,6 +1167,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !validPin(pin) || !data || typeof data !== 'object') return false;
       vault.enable(pin, data as Record<string, unknown>, blobFiles());
       dropBook();
+      fsSync.rmSync(CHAT_CACHE(), { recursive: true, force: true });
       fsSync.writeFileSync(RESTORE_FILE(), JSON.stringify(plain && typeof plain === 'object' ? plain : {}));
       fsSync.writeFileSync(PURGE_FLAG(), '1');
       setTimeout(() => {
@@ -916,6 +1182,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
     ipcMain.handle('lmx:bookSave', (e, text: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof text !== 'string' || vault.state().enabled) return false;
+      pruneChats(text);
       return saveBook(text);
     });
     ipcMain.on('lmx:bookSaveNow', (e, text: unknown) => {
@@ -944,7 +1211,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:lockNow', (e) => {
       if (!fromOurUI(e.senderFrame?.url) || !vault.state().enabled) return false;
       vault.lock();
-      agentBrowser.close();
+      closeBrowsers();
       win?.webContents.reload();
       return true;
     });
@@ -967,13 +1234,31 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     ipcMain.handle('lmx:browserBounds', (e, r: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return false;
       const ok = r && typeof r === 'object' && ['x', 'y', 'width', 'height'].every((k) => typeof (r as Record<string, unknown>)[k] === 'number');
-      agentBrowser.show(ok ? { x: Math.round((r as Electron.Rectangle).x), y: Math.round((r as Electron.Rectangle).y), width: Math.round((r as Electron.Rectangle).width), height: Math.round((r as Electron.Rectangle).height) } : null);
+      viewBox = ok ? { x: Math.round((r as Electron.Rectangle).x), y: Math.round((r as Electron.Rectangle).y), width: Math.round((r as Electron.Rectangle).width), height: Math.round((r as Electron.Rectangle).height) } : null;
+      browserOf(viewing).show(viewBox);
+      return true;
+    });
+
+    ipcMain.handle('lmx:browserView', (e, owner: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof owner !== 'string' || !/^[\w-]{0,40}$/.test(owner)) return false;
+      if (owner !== viewing) {
+        browsers.get(viewing)?.show(null);
+        viewing = owner;
+        browserOf(owner).show(viewBox);
+      }
+      return true;
+    });
+
+    ipcMain.handle('lmx:browserDrop', async (e, owner: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof owner !== 'string' || !/^[\w-]{1,40}$/.test(owner)) return false;
+      await browserOf(owner).wipe();
       return true;
     });
 
     ipcMain.handle('lmx:browserNav', (e, action: unknown, arg: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof action !== 'string') return false;
-      return agentBrowser.userNav(action, typeof arg === 'number' || typeof arg === 'string' ? arg : undefined);
+      if (action === 'page') return typeof arg === 'string' && arg.length < 20_000_000 ? browserOf(viewing).userNav('preview', keepPage(arg)) : false;
+      return browserOf(viewing).userNav(action, typeof arg === 'number' || typeof arg === 'string' ? arg : undefined);
     });
 
     ipcMain.handle('lmx:showItem', (e, p: unknown) => {
@@ -1069,15 +1354,22 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (typeof model !== 'string' || typeof variant !== 'string') return false;
       const dir = downloads.folder(model, variant);
       if (!dir) return false;
+      const own = downloads.find(model, variant)?.from?.[0];
+      if (own) {
+        shell.showItemInFolder(own);
+        return true;
+      }
       const target = fsSync.existsSync(dir) ? dir : modelsDir();
       return (await shell.openPath(target)) === '';
     });
 
     ipcMain.handle('lmx:chooseModelsDir', async (e) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return null;
-      if (downloads.busy()) return { dir: modelsDir(), error: 'Pause downloads before changing the model folder.' };
       const r = await dialog.showOpenDialog(win, { title: 'Choose a folder for model files', defaultPath: modelsDir(), properties: ['openDirectory', 'createDirectory'] });
-      if (r.canceled || !r.filePaths[0]) return { dir: modelsDir(), error: null };
+      if (r.canceled || !r.filePaths[0] || path.resolve(r.filePaths[0]) === path.resolve(modelsDir())) return { dir: modelsDir(), error: null };
+      downloads.pauseAll();
+      for (let i = 0; i < 80 && downloads.busy(); i++) await new Promise((done) => setTimeout(done, 100));
+      if (downloads.busy()) return { dir: modelsDir(), error: 'A download is still saving its last part. Try again in a moment.' };
       settings = { ...settings, modelsDir: r.filePaths[0] };
       saveSettings(settings);
       const old = engine;
@@ -1105,19 +1397,22 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     createWindow();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
-        const extra = downloads.drafter(it.model);
-        if (!extra || it.variant === extra || it.status !== 'done') continue;
-        const t = items.find((x) => x.model === it.model && x.variant === extra);
-        if (!t || (t.status !== 'done' && t.status !== 'downloading')) void downloads.start(it.model, extra);
+        if (it.drafter || it.status !== 'done') continue;
+        for (const extra of downloads.helpers(it.model)) {
+          if (extra.id === 'eyes') continue;
+          const t = items.find((x) => x.model === extra.model && x.variant === extra.id);
+          if (!t || (t.status !== 'done' && t.status !== 'downloading')) void downloads.start(extra.model, extra.id);
+        }
       }
-    }).catch(() => undefined);
+    }).then(() => new Promise((r) => setTimeout(r, 20_000))).then(speedUpOld).catch(() => undefined);
   });
 
   app.on('web-contents-created', (_e, contents) => {
     contents.on('will-navigate', (ev, url) => {
-      const web = contents.session === session.fromPartition('persist:lmx-agent');
+      const web = agentSessions.has(contents.session);
       const open = /^https?:/i.test(url) || (/^file:/i.test(url) && /^file:/i.test(contents.getURL()));
-      if (web ? !open : !url.startsWith(ORIGIN + '/')) ev.preventDefault();
+      const reach = onThisPc(url) && !onThisPc(contents.getURL());
+      if (web ? !open || reach : !url.startsWith(ORIGIN + '/')) ev.preventDefault();
     });
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
     contents.on('will-attach-webview', (ev) => ev.preventDefault());
@@ -1136,7 +1431,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });  });
 
   app.on('before-quit', () => {
-    agentBrowser.close();
+    closeBrowsers();
     api.stop();
     engine?.stop();
   });

@@ -13,7 +13,7 @@ struct Shared {
     completed: AtomicUsize,
     slot: Mutex<Option<(u64, Job, usize)>>,
     wake: Condvar,
-    spin: Duration,
+    spin: AtomicU64,
     quit: AtomicBool,
 }
 
@@ -50,7 +50,7 @@ impl Pool {
     }
 
     pub fn keen(size: usize, spin: Duration) -> Pool {
-        let shared = Arc::new(Shared { gen: AtomicU64::new(0), cursor: AtomicU64::new(0), completed: AtomicUsize::new(0), slot: Mutex::new(None), wake: Condvar::new(), spin, quit: AtomicBool::new(false) });
+        let shared = Arc::new(Shared { gen: AtomicU64::new(0), cursor: AtomicU64::new(0), completed: AtomicUsize::new(0), slot: Mutex::new(None), wake: Condvar::new(), spin: AtomicU64::new(spin.as_micros() as u64), quit: AtomicBool::new(false) });
         let workers = (1..size)
             .map(|_| {
                 let shared = Arc::clone(&shared);
@@ -61,7 +61,7 @@ impl Pool {
                         let mut spins = 0u32;
                         while shared.gen.load(Ordering::Acquire) == seen {
                             spins += 1;
-                            if spins % 64 == 0 && start.elapsed() > shared.spin {
+                            if spins % 64 == 0 && start.elapsed().as_micros() as u64 > shared.spin.load(Ordering::Relaxed) {
                                 let mut slot = shared.slot.lock().unwrap();
                                 while shared.gen.load(Ordering::Acquire) == seen {
                                     slot = shared.wake.wait(slot).unwrap();
@@ -89,6 +89,10 @@ impl Pool {
 
     pub fn size(&self) -> usize {
         self.size
+    }
+
+    pub fn awake(&'static self, spin: Duration) -> Awake {
+        Awake(self, self.shared.spin.swap(spin.as_micros() as u64, Ordering::Relaxed))
     }
 
     pub fn run<F: Fn(usize) + Sync>(&self, tasks: usize, f: F) {
@@ -125,6 +129,14 @@ impl Pool {
             }
         }
         *sh.slot.lock().unwrap() = None;
+    }
+}
+
+pub struct Awake(&'static Pool, u64);
+
+impl Drop for Awake {
+    fn drop(&mut self) {
+        self.0.shared.spin.store(self.1, Ordering::Relaxed);
     }
 }
 

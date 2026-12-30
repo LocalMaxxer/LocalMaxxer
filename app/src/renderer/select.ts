@@ -6,6 +6,8 @@ export interface Choice {
   sub?: string;
   disabled?: boolean;
   tag?: string;
+  pic?: () => HTMLElement;
+  sees?: boolean;
 }
 
 export interface SelectOpts {
@@ -22,7 +24,8 @@ let openClose: (() => void) | null = null;
 export function select(choices: Choice[], value: string, onChange: (v: string) => void, opts: SelectOpts = {}): HTMLElement {
   let cur = value;
   const label = h('span', { class: 'sel-label' });
-  const btn = h('button', { class: `sel-btn ${opts.cls ?? ''}`, type: 'button', title: opts.title ?? null, 'aria-haspopup': 'listbox', 'aria-expanded': 'false', disabled: !!opts.disabled }, opts.icon ? icon(opts.icon, 14) : null, label, h('span', { class: 'sel-chev' }, icon('chevron', 13))) as HTMLButtonElement;
+  const pic = h('span', { class: 'sel-pic' });
+  const btn = h('button', { class: `sel-btn ${opts.cls ?? ''}`, type: 'button', title: opts.title ?? null, 'aria-haspopup': 'listbox', 'aria-expanded': 'false', disabled: !!opts.disabled }, opts.icon ? icon(opts.icon, 14) : null, choices.some((c) => c.pic) ? pic : null, label, h('span', { class: 'sel-chev' }, icon('chevron', 13))) as HTMLButtonElement;
   const menu = h('div', { class: 'sel-menu hidden', role: 'listbox' });
   const root = h('div', { class: `sel ${opts.up ? 'up' : ''}` }, btn, menu);
   if (opts.width) menu.style.setProperty('min-width', `${opts.width}px`);
@@ -32,6 +35,7 @@ export function select(choices: Choice[], value: string, onChange: (v: string) =
   const render = () => {
     const c = choices.find((x) => x.value === cur);
     label.textContent = c?.label ?? '—';
+    pic.replaceChildren(...(c?.pic ? [c.pic()] : []));
     menu.replaceChildren(
       ...choices.map((ch) =>
         h('button', {
@@ -42,7 +46,9 @@ export function select(choices: Choice[], value: string, onChange: (v: string) =
           disabled: !!ch.disabled,
           onclick: () => pick(ch.value),
         },
+          ch.pic ? ch.pic() : null,
           h('span', { class: 'sel-text' }, h('span', { class: 'sel-name' }, ch.label, ch.tag ? h('span', { class: 'sel-tag' }, ch.tag) : null), ch.sub ? h('span', { class: 'sel-sub' }, ch.sub) : null),
+          ch.sees ? h('span', { class: 'sel-eye', 'data-tip': 'Understands pictures', 'aria-label': 'Understands pictures' }, icon('eye', 15)) : null,
           h('span', { class: 'sel-check' }, ch.value === cur ? icon('check', 14) : null),
         ),
       ),

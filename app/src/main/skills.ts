@@ -143,6 +143,36 @@ export class Skills {
     return saved ? { skill: saved.info } : { error: 'The skill was saved but could not be opened again.' };
   }
 
+  async raw(id: string): Promise<string | null> {
+    if (!/^[a-z0-9-]{1,64}$/.test(id)) return null;
+    return fs.readFile(path.join(this.root(), id, 'SKILL.md'), 'utf8').catch(() => null);
+  }
+
+  async write(id: string | null, text: string): Promise<{ skill?: SkillInfo; error?: string }> {
+    const body = text.replace(/\r\n/g, '\n').trim();
+    if (!split(body).body.trim()) return { error: 'The skill is empty, so there is nothing for the bot to follow.' };
+    if (Buffer.byteLength(body) > MAX_BYTES) return { error: `A skill can be up to ${MAX_BYTES / 1024} KB.` };
+    const { name, description } = describe('skill.md', body);
+    let to = id && /^[a-z0-9-]{1,64}$/.test(id) ? id : null;
+    if (!to) {
+      const plain = name.toLowerCase().normalize('NFKD').replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 50) || 'skill';
+      const taken = new Set(await fs.readdir(this.root()).catch(() => [] as string[]));
+      to = plain;
+      for (let i = 2; taken.has(to); i++) to = `${plain}-${i}`;
+    }
+    const dir = path.join(this.root(), to);
+    try {
+      await fs.mkdir(dir, { recursive: true });
+      const old = JSON.parse(await fs.readFile(path.join(dir, 'skill.json'), 'utf8').catch(() => '{}')) as { added?: number; extras?: number };
+      await fs.writeFile(path.join(dir, 'SKILL.md'), body + '\n');
+      await fs.writeFile(path.join(dir, 'skill.json'), JSON.stringify({ name, description, added: old.added ?? Date.now(), extras: old.extras ?? 0 }, null, 2));
+    } catch (e) {
+      return { error: `The skill could not be saved: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    const saved = await this.read(to);
+    return saved ? { skill: saved.info } : { error: 'The skill was saved but could not be opened again.' };
+  }
+
   folder(id: string): string | null {
     return /^[a-z0-9-]{1,64}$/.test(id) ? path.join(this.root(), id) : null;
   }

@@ -1,0 +1,176 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_GOOGLE_include_directive : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+
+#include "kvpage.glsl"
+
+layout(push_constant) uniform P {
+    F32 q;
+    F32 gate;
+    U32 kc;
+    U32 vc;
+    U32 sel;
+    F32 o;
+    uint t_len;
+    uint n_kv;
+    uint hd;
+    uint group;
+    uint nsel;
+    float scale;
+    uint n_head;
+    uint pt;
+    uint kvq;
+    uint window;
+    F32 sinks;
+    uint has_sink;
+    float cap;
+    uint flat_;
+} p;
+
+const uint G = 8u;
+const uint TK = 64u;
+const uint QS = 512u;
+shared float qs[G * QS];
+shared float ps[G * TK];
+shared float mrun[G];
+shared float lrun[G];
+shared float alpha[G];
+
+void main() {
+    uint cut = (p.group + G - 1u) / G;
+    uint many = p.n_kv * cut;
+    uint tk = gl_WorkGroupID.x / many;
+    uint slice = gl_WorkGroupID.x % many;
+    uint kvh = slice / cut;
+    uint sub = slice % cut;
+    uint group = min(G, p.group - sub * G);
+    uint tid = gl_LocalInvocationID.x;
+    uint pos = p.flat_ != 0u ? p.t_len - 1u : p.t_len - 1u + tk;
+    uint cb = pos >> 2;
+    bool sparse = cb > p.nsel;
+    uint wk0 = (!sparse && p.window > 0u && pos + 1u > p.window) ? pos + 1u - p.window : 0u;
+    uint nk = sparse ? p.nsel * 4u + (pos & 3u) + 1u : pos + 1u - wk0;
+    uint hw = kv_words(p.hd, p.kvq);
+    uint h0 = kvh * p.group + sub * G;
+    for (uint i = tid; i < G * p.hd; i += 256u) {
+        uint h = i / p.hd;
+        uint d = i % p.hd;
+        qs[h * QS + d] = h < group ? p.q.v[(tk * p.n_head + h0 + h) * p.hd + d] : 0.0;
+    }
+    if (tid < G) {
+        mrun[tid] = -3.0e38;
+        lrun[tid] = 0.0;
+    }
+    barrier();
+    float acc[G];
+    float acc2[G];
+    [[unroll]] for (uint h = 0u; h < G; h++) {
+        acc[h] = 0.0;
+        acc2[h] = 0.0;
+    }
+    uint jj = tid % TK;
+    uint hp = tid / TK;
+    for (uint j0 = 0u; j0 < nk; j0 += TK) {
+        uint cnt = min(TK, nk - j0);
+        float s0 = -3.0e38;
+        float s1 = -3.0e38;
+        if (jj < cnt) {
+            uint jx = j0 + jj;
+            uint kq0 = sparse ? (jx < p.nsel * 4u ? p.sel.v[tk * p.nsel + (jx >> 2)] * 4u + (jx & 3u) : cb * 4u + (jx - p.nsel * 4u)) : jx + wk0;
+            uint kb = kv_row(kq0, p.pt, p.n_kv, kvh, hw);
+            KVP kr = kv_page(p.kc, kq0, p.pt);
+            uint ha = 2u * hp;
+            float a0 = 0.0;
+            float a1 = 0.0;
+            if (p.kvq == 0u) {
+                for (uint i = 0u; i < hw; i++) {
+                    vec2 kk = unpackHalf2x16(kr.v[kb + i]);
+                    a0 += qs[ha * QS + 2u * i] * kk.x + qs[ha * QS + 2u * i + 1u] * kk.y;
+                    a1 += qs[(ha + 1u) * QS + 2u * i] * kk.x + qs[(ha + 1u) * QS + 2u * i + 1u] * kk.y;
+                }
+            } else {
+                for (uint blk = 0u; blk < p.hd / 32u; blk++) {
+                    float b0 = 0.0;
+                    float b1 = 0.0;
+                    for (uint w8 = 0u; w8 < 8u; w8++) {
+                        uint qi = blk * 32u + w8 * 4u;
+                        vec4 kq = kv_q4(kr.v[kb + blk * 8u + w8]);
+                        b0 += dot(kq, vec4(qs[ha * QS + qi], qs[ha * QS + qi + 1u], qs[ha * QS + qi + 2u], qs[ha * QS + qi + 3u]));
+                        b1 += dot(kq, vec4(qs[(ha + 1u) * QS + qi], qs[(ha + 1u) * QS + qi + 1u], qs[(ha + 1u) * QS + qi + 2u], qs[(ha + 1u) * QS + qi + 3u]));
+                    }
+                    float ksc = kv_scale(kr, kb, p.hd, blk);
+                    a0 += ksc * b0;
+                    a1 += ksc * b1;
+                }
+            }
+            s0 = a0 * p.scale;
+            if (p.cap > 0.0) s0 = p.cap * tanh(s0 / p.cap);
+            s1 = a1 * p.scale;
+            if (p.cap > 0.0) s1 = p.cap * tanh(s1 / p.cap);
+        }
+        ps[(2u * hp) * TK + jj] = s0;
+        ps[(2u * hp + 1u) * TK + jj] = s1;
+        barrier();
+        if (tid < G) {
+            float mx = mrun[tid];
+            for (uint k = 0u; k < cnt; k++) mx = max(mx, ps[tid * TK + k]);
+            alpha[tid] = exp(mrun[tid] - mx);
+            mrun[tid] = mx;
+        }
+        barrier();
+        for (uint i = tid; i < G * TK; i += 256u) {
+            uint h = i / TK;
+            uint k = i % TK;
+            ps[i] = k < cnt ? exp(ps[i] - mrun[h]) : 0.0;
+        }
+        barrier();
+        if (tid < G) {
+            float s = 0.0;
+            for (uint k = 0u; k < cnt; k++) s += ps[tid * TK + k];
+            lrun[tid] = lrun[tid] * alpha[tid] + s;
+        }
+        [[unroll]] for (uint h = 0u; h < G; h++) {
+            acc[h] *= alpha[h];
+            acc2[h] *= alpha[h];
+        }
+        if (tid < p.hd) {
+            for (uint k = 0u; k < cnt; k++) {
+                uint jx = j0 + k;
+                uint kq = sparse ? (jx < p.nsel * 4u ? p.sel.v[tk * p.nsel + (jx >> 2)] * 4u + (jx & 3u) : cb * 4u + (jx - p.nsel * 4u)) : jx + wk0;
+                float v = kv_val(kv_page(p.vc, kq, p.pt), kv_row(kq, p.pt, p.n_kv, kvh, hw), tid, p.hd, p.kvq);
+                float v2 = tid + 256u < p.hd ? kv_val(kv_page(p.vc, kq, p.pt), kv_row(kq, p.pt, p.n_kv, kvh, hw), tid + 256u, p.hd, p.kvq) : 0.0;
+                [[unroll]] for (uint h = 0u; h < G; h++) {
+                    acc[h] += ps[h * TK + k] * v;
+                    acc2[h] += ps[h * TK + k] * v2;
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid < p.hd) {
+        for (uint h = 0u; h < G; h++) {
+            if (h >= group) break;
+            uint ob = (tk * p.n_head + h0 + h) * p.hd;
+            float a = acc[h];
+            float a2 = acc2[h];
+            float l = lrun[h];
+            if (p.has_sink != 0u) {
+                float sk = p.sinks.v[h0 + h];
+                float m2 = max(mrun[h], sk);
+                float f = exp(mrun[h] - m2);
+                a *= f;
+                a2 *= f;
+                l = l * f + exp(sk - m2);
+            }
+            p.o.v[ob + tid] = a / l / (1.0 + exp(-p.gate.v[ob + tid]));
+            if (tid + 256u < p.hd) p.o.v[ob + tid + 256u] = a2 / l / (1.0 + exp(-p.gate.v[ob + tid + 256u]));
+        }
+    }
+}

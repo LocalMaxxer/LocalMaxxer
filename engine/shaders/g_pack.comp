@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 x;
+    U32 q;
+    F32 s;
+    uint cols;
+    uint n;
+    uint x_stride;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint nb = p.cols >> 5;
+    if (i >= nb * p.n) return;
+    uint t = i / nb;
+    uint j = i - t * nb;
+    uint from = t * p.x_stride + j * 32u;
+    float x[32];
+    float top = 0.0;
+    [[unroll]] for (uint e = 0u; e < 32u; e++) x[e] = p.x.v[from + e];
+    [[unroll]] for (uint e = 0u; e < 32u; e++) top = max(top, abs(x[e]));
+    float d = top / 127.0;
+    float r = top > 0.0 ? 127.0 / top : 0.0;
+    ivec2 sum = ivec2(0);
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
+        ivec4 v = ivec4(roundEven(vec4(x[4u * k], x[4u * k + 1u], x[4u * k + 2u], x[4u * k + 3u]) * r));
+        int a = v.x + v.y + v.z + v.w;
+        if (k < 4u) sum.x += a; else sum.y += a;
+        uvec4 u = uvec4(v) & 0xFFu;
+        p.q.v[i * 8u + k] = u.x | (u.y << 8) | (u.z << 16) | (u.w << 24);
+    }
+    uint at = i * 4u;
+    p.s.v[at] = d;
+    p.s.v[at + 1u] = d * float(sum.x);
+    p.s.v[at + 2u] = d * float(sum.y);
+}

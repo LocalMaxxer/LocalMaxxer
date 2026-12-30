@@ -222,6 +222,58 @@ pub struct MemStatus {
     pub avail: u64,
 }
 
+pub fn card_memory_taken(card: [u8; 8]) -> Option<u64> {
+    type Open = unsafe extern "system" fn(*const u16, usize, *mut isize) -> u32;
+    type Add = unsafe extern "system" fn(isize, *const u16, usize, *mut isize) -> u32;
+    type Collect = unsafe extern "system" fn(isize) -> u32;
+    type Values = unsafe extern "system" fn(isize, u32, *mut u32, *mut u32, *mut u8) -> u32;
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let (low, high) = (rd_u32(&card, 0), rd_u32(&card, 4));
+    let name = format!("luid_0x{high:08x}_0x{low:08x}_");
+    unsafe {
+        let lib = LoadLibraryW(wide("pdh.dll").as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let find = |n: &[u8]| Some(GetProcAddress(lib, n.as_ptr())).filter(|p| !p.is_null());
+        let open: Open = std::mem::transmute(find(b"PdhOpenQueryW\0")?);
+        let add: Add = std::mem::transmute(find(b"PdhAddEnglishCounterW\0")?);
+        let collect: Collect = std::mem::transmute(find(b"PdhCollectQueryData\0")?);
+        let values: Values = std::mem::transmute(find(b"PdhGetFormattedCounterArrayW\0")?);
+        let close: Collect = std::mem::transmute(find(b"PdhCloseQuery\0")?);
+        let (mut query, mut counter) = (0isize, 0isize);
+        if open(std::ptr::null(), 0, &mut query) != 0 {
+            return None;
+        }
+        let mut read = || -> Option<u64> {
+            let (mut size, mut many) = (0u32, 0u32);
+            if add(query, wide("\\GPU Adapter Memory(*)\\Dedicated Usage").as_ptr(), 0, &mut counter) != 0 || collect(query) != 0 {
+                return None;
+            }
+            values(counter, 0x400, &mut size, &mut many, std::ptr::null_mut());
+            let mut room = vec![0u64; size as usize / 8 + 1];
+            let at = room.as_mut_ptr() as *mut u8;
+            if size == 0 || values(counter, 0x400, &mut size, &mut many, at) != 0 {
+                return None;
+            }
+            let mut sum = None;
+            for i in 0..many as usize {
+                let item = at.add(i * 24) as *const u64;
+                let text = *item as *const u16;
+                let len = (0..200).take_while(|&k| *text.add(k) != 0).count();
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(text, len)).to_lowercase();
+                if text.starts_with(&name) && *item.add(1) as u32 <= 1 {
+                    sum = Some(sum.unwrap_or(0) + *item.add(2));
+                }
+            }
+            sum
+        };
+        let got = read();
+        close(query);
+        got
+    }
+}
+
 pub fn installed_memory() -> Option<u64> {
     None
 }

@@ -27,6 +27,10 @@ const CPU_ONLY_EFF: f64 = 0.32;
 const SSD_GBS: f64 = 1.5;
 const MAX_DISK_SHARE: f64 = 0.06;
 
+pub fn ram_budget(total: f64) -> f64 {
+    (total - RAM_RESERVED_GIB).max((total * 0.55).min(8.25)).max(2.0)
+}
+
 impl Budget {
     pub fn from(hw: &HwReport, bench: Option<&BenchReport>) -> Budget {
         let gpu = hw.compute_gpu();
@@ -43,7 +47,7 @@ impl Budget {
             cpu_only,
             usable_vram_gib,
             ram_total_gib,
-            ram_budget_gib: (ram_total_gib - RAM_RESERVED_GIB).max(2.0),
+            ram_budget_gib: ram_budget(ram_total_gib),
             gpu_bw_gbs: gb.map(|g| g.vram_bw_gbs).filter(|v| *v > 1.0).unwrap_or(250.0),
             ram_bw_gbs: bench.map(|b| b.ram_read_gbs).filter(|v| *v > 1.0).unwrap_or(est_ram_bw),
             pcie_gbs: gb.map(|g| g.h2d_gbs).filter(|v| *v > 0.1).unwrap_or(12.0),
@@ -105,7 +109,7 @@ pub fn plan_model(m: &ModelSpec, pack: &Pack, b: &Budget) -> Option<Plan> {
 
 fn deep_plan(v: &catalog::Variant, b: &Budget) -> Option<Plan> {
     let vram = (b.usable_vram_gib * GIB) as u64;
-    if cfg!(target_os = "macos") || b.cpu_only || !crate::deepseek::fits(vram) || b.ram_total_gib < 13.0 {
+    if b.cpu_only || !crate::deepseek::fits(vram) || b.ram_total_gib < 13.0 {
         return None;
     }
     let ram = (b.ram_total_gib * 0.75 - 4.5).clamp(1.5, 110.0);
@@ -135,9 +139,47 @@ fn deep_plan(v: &catalog::Variant, b: &Budget) -> Option<Plan> {
 const DEEP_TOK_S: [(f64, f64); 2] = [(0.0, 22.0), (12.0, 24.0)];
 const DEEP_READ_TOK_S: f64 = 15.0;
 
+pub fn general(m: &ModelSpec) -> bool {
+    m.arch != crate::deepseek::ARCH && !crate::model::SUPPORTED.contains(&m.arch)
+}
+
+fn general_plan(m: &ModelSpec, v: &catalog::Variant, b: &Budget) -> Option<Plan> {
+    let s = crate::general::judge::Shape::listed(m, v);
+    let f = s.forecast(b, 32768, 0.0, 0.0);
+    if f.off > 0.45 * v.download_gb / 1.073741824 || b.ram_total_gib < 13.0 {
+        return None;
+    }
+    Some(Plan {
+        pack_id: v.id,
+        pack_label: v.label,
+        pack_note: v.note,
+        pack_rank: 3,
+        mode: match f.place {
+            "gpu" => "all-in-vram",
+            "disk" => "disk-assisted",
+            "ram" => "cpu-only",
+            _ => "dynamic-cache",
+        },
+        vram_cache_gib: 0.0,
+        experts_resident: 0,
+        residency: 0.0,
+        hit_rate: 0.0,
+        ram_needed_gib: f.ram,
+        vram_needed_gib: f.vram,
+        download_gb: v.download_gb,
+        tok_s_low: f.tok_s * 0.75,
+        tok_s_high: f.tok_s,
+        tok_s_ceiling: f.tok_s,
+        prefill_8k_s: 8192.0 / 100.0,
+    })
+}
+
 pub fn plan_variant(m: &ModelSpec, v: &catalog::Variant, b: &Budget) -> Option<Plan> {
     if m.arch == crate::deepseek::ARCH {
         return deep_plan(v, b);
+    }
+    if general(m) {
+        return general_plan(m, v, b);
     }
     estimate(m, v.expert_bpw, v.expert_bpw, v.body_bpw, v.download_gb, (v.id, v.label, v.note, 3), b)
 }
@@ -184,8 +226,9 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
         });
     }
 
-    let vram_for_model = b.usable_vram_gib - VRAM_RUNTIME_GIB - m.kv_gb_32k;
-    let cache_gib = vram_for_model - body / GIB;
+    let runtime = if tight(b) { 0.45 } else { VRAM_RUNTIME_GIB };
+    let body = if b.usable_vram_gib < 4.4 { (body - 0.27 * GIB).max(0.0) } else { body };
+    let cache_gib = b.usable_vram_gib - runtime - m.kv_gb_32k - body / GIB;
     if cache_gib < 0.0 {
         return None;
     }
@@ -231,7 +274,7 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
         residency,
         hit_rate: h_gpu,
         ram_needed_gib: ram_needed,
-        vram_needed_gib: VRAM_RUNTIME_GIB + m.kv_gb_32k + body / GIB + resident * hot_each / GIB,
+        vram_needed_gib: runtime + m.kv_gb_32k + body / GIB + resident * hot_each / GIB,
         download_gb,
         tok_s_low: ceil * 0.75,
         tok_s_high: ceil,
@@ -240,12 +283,21 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
     })
 }
 
+fn tight(b: &Budget) -> bool {
+    b.usable_vram_gib < 5.6
+}
+
 pub fn context_max(m: &ModelSpec, p: Option<&Plan>, b: &Budget) -> u32 {
     if m.arch == crate::deepseek::ARCH {
         return crate::deepseek::most_context((b.usable_vram_gib * GIB) as u64) as u32;
     }
     let per_token = m.kv_kb_per_token * 1024.0;
+    if general(m) {
+        let room = if b.cpu_only { (b.ram_total_gib - 5.0).max(1.0) * 0.4 } else { b.usable_vram_gib.max(1.0) * 0.45 } * GIB;
+        return crate::general::judge::STEPS.iter().copied().filter(|s| *s <= m.max_context as usize && *s as f64 * per_token <= room).max().unwrap_or(4096) as u32;
+    }
     let room = match p {
+        Some(p) if tight(b) && !b.cpu_only => (p.vram_cache_gib + m.kv_gb_32k) * 0.5 * GIB,
         Some(p) if !b.cpu_only => (b.usable_vram_gib - (p.vram_needed_gib - p.vram_cache_gib) - 1.0).max(0.0) * GIB,
         Some(_) => (b.ram_budget_gib - p.map(|p| p.ram_needed_gib).unwrap_or(0.0) - 1.0).max(0.0) * GIB,
         None => 0.0,
@@ -258,6 +310,10 @@ pub fn context_max(m: &ModelSpec, p: Option<&Plan>, b: &Budget) -> u32 {
 pub fn best_plan(m: &ModelSpec, b: &Budget) -> Option<Plan> {
     if !m.variants.is_empty() {
         let plans: Vec<(u8, Plan)> = m.variants.iter().filter_map(|v| plan_variant(m, v, b).map(|p| (v.quality, p))).collect();
+        if general(m) {
+            let quick = plans.iter().filter(|(_, p)| p.tok_s_high >= 8.0).max_by_key(|(q, _)| *q).map(|(_, p)| p.clone());
+            return quick.or_else(|| plans.into_iter().map(|(_, p)| p).max_by(|x, y| x.tok_s_high.total_cmp(&y.tok_s_high)));
+        }
         let roomy = plans.iter().filter(|(_, p)| p.mode != "disk-assisted").max_by_key(|(q, _)| *q).map(|(_, p)| p.clone());
         return roomy.or_else(|| plans.into_iter().map(|(_, p)| p).max_by(|x, y| x.tok_s_high.total_cmp(&y.tok_s_high)));
     }
@@ -393,10 +449,12 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                 .set("aa_index", m.aa_index)
                 .set("available_in", m.phase)
                 .set("mtp", m.has_mtp)
-                .set("turbo", m.arch == crate::deepseek::ARCH || crate::runtime::drafter_dir(m.id).is_some())
+                .set("turbo", m.arch == crate::deepseek::ARCH || crate::runtime::has_drafter(m.id))
                 .set("arch", m.arch)
-                .set("runs", m.arch == crate::deepseek::ARCH || crate::model::SUPPORTED.contains(&m.arch))
-            .set("tools", matches!(m.arch, "qwen4exp" | "qwen35moe" | "qwen3moe" | "lfm2moe" | "deepseek41"))
+                .set("runs", m.arch == crate::deepseek::ARCH || crate::model::SUPPORTED.contains(&m.arch) || general(m))
+                .set("tools", general(m) || matches!(m.arch, "qwen4exp" | "deepseek41"))
+                .set("moe", m.expert_count > 0)
+                .set("vision", m.arch == "qwen4exp")
                 .set("fits", p.is_some())
                 .set("best", Some(m.id) == best)
                 .set("fastest", Some(m.id) == fastest);
@@ -412,7 +470,7 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
                         .set("id", v.id)
                         .set("label", v.label)
                         .set("download_gb", v.download_gb)
-                        .set("fits", p.as_ref().map(|p| p.mode != "disk-assisted" || m.arch == crate::deepseek::ARCH).unwrap_or(false))
+                        .set("fits", p.as_ref().map(|p| p.mode != "disk-assisted" || m.arch == crate::deepseek::ARCH || general(m)).unwrap_or(false))
                         .set("tok_s", p.as_ref().map(|p| p.tok_s_high))
                 })
                 .collect();
@@ -458,7 +516,7 @@ pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> Str
         cpu_only: vram < 2.5,
         usable_vram_gib: vram,
         ram_total_gib: ram,
-        ram_budget_gib: (ram - RAM_RESERVED_GIB).max(2.0),
+        ram_budget_gib: ram_budget(ram),
         gpu_bw_gbs: gpu_bw,
         ram_bw_gbs: ram_bw,
         pcie_gbs: pcie,

@@ -122,7 +122,7 @@ fn sail(g: &mut Gpu, from: &Host, mail: &Host, slot: Option<&(B, u64, Option<u32
     let mut best = f64::MAX;
     for _ in 0..3 {
         let t0 = Instant::now();
-        let sent = (0..4u32).take_while(|i| matches!(g.ship(&[(from.b, (*i as usize * size) as u64, to.b, *off, *size as u64)], (mail.b, LAND as u64 * 4, i + 1)), Ok(true))).count() as u32;
+        let sent = (0..4u32).take_while(|i| matches!(g.ship(&[], &[(from.b, (*i as usize * size) as u64, to.b, *off, *size as u64)], (mail.b, LAND as u64 * 4, i + 1)), Ok(true))).count() as u32;
         while sent > 0 && unsafe { std::ptr::read_volatile(flag) } != sent && t0.elapsed() < Duration::from_millis(250) {
             std::hint::spin_loop();
         }
@@ -217,7 +217,7 @@ impl Live {
     }
 
     pub(super) fn can_fly(&self) -> bool {
-        self.mode == Mode::Fast && self.start.len() == LAYERS && self.fly.as_ref().map(|f| f.misses < 4 || f.misses * 4 <= f.fine).unwrap_or(false)
+        !cfg!(target_os = "macos") && self.mode == Mode::Fast && self.start.len() == LAYERS && self.fly.as_ref().map(|f| f.misses < 4 || f.misses * 4 <= f.fine).unwrap_or(false)
     }
 
     pub(super) fn ships(&self) -> bool {
@@ -373,7 +373,7 @@ impl Live {
         }
         lane.slips.put(id as usize % SLIPS * 128, &e);
         fence(Ordering::SeqCst);
-        if !matches!(self.g.ship(&list, (f.mail.b, LAND as u64 * 4, id.wrapping_add(1))), Ok(true)) {
+        if !matches!(self.g.ship(&[], &list, (f.mail.b, LAND as u64 * 4, id.wrapping_add(1))), Ok(true)) {
             lane.free.entry(size).or_default().push(slot);
             return Err(j);
         }

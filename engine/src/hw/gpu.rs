@@ -27,6 +27,12 @@ pub struct GpuInfo {
     pub external_host_memory_ext: bool,
     pub has_compute_only_queue: bool,
     pub has_transfer_only_queue: bool,
+    pub mark: Option<[u8; 8]>,
+}
+
+pub fn strange(vendor: u32) -> bool {
+    let known = if cfg!(target_os = "macos") { cfg!(target_arch = "aarch64") } else { matches!(vendor, 0x10DE | 0x1002) };
+    !known || std::env::var("LMX_STRANGE").is_ok()
 }
 
 impl GpuInfo {
@@ -198,6 +204,7 @@ pub fn probe_device(vkc: &Vk, pd: vk::PhysicalDevice, index: usize) -> GpuInfo {
             unsafe { inst.get_physical_device_properties2(pd, &mut p2) };
         }
         g.subgroup_size = p11.subgroup_size;
+        g.mark = (p11.device_luid_valid == vk::TRUE).then_some(p11.device_luid);
         g.max_alloc_bytes = p11.max_memory_allocation_size;
         g.driver = format!("{} {}", cstr(p12.driver_name_as_c_str()), cstr(p12.driver_info_as_c_str())).trim().to_string();
         if use13 {
@@ -242,6 +249,12 @@ pub fn probe_device(vkc: &Vk, pd: vk::PhysicalDevice, index: usize) -> GpuInfo {
         .iter()
         .any(|f| f.queue_flags.contains(vk::QueueFlags::TRANSFER) && !f.queue_flags.intersects(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
     g
+}
+
+pub fn really_free(g: &GpuInfo) -> Option<u64> {
+    let taken = crate::os::card_memory_taken(g.mark?)?;
+    let own = process_vram_usage(g.index).unwrap_or(0).min(taken);
+    Some(g.vram_bytes.saturating_sub(taken - own))
 }
 
 pub fn process_vram_usage(gpu_index: usize) -> Option<u64> {

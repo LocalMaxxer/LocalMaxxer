@@ -54,3 +54,5 @@ body.mode-caption.up { align-items: flex-end; }
 .orb-wrap[data-state="load"] .orb-ring { opacity: 0; animation: none; }
 .cap[data-kind="status"] { border-color: rgba(255, 255, 255, 0.12); }
 .cap[data-kind="status"] .cap-text { font-weight: 500; font-size: 15px; color: #d6d4cf; font-variant-numeric: tabular-nums; }
+*, *::before, *::after { cursor: default !important; }
+input:not([type]), input[type="text"], input[type="search"], input[type="password"], input[type="number"], input[type="email"], input[type="url"], textarea, [contenteditable="true"] { cursor: text !important; }

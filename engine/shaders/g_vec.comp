@@ -1,0 +1,52 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+
+#include "any.glsl"
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 sc;
+    U32 grid;
+    F32 x;
+    F32 y;
+    uint cols;
+    uint rows;
+} p;
+
+layout(constant_id = 1) const uint R = 8u;
+
+shared float part[64u * R];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint nb = p.cols >> 5;
+    uint wide = nb >= 64u ? 64u : nb >= 32u ? 32u : nb >= 16u ? 16u : 8u;
+    uint sets = 64u / wide;
+    uint set = lane / wide;
+    uint r0 = gl_WorkGroupID.x * R * sets;
+    float acc[R];
+    [[unroll]] for (uint r = 0u; r < R; r++) acc[r] = 0.0;
+    float xr[32];
+    for (uint j = lane % wide; j < nb; j += wide) {
+        [[unroll]] for (uint i = 0u; i < 32u; i++) xr[i] = p.x.v[j * 32u + i];
+        [[unroll]] for (uint r = 0u; r < R; r++) {
+            uint row = r0 + set * R + r;
+            if (row < p.rows) {
+                acc[r] += any32(p.w, p.sc, p.grid, p.cols, row, j, xr);
+            }
+        }
+    }
+    [[unroll]] for (uint r = 0u; r < R; r++) part[r * 64u + lane] = acc[r];
+    barrier();
+    uint mine = r0 + lane;
+    if (lane < R * sets && mine < p.rows) {
+        uint at = (lane % R) * 64u + (lane / R) * wide;
+        float t = 0.0;
+        for (uint i = 0u; i < wide; i++) t += part[at + i];
+        p.y.v[mine] = t;
+    }
+}

@@ -67,7 +67,7 @@ impl W {
     }
 }
 
-pub const SUPPORTED: &[&str] = &["qwen4exp", "qwen35moe", "qwen3moe", "lfm2moe", "gpt-oss", "deepseek2", "gemma4"];
+pub const SUPPORTED: &[&str] = &["qwen4exp"];
 
 pub struct Config {
     pub n_layer: usize,
@@ -373,6 +373,9 @@ impl Model {
     }
 
     pub fn embed(&self, tok: u32) -> Vec<f32> {
+        if tok >= crate::eyes::FIRST {
+            return crate::eyes::word(tok).filter(|w| w.len() == self.cfg.hidden).unwrap_or_else(|| self.embed(crate::eyes::pad()));
+        }
         let mut e = vec![0f32; self.cfg.hidden];
         self.w("token_embd.weight").row_into(tok as usize, &mut e);
         if self.cfg.embed_scale != 1.0 {
@@ -474,15 +477,34 @@ impl Model {
         };
         let mx = score.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mn = score.iter().cloned().fold(f32::INFINITY, f32::min);
-        let mut idx: Vec<usize> = (0..p.len()).collect();
-        idx.sort_by(|a, b| score[*b].total_cmp(&score[*a]).then(a.cmp(b)));
         let b = lam * (mx - mn);
-        let keep = prot.min(c.n_used);
-        if b > 0.0 && keep < c.n_used {
-            let s = |e: usize| if resident(e) { score[e] + b } else { score[e] };
-            idx[keep..].sort_by(|x, y| s(*y).total_cmp(&s(*x)).then(x.cmp(y)));
+        let keep = if b > 0.0 { prot.min(c.n_used) } else { c.n_used }.min(p.len());
+        let mut idx: Vec<usize> = Vec::with_capacity(c.n_used);
+        let mut open = score;
+        let gone = f32::from_bits(0xFFFF_FFFF);
+        let take = |open: &mut Vec<f32>, idx: &mut Vec<usize>| {
+            let mut best = 0;
+            for e in 1..open.len() {
+                if open[e].total_cmp(&open[best]).is_gt() {
+                    best = e;
+                }
+            }
+            idx.push(best);
+            open[best] = gone;
+        };
+        for _ in 0..keep {
+            take(&mut open, &mut idx);
         }
-        idx.truncate(c.n_used);
+        if keep < c.n_used.min(p.len()) {
+            for (e, v) in open.iter_mut().enumerate() {
+                if v.to_bits() != 0xFFFF_FFFF && resident(e) {
+                    *v += b;
+                }
+            }
+            for _ in keep..c.n_used.min(p.len()) {
+                take(&mut open, &mut idx);
+            }
+        }
         let sel: f32 = idx.iter().map(|&i| p[i]).sum();
         let norm = if c.norm_topk || !c.sigmoid_gate { sel.max(1e-20) } else { 1.0 };
         let es = self.exp_scale.get(l).and_then(|v| v.as_ref());
@@ -899,9 +921,10 @@ impl Model {
     fn rope(&self, x: &mut [f32], pos: usize) {
         let half = self.cfg.rope_dims / 2;
         let ms = self.cfg.rope_scale as f64;
+        let at = crate::eyes::at(pos);
         for i in 0..half {
             let freq = self.cfg.rope_freqs[i];
-            let (sn, cs) = (pos as f64 * freq).sin_cos();
+            let (sn, cs) = (at[i % 3] * freq).sin_cos();
             let (sn, cs) = (sn * ms, cs * ms);
             let (x1, x2) = (x[i] as f64, x[i + half] as f64);
             x[i] = (x1 * cs - x2 * sn) as f32;
@@ -912,8 +935,9 @@ impl Model {
     fn rope_i(&self, x: &mut [f32], pos: usize) {
         let half = self.cfg.rope_dims / 2;
         let ms = self.cfg.rope_scale as f64;
+        let at = crate::eyes::at(pos);
         for i in 0..half {
-            let (sn, cs) = (pos as f64 * self.cfg.rope_freqs[i]).sin_cos();
+            let (sn, cs) = (at[i % 3] * self.cfg.rope_freqs[i]).sin_cos();
             let (sn, cs) = (sn * ms, cs * ms);
             let (x1, x2) = (x[2 * i] as f64, x[2 * i + 1] as f64);
             x[2 * i] = (x1 * cs - x2 * sn) as f32;
@@ -1293,7 +1317,7 @@ impl Model {
                 continue;
             }
             if Some(l) == c.ple_layer {
-                self.ple(&mut x, s, tok);
+                self.ple(&mut x, s, if tok >= crate::eyes::FIRST { crate::eyes::pad() } else { tok });
             }
             let (m, cc) = self.hc_mix(&x, &format!("blk.{l}.hc_attn"), true);
             let y = if c.full_attn[l] { self.attention(l, &m, s) } else { self.deltanet(l, &m, s) };

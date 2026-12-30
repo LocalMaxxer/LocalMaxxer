@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
@@ -20,6 +21,14 @@ layout(push_constant) uniform P {
     uint oai;
     uint lne;
 } p;
+
+#ifdef TWO
+#define KG (p.kind & 255u)
+#define KU (p.kind >> 8)
+#else
+#define KG p.kind
+#define KU p.kind
+#endif
 
 shared float wg_s[2048];
 shared float wu_s[2048];
@@ -44,17 +53,17 @@ void main() {
     uint xrow = has_x ? p.pairs.v[ps + lr] : 0u;
     float ag[16];
     float au[16];
-    for (uint i = 0u; i < 16u; i++) {
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
         ag[i] = 0.0;
         au[i] = 0.0;
     }
     float v[8];
     for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
         if (wrow < p.rows) {
-            dec8x(gw, p.grid, p.kind, p.cols, wrow, k0, part, v);
-            for (uint e = 0u; e < 8u; e++) wg_s[(part * 8u + e) * 64u + lr] = v[e];
-            dec8x(uw, p.grid, p.kind, p.cols, wrow, k0, part, v);
-            for (uint e = 0u; e < 8u; e++) wu_s[(part * 8u + e) * 64u + lr] = v[e];
+            dec8x(gw, p.grid, KG, p.cols, wrow, k0, part, v);
+            [[unroll]] for (uint e = 0u; e < 8u; e++) wg_s[(part * 8u + e) * 64u + lr] = v[e];
+            dec8x(uw, p.grid, KU, p.cols, wrow, k0, part, v);
+            [[unroll]] for (uint e = 0u; e < 8u; e++) wu_s[(part * 8u + e) * 64u + lr] = v[e];
         } else {
             for (uint e = 0u; e < 8u; e++) {
                 wg_s[(part * 8u + e) * 64u + lr] = 0.0;
@@ -63,7 +72,7 @@ void main() {
         }
         if (has_x) {
             uint xb = xrow * p.cols + k0 + part * 8u;
-            for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = p.x.v[xb + e];
+            [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = p.x.v[xb + e];
         } else {
             for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = 0.0;
         }
@@ -74,7 +83,7 @@ void main() {
             float b1 = xs[kb + tt + 16u];
             float b2 = xs[kb + tt + 32u];
             float b3 = xs[kb + tt + 48u];
-            for (uint i = 0u; i < 4u; i++) {
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
                 float g = wg_s[kb + tr + 16u * i];
                 float u = wu_s[kb + tr + 16u * i];
                 ag[i * 4u] += g * b0; ag[i * 4u + 1u] += g * b1; ag[i * 4u + 2u] += g * b2; ag[i * 4u + 3u] += g * b3;
@@ -83,10 +92,10 @@ void main() {
         }
         barrier();
     }
-    for (uint i = 0u; i < 4u; i++) {
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
         uint row = r0 + tr + 16u * i;
         if (row >= p.rows) continue;
-        for (uint j = 0u; j < 4u; j++) {
+        [[unroll]] for (uint j = 0u; j < 4u; j++) {
             uint lt = tt + 16u * j;
             if (lt >= pc) continue;
             float g = ag[i * 4u + j];

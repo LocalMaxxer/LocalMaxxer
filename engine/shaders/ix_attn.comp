@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 
@@ -35,7 +36,7 @@ void main() {
     float qv[32];
     float acc[32];
     uint qb = qi * p.qs + h * 128u + lane * 32u;
-    for (uint d = 0u; d < 32u; d++) {
+    [[unroll]] for (uint d = 0u; d < 32u; d++) {
         qv[d] = live ? p.q.v[qb + d] * p.scale : 0.0;
         acc[d] = 0.0;
     }
@@ -60,10 +61,10 @@ void main() {
         barrier();
         float sj[32];
         float mx = m;
-        for (uint j = 0u; j < 32u; j++) {
+        [[unroll]] for (uint j = 0u; j < 32u; j++) {
             float part = 0.0;
             uint off = j * 128u + lane * 32u;
-            for (uint d = 0u; d < 32u; d++) part += qv[d] * ks[off + d];
+            [[unroll]] for (uint d = 0u; d < 32u; d++) part += qv[d] * ks[off + d];
             part += subgroupShuffleXor(part, 1u);
             part += subgroupShuffleXor(part, 2u);
             uint kk = kb + j;
@@ -73,12 +74,12 @@ void main() {
         }
         float corr = exp(m - mx);
         l *= corr;
-        for (uint d = 0u; d < 32u; d++) acc[d] *= corr;
-        for (uint j = 0u; j < 32u; j++) {
+        [[unroll]] for (uint d = 0u; d < 32u; d++) acc[d] *= corr;
+        [[unroll]] for (uint j = 0u; j < 32u; j++) {
             float pj = sj[j] <= -1.0e29 ? 0.0 : exp(sj[j] - mx);
             l += pj;
             uint off = j * 128u + lane * 32u;
-            for (uint d = 0u; d < 32u; d++) acc[d] += pj * vs[off + d];
+            [[unroll]] for (uint d = 0u; d < 32u; d++) acc[d] += pj * vs[off + d];
         }
         m = mx;
         barrier();
@@ -86,6 +87,6 @@ void main() {
     if (live) {
         float inv = l > 0.0 ? 1.0 / l : 0.0;
         uint ob = qi * p.os + h * 128u + lane * 32u;
-        for (uint d = 0u; d < 32u; d++) p.o.v[ob + d] = acc[d] * inv;
+        [[unroll]] for (uint d = 0u; d < 32u; d++) p.o.v[ob + d] = acc[d] * inv;
     }
 }

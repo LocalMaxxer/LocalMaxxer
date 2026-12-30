@@ -1,0 +1,50 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 x;
+    F32 s;
+    uint pix;
+    uint ch;
+    uint mode;
+    uint parts;
+} p;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint per = p.ch / 32u;
+    if (p.mode == 0u) {
+        uint part = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+        if (part >= p.parts) return;
+        uint a = part * 256u;
+        uint b = min(a + 256u, p.pix);
+        float sum = 0.0;
+        for (uint i = a; i < b; i++) {
+            for (uint c = 0u; c < per; c++) sum += p.x.v[i * p.ch + lane * per + c];
+        }
+        float mean = sum / float((b - a) * per);
+        float far = 0.0;
+        for (uint i = a; i < b; i++) {
+            for (uint c = 0u; c < per; c++) {
+                float d = p.x.v[i * p.ch + lane * per + c] - mean;
+                far += d * d;
+            }
+        }
+        p.s.v[(part * 32u + lane) * 2u] = mean;
+        p.s.v[(part * 32u + lane) * 2u + 1u] = far;
+        return;
+    }
+    float mean = 0.0;
+    for (uint k = 0u; k < p.parts; k++) mean += p.s.v[(k * 32u + lane) * 2u] * (float(min(256u, p.pix - k * 256u)) / float(p.pix));
+    float far = 0.0;
+    for (uint k = 0u; k < p.parts; k++) {
+        float d = p.s.v[(k * 32u + lane) * 2u] - mean;
+        far += (p.s.v[(k * 32u + lane) * 2u + 1u] / float(per) + float(min(256u, p.pix - k * 256u)) * d * d) / float(p.pix);
+    }
+    p.s.v[(p.parts * 32u + lane) * 2u] = mean;
+    p.s.v[(p.parts * 32u + lane) * 2u + 1u] = inversesqrt(far + 1.0e-6);
+}

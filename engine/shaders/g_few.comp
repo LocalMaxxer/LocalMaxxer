@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 64) in;
+
+#include "any.glsl"
+
+layout(constant_id = 1) const uint T = 4u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer X4 {
+    vec4 v[];
+};
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 sc;
+    U32 grid;
+    X4 x;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n;
+    uint x_stride;
+    uint y_stride;
+} p;
+
+const uint R = 8u;
+
+shared float part[64u * R * T];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint nb = p.cols >> 5;
+    uint wide = nb >= 64u ? 64u : nb >= 32u ? 32u : nb >= 16u ? 16u : 8u;
+    uint sets = 64u / wide;
+    uint set = lane / wide;
+    uint r0 = gl_WorkGroupID.x * R * sets;
+    float acc[R * T];
+    [[unroll]] for (uint i = 0u; i < R * T; i++) acc[i] = 0.0;
+    for (uint j = lane % wide; j < nb; j += wide) {
+        [[unroll]] for (uint q = 0u; q < 4u; q++) {
+            vec4 a[T];
+            vec4 b[T];
+            [[unroll]] for (uint t = 0u; t < T; t++) {
+                uint from = (min(t, p.n - 1u) * p.x_stride + j * 32u + q * 8u) >> 2;
+                a[t] = p.x.v[from];
+                b[t] = p.x.v[from + 1u];
+            }
+            [[unroll]] for (uint r = 0u; r < R; r++) {
+                float v[8];
+                any8(p.w, p.sc, p.grid, p.cols, min(r0 + set * R + r, p.rows - 1u), j * 32u, q, v);
+                vec4 c = vec4(v[0], v[1], v[2], v[3]);
+                vec4 d = vec4(v[4], v[5], v[6], v[7]);
+                [[unroll]] for (uint t = 0u; t < T; t++) acc[r * T + t] += dot(c, a[t]) + dot(d, b[t]);
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < R * T; i++) part[i * 64u + lane] = acc[i];
+    barrier();
+    for (uint k = lane; k < R * sets * T; k += 64u) {
+        uint t = k % T;
+        uint row = k / T;
+        if (t >= p.n || r0 + row >= p.rows) continue;
+        uint at = ((row % R) * T + t) * 64u + (row / R) * wide;
+        float s = 0.0;
+        for (uint i = 0u; i < wide; i++) s += part[at + i];
+        p.y.v[t * p.y_stride + r0 + row] = s;
+    }
+}

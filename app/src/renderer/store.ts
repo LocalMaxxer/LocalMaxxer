@@ -1,4 +1,4 @@
-const SECURE = new Set(['chats', 'jobs', 'lastFolder', 'tasksCleared']);
+const SECURE = new Set(['chats', 'jobs', 'cycles', 'lastFolder', 'tasksCleared']);
 let vault: Record<string, unknown> | null = null;
 let pin = false;
 let dirty = false;

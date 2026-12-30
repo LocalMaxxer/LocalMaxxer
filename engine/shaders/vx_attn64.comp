@@ -1,0 +1,84 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 q;
+    F32 k;
+    F32 v;
+    F32 o;
+    uint nq;
+    uint nk;
+    uint qs;
+    uint kvs;
+    uint os;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+    float scale;
+} p;
+
+shared float ks[32 * 64];
+shared float vs[32 * 64];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 3u;
+    uint qi = gl_WorkGroupID.x * 64u + (tid >> 2);
+    uint h = gl_WorkGroupID.y;
+    bool live = qi < p.nq;
+    float qv[16];
+    float acc[16];
+    uint qb = qi * p.qs + h * 64u + lane * 16u;
+    [[unroll]] for (uint d = 0u; d < 16u; d++) {
+        qv[d] = live ? p.q.v[qb + d] * p.scale : 0.0;
+        acc[d] = 0.0;
+    }
+    float m = -1.0e30;
+    float l = 0.0;
+    for (uint kb = 0u; kb < p.nk; kb += 32u) {
+        for (uint e = tid; e < 2048u; e += 256u) {
+            uint r = e >> 6;
+            uint d = e & 63u;
+            uint kk = kb + r;
+            bool ok = kk < p.nk;
+            uint src = kk * p.kvs + h * 64u + d;
+            ks[e] = ok ? p.k.v[src] : 0.0;
+            vs[e] = ok ? p.v.v[src] : 0.0;
+        }
+        barrier();
+        float sj[32];
+        float mx = m;
+        [[unroll]] for (uint j = 0u; j < 32u; j++) {
+            float part = 0.0;
+            uint off = j * 64u + lane * 16u;
+            [[unroll]] for (uint d = 0u; d < 16u; d++) part += qv[d] * ks[off + d];
+            part += subgroupShuffleXor(part, 1u);
+            part += subgroupShuffleXor(part, 2u);
+            bool ok = kb + j < p.nk;
+            sj[j] = ok ? part : -1.0e30;
+            mx = max(mx, sj[j]);
+        }
+        float corr = exp(m - mx);
+        l *= corr;
+        [[unroll]] for (uint d = 0u; d < 16u; d++) acc[d] *= corr;
+        [[unroll]] for (uint j = 0u; j < 32u; j++) {
+            float pj = sj[j] <= -1.0e29 ? 0.0 : exp(sj[j] - mx);
+            l += pj;
+            uint off = j * 64u + lane * 16u;
+            [[unroll]] for (uint d = 0u; d < 16u; d++) acc[d] += pj * vs[off + d];
+        }
+        m = mx;
+        barrier();
+    }
+    if (live) {
+        float inv = l > 0.0 ? 1.0 / l : 0.0;
+        uint ob = qi * p.os + h * 64u + lane * 16u;
+        [[unroll]] for (uint d = 0u; d < 16u; d++) p.o.v[ob + d] = acc[d] * inv;
+    }
+}

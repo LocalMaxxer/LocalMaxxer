@@ -109,6 +109,30 @@ fn block(ty: u32, b: &[u8], y: &mut [f32]) {
                 y[j] = d * (b[2 + j] as i8) as f32;
             }
         }
+        41 => {
+            let d = h(b, 0);
+            for j in 0..128 {
+                y[j] = if b[2 + j / 8] >> (j % 8) & 1 != 0 { d } else { -d };
+            }
+        }
+        42 | 142 => {
+            let d = h(b, 0);
+            for (j, v) in y.iter_mut().enumerate() {
+                *v = d * ((b[2 + j / 4] >> (2 * (j % 4)) & 3) as f32 - 1.0);
+            }
+        }
+        143 => {
+            let d = h(b, 26);
+            for (from, wide, first, many) in [(0, 16, 0, 5), (16, 8, 80, 5), (24, 2, 120, 4)] {
+                for m in 0..wide {
+                    let mut q = b[from + m];
+                    for n in 0..many {
+                        y[first + n * wide + m] = d * ((q as u32 * 3 >> 8) as f32 - 1.0);
+                        q = q.wrapping_mul(3);
+                    }
+                }
+            }
+        }
         39 => {
             let d = e8m0_half(b[0]);
             for j in 0..16 {
@@ -354,7 +378,7 @@ fn block(ty: u32, b: &[u8], y: &mut [f32]) {
 }
 
 pub fn supported(ty: u32) -> bool {
-    matches!(ty, 0 | 1 | 30 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 39)
+    matches!(ty, 0 | 1 | 30 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 39 | 41 | 42 | 142 | 143)
 }
 
 pub fn dequantize(ty: u32, src: &[u8], n: usize, out: &mut [f32]) -> Result<(), String> {

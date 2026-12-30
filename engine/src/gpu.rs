@@ -22,6 +22,7 @@ enum Mem {
 
 const ARENA_CHUNK: u64 = 1 << 30;
 const STAGING: u64 = 64 << 20;
+const PARTS: u32 = 64;
 const RELAYS: u32 = 256;
 const SHIPS: u32 = 64;
 pub const MANY: usize = 6;
@@ -52,19 +53,35 @@ pub struct Gpu {
     pub t_fence: f64,
     sync_all: bool,
     pub coherent_amd: bool,
+    firm: bool,
     pub dot8: bool,
     prof: Option<Prof>,
+    clock: Option<(vk::QueryPool, f64)>,
     pub mm_part: u64,
     pub mvi_q: u64,
     pub mvi_d: u64,
     pub mvi_s: u64,
     pub mvi_next: u64,
+    pub steps: u64,
+    pub shared: u32,
+    pub picks: HashMap<(&'static str, usize, usize), &'static str>,
+    pub slow8: HashMap<(usize, usize), bool>,
     tag: Option<&'static str>,
     wave: u32,
+    pin: u32,
+    pub strange: bool,
     porter: Option<Porter>,
     relay: Option<Relay>,
     share: Vec<u32>,
     _vkc: Vk,
+}
+
+pub struct Form {
+    pub name: &'static str,
+    pub spv: &'static [u8],
+    pub kind: u32,
+    pub form: u32,
+    pub with: Vec<(u32, u32)>,
 }
 
 struct Relay {
@@ -118,6 +135,29 @@ impl Push {
     }
 }
 
+const PLAIN: &[&str] = &["mv_q8", "mv_bf16", "mv_f32", "mv_q4k", "rmsnorm", "ew", "conv_silu", "l2norm_heads", "gdn_step", "gated_norm", "qk_rope", "attn_dec", "attn_comb", "mm", "mvn", "mvn4", "mvr_q8", "mvr_q8x", "mvr_q4k", "mvs_q8", "mvs_q4k", "mvb_q8", "mvb_bf", "mvb_f32", "mvb_q4k", "mred", "q8rows"];
+
+fn make_pipe(dev: &ash::Device, layout: vk::PipelineLayout, (wave, pin): (u32, u32), name: &str, spv: &[u8], with: &[(u32, u32)], full: bool) -> Result<vk::Pipeline, String> {
+    let at: Vec<vk::SpecializationMapEntry> = with.iter().enumerate().map(|(i, w)| vk::SpecializationMapEntry { constant_id: w.0, offset: i as u32 * 4, size: 4 }).collect();
+    let data: Vec<u8> = with.iter().flat_map(|w| w.1.to_le_bytes()).collect();
+    let info = vk::SpecializationInfo::default().map_entries(&at).data(&data);
+    let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    unsafe {
+        let sm = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).map_err(|e| e.to_string())?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+        let stage = if with.is_empty() { stage } else { stage.specialization_info(&info) };
+        let whole = full && wave > 0;
+        let across = words.windows(4).find(|w| w[0] & 0xFFFF == 16 && w[0] >> 16 >= 6 && w[2] == 17).map(|w| w[3]).unwrap_or(0);
+        let even = pin > 0 && across >= pin && across % pin == 0;
+        let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(if whole { wave } else { pin.max(1) });
+        let stage = if whole { stage.push_next(&mut size).flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS) } else if even { stage.push_next(&mut size).flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS) } else if pin > 0 { stage.push_next(&mut size) } else { stage };
+        let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        let res = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None);
+        dev.destroy_shader_module(sm, None);
+        Ok(res.map_err(|(_, e)| format!("pipeline {name}: {e}"))?[0])
+    }
+}
+
 fn find_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::MemoryPropertyFlags, avoid: vk::MemoryPropertyFlags) -> Option<u32> {
     let pick = |avoid: vk::MemoryPropertyFlags| {
         (0..mem.memory_type_count).find(|&i| {
@@ -130,10 +170,18 @@ fn find_type(mem: &vk::PhysicalDeviceMemoryProperties, bits: u32, want: vk::Memo
 
 impl Gpu {
     pub fn new(index: usize) -> Result<Gpu, String> {
-        Gpu::open(index, false)
+        Gpu::start(index, false, false, false)
     }
 
     pub fn open(index: usize, deep: bool) -> Result<Gpu, String> {
+        Gpu::start(index, deep, false, false)
+    }
+
+    pub fn plain(index: usize, port: bool) -> Result<Gpu, String> {
+        Gpu::start(index, false, port, true)
+    }
+
+    fn start(index: usize, deep: bool, port: bool, plain: bool) -> Result<Gpu, String> {
         let vkc = Vk::new()?;
         let pd = *vkc.devices().get(index).ok_or("no such GPU")?;
         let inst = &vkc.instance;
@@ -150,7 +198,7 @@ impl Gpu {
             .iter()
             .position(|f| f.queue_flags.contains(vk::QueueFlags::TRANSFER) && !f.queue_flags.intersects(vk::QueueFlags::COMPUTE | vk::QueueFlags::GRAPHICS))
             .map(|i| i as u32)
-            .filter(|_| deep);
+            .filter(|_| deep || port);
         let qci: Vec<vk::DeviceQueueCreateInfo> = std::iter::once(qfam).chain(tfam).map(|f| vk::DeviceQueueCreateInfo::default().queue_family_index(f).queue_priorities(&prio)).collect();
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
@@ -159,6 +207,25 @@ impl Gpu {
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().map(|c| c == n).unwrap_or(false));
         let coherent_amd = has_ext(vk::AMD_DEVICE_COHERENT_MEMORY_NAME);
         let mut fcoh = vk::PhysicalDeviceCoherentMemoryFeaturesAMD::default().device_coherent_memory(true);
+        let (firm, loan) = if std::env::var("LMX_LOAN").is_err() {
+            (false, false)
+        } else {
+            let mut a = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+            let mut b = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default();
+            let (ha, hb) = (has_ext(vk::EXT_MEMORY_PRIORITY_NAME), has_ext(vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME));
+            let mut q = vk::PhysicalDeviceFeatures2::default();
+            if ha {
+                q = q.push_next(&mut a);
+            }
+            if hb {
+                q = q.push_next(&mut b);
+            }
+            unsafe { inst.get_physical_device_features2(pd, &mut q) };
+            let _ = q;
+            (ha && a.memory_priority == vk::TRUE, ha && hb && a.memory_priority == vk::TRUE && b.pageable_device_local_memory == vk::TRUE)
+        };
+        let mut ffirm = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
+        let mut floan = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default().pageable_device_local_memory(true);
         let (dot8, sizes, loose) = {
             let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -167,7 +234,7 @@ impl Gpu {
             let _ = qf;
             let new = props.api_version >= vk::make_api_version(0, 1, 3, 0);
             (
-                new && q13.shader_integer_dot_product == vk::TRUE && !cfg!(target_os = "macos") && std::env::var("LMX_NODOT8").is_err(),
+                new && q13.shader_integer_dot_product == vk::TRUE && (deep || !cfg!(target_os = "macos")) && std::env::var("LMX_NODOT8").is_err(),
                 new && q13.subgroup_size_control == vk::TRUE && q13.compute_full_subgroups == vk::TRUE,
                 q12.subgroup_broadcast_dynamic_id == vk::TRUE,
             )
@@ -175,30 +242,47 @@ impl Gpu {
         if deep && !dot8 {
             return Err("DeepSeek needs a newer graphics driver with Vulkan 1.3. Update the driver of your graphics card, then try again.".into());
         }
-        let wave = if deep && sizes && loose {
+        let strange = crate::hw::gpu::strange(props.vendor_id);
+        let (least, widest) = if sizes {
             let mut q = vk::PhysicalDeviceVulkan13Properties::default();
             let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut q);
             unsafe { inst.get_physical_device_properties2(pd, &mut p2) };
             let _ = p2;
-            let fits = q.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) && q.min_subgroup_size <= 64 && q.max_subgroup_size >= 32;
-            if fits { q.max_subgroup_size.min(64).max(q.min_subgroup_size) } else { 0 }
+            if q.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE) { (q.min_subgroup_size, q.max_subgroup_size) } else { (0, 0) }
         } else {
-            0
+            (0, 0)
         };
+        let wave = if deep && loose && least > 0 && least <= 64 && widest >= 32 { widest.min(64).max(least) } else { 0 };
+        let pin = match std::env::var("LMX_PIN").ok().and_then(|v| v.parse::<u32>().ok()) {
+            Some(v) => v,
+            None if !cfg!(target_os = "macos") && least > 0 && least < 32 && widest >= 32 => 32,
+            None => 0,
+        };
+        if strange && pin == 0 && !cfg!(target_os = "macos") && std::env::var("LMX_STRANGE").is_err() {
+            return Err("The driver of this graphics card is too old for LocalMaxxer. Update it, then try again.".into());
+        }
         f12 = f12.subgroup_broadcast_dynamic_id(wave > 0);
         let relays = cfg!(target_os = "macos") && !deep;
         if relays {
             f12 = f12.timeline_semaphore(true);
         }
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(true).subgroup_size_control(wave > 0).compute_full_subgroups(wave > 0);
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().shader_integer_dot_product(dot8).subgroup_size_control(wave > 0 || pin > 0).compute_full_subgroups(wave > 0 || pin > 0);
         let mut f2 = vk::PhysicalDeviceFeatures2::default().features(core).push_next(&mut f11).push_next(&mut f12);
-        if dot8 {
+        if dot8 || pin > 0 {
             f2 = f2.push_next(&mut f13);
         }
         if coherent_amd {
             f2 = f2.push_next(&mut fcoh);
         }
         let mut ext_names = Vec::new();
+        if firm {
+            f2 = f2.push_next(&mut ffirm);
+            ext_names.push(vk::EXT_MEMORY_PRIORITY_NAME.as_ptr());
+        }
+        if loan {
+            f2 = f2.push_next(&mut floan);
+            ext_names.push(vk::EXT_PAGEABLE_DEVICE_LOCAL_MEMORY_NAME.as_ptr());
+        }
         if coherent_amd {
             ext_names.push(vk::AMD_DEVICE_COHERENT_MEMORY_NAME.as_ptr());
         }
@@ -243,15 +327,19 @@ impl Gpu {
         let share = std::iter::once(qfam).chain(tfam).collect();
         let range = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 128 }];
         let layout = unsafe { dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&range), None) }.map_err(|e| e.to_string())?;
-        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, dot8, prof: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, tag: None, wave, porter, relay, share, _vkc: vkc };
+        let mut g = Gpu { dev, queue, pool, cmd, fence, alt, slot: 0, mem, layout, pipes: HashMap::new(), forms: HashMap::new(), staging: None, owned: Vec::new(), arena: Vec::new(), name, vram_used: 0, chunk: ARENA_CHUNK, held: None, recording: false, pending: false, stage_used: 0, t_submit: 0.0, t_fence: 0.0, sync_all: std::env::var("LMX_SYNC").is_ok(), coherent_amd, firm, dot8, prof: None, clock: None, mm_part: 0, mvi_q: 0, mvi_d: 0, mvi_s: 0, mvi_next: 0, steps: 0, picks: HashMap::new(), slow8: HashMap::new(), shared: props.limits.max_compute_shared_memory_size, tag: None, wave, pin, strange, porter, relay, share, _vkc: vkc };
         g.staging = Some(g.alloc_raw(STAGING, Mem::Upload)?);
         g.mm_part = g.buffer(MM_PART)?.0;
+        if fams[qfam as usize].timestamp_valid_bits > 0 && !cfg!(target_os = "macos") {
+            let pool = unsafe { g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(PARTS + 1), None) }.map_err(|e| e.to_string())?;
+            g.clock = Some((pool, props.limits.timestamp_period as f64));
+        }
         if std::env::var("LMX_PROF").is_ok() && fams[qfam as usize].timestamp_valid_bits > 0 {
             let cap = 65536u32;
             let pool = unsafe { g.dev.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(cap), None) }.map_err(|e| e.to_string())?;
             g.prof = Some(Prof { pool, cap, period_ns: props.limits.timestamp_period as f64, names: Vec::new(), totals: HashMap::new() });
         }
-        for (n, spv) in [
+        let mut base: Vec<(&'static str, &'static [u8])> = vec![
             ("mv_q8", MV_Q8),
             ("mv_bf16", MV_BF16),
             ("mv_f32", MV_F32),
@@ -275,6 +363,10 @@ impl Gpu {
             ("moe1_gu", MOE1_GU),
             ("moe1_down", MOE1_DOWN),
             ("moe1_gux", MOE1_GUX),
+            ("moe1_gux2", MOE1_GUX2),
+            ("moe1_gu2", MOE1_GU2),
+            ("moen_gu2", MOEN_GU2),
+            ("moe_gu2", MOE_GU2),
             ("moe1_dnx", MOE1_DNX),
             ("attn_dec", ATTN_DEC),
             ("attn_comb", ATTN_COMB),
@@ -329,19 +421,14 @@ impl Gpu {
             ("hc_late", HC_LATE),
             ("moe_fin", MOE_FIN),
             ("q8rows", Q8ROWS),
-        ] {
-            if cfg!(target_os = "macos") && matches!(n, "t_attf" | "t_attbq") {
-                continue;
-            }
-            g.add_pipeline(n, spv)?;
-        }
-        if g.dot8 && g.add_pipeline("moe_q8", MOE_Q8).is_err() {
+        ];
+        base.retain(|x| !(cfg!(target_os = "macos") && matches!(x.0, "t_attf" | "t_attbq")) && !(plain && !PLAIN.contains(&x.0)));
+        g.add_pipelines(&base)?;
+        if g.dot8 && !plain && g.add_pipeline("moe_q8", MOE_Q8).is_err() {
             g.dot8 = false;
         }
-        if g.dot8 && std::env::var("LMX_NOMVI").is_err() {
-            for (n, spv) in [("mvi_l8", MVI_L8), ("mvi_l16", MVI_L16), ("mvi_l32", MVI_L32), ("mvi_l64", MVI_L64), ("mvi_l128", MVI_L128), ("mvi_l256", MVI_L256)] {
-                g.add_pipeline(n, spv)?;
-            }
+        if g.dot8 && !plain && std::env::var("LMX_NOMVI").is_err() {
+            g.add_pipelines(&[("mvi_l8", MVI_L8), ("mvi_l16", MVI_L16), ("mvi_l32", MVI_L32), ("mvi_l64", MVI_L64), ("mvi_l128", MVI_L128), ("mvi_l256", MVI_L256)])?;
             g.mvi_q = g.buffer(MVI_RING * MVI_SLOT)?.0;
             g.mvi_d = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
             g.mvi_s = g.buffer(MVI_RING * 8 * 256 * 4)?.0;
@@ -352,28 +439,49 @@ impl Gpu {
         Ok(g)
     }
 
+    pub fn add_pipelines(&mut self, list: &[(&'static str, &'static [u8])]) -> Result<(), String> {
+        let made = self.make_all(&list.iter().map(|x| (x.0, x.1, Vec::new())).collect::<Vec<_>>());
+        for (x, p) in list.iter().zip(made) {
+            self.pipes.insert(x.0, p?);
+        }
+        Ok(())
+    }
+
+    fn make_all(&self, list: &[(&'static str, &'static [u8], Vec<(u32, u32)>)]) -> Vec<Result<vk::Pipeline, String>> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let made: Vec<std::sync::Mutex<Option<Result<vk::Pipeline, String>>>> = list.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let many = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(list.len());
+        let (dev, layout, wave) = (&self.dev, self.layout, (self.wave, self.pin));
+        std::thread::scope(|s| {
+            for _ in 0..many {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((name, spv, with)) = list.get(i) else { break };
+                    *made[i].lock().unwrap() = Some(make_pipe(dev, layout, wave, name, spv, with, false));
+                });
+            }
+        });
+        made.into_iter().map(|m| m.into_inner().unwrap().unwrap_or(Err("a pipeline is missing".into()))).collect()
+    }
+
     pub fn add_pipeline(&mut self, name: &'static str, spv: &[u8]) -> Result<(), String> {
         let p = self.pipeline(name, spv, &[], false)?;
         self.pipes.insert(name, p);
         Ok(())
     }
 
-    fn pipeline(&self, name: &str, spv: &[u8], with: &[(u32, u32)], full: bool) -> Result<vk::Pipeline, String> {
-        let at: Vec<vk::SpecializationMapEntry> = with.iter().enumerate().map(|(i, w)| vk::SpecializationMapEntry { constant_id: w.0, offset: i as u32 * 4, size: 4 }).collect();
-        let data: Vec<u8> = with.iter().flat_map(|w| w.1.to_le_bytes()).collect();
-        let info = vk::SpecializationInfo::default().map_entries(&at).data(&data);
-        let words: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        unsafe {
-            let sm = self.dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None).map_err(|e| e.to_string())?;
-            let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
-            let stage = if with.is_empty() { stage } else { stage.specialization_info(&info) };
-            let mut size = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(self.wave.max(1));
-            let stage = if full && self.wave > 0 { stage.push_next(&mut size).flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS) } else { stage };
-            let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(self.layout)];
-            let res = self.dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None);
-            self.dev.destroy_shader_module(sm, None);
-            Ok(res.map_err(|(_, e)| format!("pipeline {name}: {e}"))?[0])
+    pub fn add_forms(&mut self, list: &[Form]) -> Result<(), String> {
+        let list: Vec<&Form> = list.iter().filter(|f| !self.forms.contains_key(&(f.name, f.kind, f.form))).collect();
+        let made = self.make_all(&list.iter().map(|f| (f.name, f.spv, f.with.clone())).collect::<Vec<_>>());
+        let keys: Vec<_> = list.iter().map(|f| (f.name, f.kind, f.form)).collect();
+        for (k, p) in keys.into_iter().zip(made) {
+            self.forms.insert(k, p?);
         }
+        Ok(())
+    }
+
+    fn pipeline(&self, name: &str, spv: &[u8], with: &[(u32, u32)], full: bool) -> Result<vk::Pipeline, String> {
+        make_pipe(&self.dev, self.layout, (self.wave, self.pin), name, spv, with, full)
     }
 
     fn alloc_raw(&mut self, size: u64, kind: Mem) -> Result<Buf, String> {
@@ -388,7 +496,8 @@ impl Gpu {
             let ti = match kind {
                 Mem::Device => find_type(&self.mem, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE),
                 Mem::Upload => find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL),
-                Mem::Post if !self.coherent_amd && self.has_type(req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED) => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                Mem::Mailbox if std::env::var("LMX_MAIL").is_ok_and(|v| v == "slow") => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_CACHED),
+                Mem::Mailbox | Mem::Post if !self.coherent_amd && self.has_type(req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED) => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL),
                 Mem::Mailbox | Mem::Post => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                     .filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED))
                     .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL).filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)))
@@ -399,17 +508,28 @@ impl Gpu {
             }
             .ok_or("no memory type")?;
             let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            let mut rank = vk::MemoryPriorityAllocateInfoEXT::default().priority(1.0);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ti).push_next(&mut flags);
+            let ai = if self.firm && !host { ai.push_next(&mut rank) } else { ai };
             let mem = match self.dev.allocate_memory(&ai, None) {
                 Ok(m) => m,
                 Err(e) => {
                     self.dev.destroy_buffer(buf, None);
-                    return Err(format!("allocate {} MB: {e}", size >> 20));
+                    return Err(format!("allocate {} MB{}: {e}", size >> 20, if host { " in RAM" } else { " on the graphics card" }));
                 }
             };
             self.dev.bind_buffer_memory(buf, mem, 0).map_err(|e| e.to_string())?;
             let addr = self.dev.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(buf));
             let ptr = if host { self.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()).map_err(|e| e.to_string())? as *mut u8 } else { std::ptr::null_mut() };
+            if kind == Mem::Mailbox {
+                let n = (size as usize / 4).min(16384);
+                let p = ptr as *mut u32;
+                (0..n).for_each(|i| p.add(i).write_volatile(0));
+                let t = std::time::Instant::now();
+                let sum = (0..n).fold(0u32, |s, i| s.wrapping_add(p.add(i).read_volatile()));
+                let per = t.elapsed().as_secs_f64() * 1e9 / n as f64;
+                crate::ipc::log("info", format!("exchange memory: type {ti}, flags {:#x}, the processor reads a value in {per:.1} ns{}", self.mem.memory_types[ti as usize].property_flags.as_raw(), if sum == 1 { "." } else { "" }));
+            }
             if !host {
                 self.vram_used += req.size;
             }
@@ -467,6 +587,20 @@ impl Gpu {
         Ok(())
     }
 
+    pub fn shared_room(&self) -> u64 {
+        self.mem.memory_heaps[..self.mem.memory_heap_count as usize].iter().filter(|h| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).map(|h| h.size).max().unwrap_or(self.size() / 2)
+    }
+
+    pub fn let_go(&mut self, buf: vk::Buffer) {
+        if let Some(b) = self.owned.iter_mut().find(|b| b.buf == buf) {
+            unsafe {
+                self.dev.destroy_buffer(b.buf, None);
+                self.dev.free_memory(b.mem, None);
+            }
+            (b.buf, b.mem) = (vk::Buffer::null(), vk::DeviceMemory::null());
+        }
+    }
+
     pub fn ports(&self) -> bool {
         self.porter.is_some()
     }
@@ -475,7 +609,7 @@ impl Gpu {
         self.owned.iter().filter(|b| b.addr <= addr).max_by_key(|b| b.addr).map(|b| (b.buf, addr - b.addr))
     }
 
-    pub fn ship(&mut self, list: &[(vk::Buffer, u64, vk::Buffer, u64, u64)], flag: (vk::Buffer, u64, u32)) -> Result<bool, String> {
+    pub fn ship(&mut self, first: &[(vk::Buffer, u64, vk::Buffer, u64, u64)], list: &[(vk::Buffer, u64, vk::Buffer, u64, u64)], flag: (vk::Buffer, u64, u32)) -> Result<bool, String> {
         let Some(p) = &mut self.porter else { return Ok(false) };
         let i = p.turn % p.ships.len();
         let (cmd, fence, busy) = p.ships[i];
@@ -488,11 +622,16 @@ impl Gpu {
                 p.ships[i].2 = false;
             }
             self.dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(|e| e.to_string())?;
-            for c in list {
-                self.dev.cmd_copy_buffer(cmd, c.0, c.2, &[vk::BufferCopy { src_offset: c.1, dst_offset: c.3, size: c.4 }]);
+            for (i, round) in [first, list].into_iter().enumerate() {
+                if round.is_empty() {
+                    continue;
+                }
+                for c in round {
+                    self.dev.cmd_copy_buffer(cmd, c.0, c.2, &[vk::BufferCopy { src_offset: c.1, dst_offset: c.3, size: c.4 }]);
+                }
+                let b = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(if i == 0 { vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::HOST_READ } else { vk::AccessFlags::TRANSFER_WRITE })];
+                self.dev.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, if i == 0 { vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST } else { vk::PipelineStageFlags::TRANSFER }, vk::DependencyFlags::empty(), &b, &[], &[]);
             }
-            let b = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
-            self.dev.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &b, &[], &[]);
             self.dev.cmd_update_buffer(cmd, flag.0, flag.1, &flag.2.to_le_bytes());
             self.dev.end_command_buffer(cmd).map_err(|e| e.to_string())?;
             let cbs = [cmd];
@@ -516,6 +655,53 @@ impl Gpu {
                 self.dev.free_memory(b.mem, None);
             }
         }
+    }
+
+    pub fn pace(&mut self) -> Vec<(vk::Buffer, u64, f64)> {
+        let Some((pool, ns)) = self.clock else { return Vec::new() };
+        let list: Vec<(vk::Buffer, u64)> = self.arena.iter().filter(|a| a.2 >= 4 * MM_PART).map(|a| (self.owned[a.0 as usize].buf, a.2)).filter(|b| b.0 != vk::Buffer::null()).take(PARTS as usize).collect();
+        let Some((to, at)) = self.whose(self.mm_part) else { return Vec::new() };
+        if list.is_empty() || self.recording || self.wait_all().is_err() {
+            return Vec::new();
+        }
+        let mut ts = vec![0u64; list.len() + 1];
+        for _ in 0..2 {
+            self.begin();
+            unsafe {
+                self.dev.cmd_reset_query_pool(self.cmd, pool, 0, PARTS + 1);
+                self.dev.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 0);
+            }
+            for (i, (from, size)) in list.iter().enumerate() {
+                unsafe { self.dev.cmd_copy_buffer(self.cmd, *from, to, &[vk::BufferCopy { src_offset: (size / 2) & !255, dst_offset: at, size: MM_PART }]) };
+                self.barrier();
+                unsafe { self.dev.cmd_write_timestamp(self.cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, i as u32 + 1) };
+            }
+            if self.submit_wait().is_err() || unsafe { self.dev.get_query_pool_results(pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.is_err() {
+                return Vec::new();
+            }
+        }
+        list.iter().enumerate().map(|(i, b)| (b.0, b.1, MM_PART as f64 / (ts[i + 1].saturating_sub(ts[i]).max(1) as f64 * ns))).collect()
+    }
+
+    pub fn astray(&mut self) -> (Vec<vk::Buffer>, u64) {
+        let p = self.pace();
+        let best = p.iter().map(|x| x.2).fold(0.0, f64::max);
+        let slow: Vec<&(vk::Buffer, u64, f64)> = p.iter().filter(|x| x.2 * 3.0 < best).collect();
+        if !slow.is_empty() || std::env::var("LMX_PACE").is_ok() {
+            crate::ipc::log("info", format!("graphics memory: {} of {} parts lie outside the card ({} GB/s)", slow.len(), p.len(), p.iter().map(|x| format!("{:.0}", x.2)).collect::<Vec<_>>().join(" ")));
+        }
+        (slow.iter().map(|x| x.0).collect(), slow.iter().map(|x| x.1).sum())
+    }
+
+    pub fn drop_part(&mut self, buf: vk::Buffer) {
+        let size = self.arena.iter().find(|a| self.owned[a.0 as usize].buf == buf).map(|a| a.2).unwrap_or(0);
+        self.arena.retain(|a| self.owned[a.0 as usize].buf != buf);
+        self.let_go(buf);
+        self.vram_used = self.vram_used.saturating_sub(size);
+    }
+
+    pub fn parts(&self) -> Vec<(vk::Buffer, u64)> {
+        self.arena.iter().map(|a| (self.owned[a.0 as usize].buf, a.1)).collect()
     }
 
     pub fn slack(&self) -> u64 {
@@ -543,6 +729,7 @@ impl Gpu {
 
     pub fn copy(&mut self, src: vk::Buffer, src_off: u64, dst: vk::Buffer, dst_off: u64, size: u64) {
         self.begin();
+        self.steps += 1;
         unsafe {
             self.dev.cmd_copy_buffer(self.cmd, src, dst, &[vk::BufferCopy { src_offset: src_off, dst_offset: dst_off, size }]);
         }
@@ -551,6 +738,7 @@ impl Gpu {
 
     pub fn update_u32(&mut self, dst: vk::Buffer, off: u64, data: &[u32]) {
         self.begin();
+        self.steps += 1;
         let bytes: &[u8] = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 4) };
         for (i, chunk) in bytes.chunks(65536).enumerate() {
             unsafe { self.dev.cmd_update_buffer(self.cmd, dst, off + (i * 65536) as u64, chunk) };
@@ -568,6 +756,18 @@ impl Gpu {
         self.begin();
         unsafe {
             self.dev.cmd_fill_buffer(self.cmd, dst, 0, size, 0);
+        }
+    }
+
+    pub fn arena_keep(&mut self, size: u64) -> Result<(), String> {
+        self.held = Some(self.alloc_raw(size, Mem::Device)?);
+        Ok(())
+    }
+
+    pub fn arena_give(&mut self, size: u64) {
+        if let Some(b) = self.held.take() {
+            self.owned.push(b);
+            self.arena.insert(0, ((self.owned.len() - 1) as u64, 0, size));
         }
     }
 
@@ -636,6 +836,17 @@ impl Gpu {
         let mut out = vec![0f32; n];
         unsafe { std::ptr::copy_nonoverlapping(sptr as *const f32, out.as_mut_ptr(), n) };
         Ok(out)
+    }
+
+    pub fn clear(&self) -> bool {
+        self.recording || !self.pending || unsafe { self.dev.get_fence_status(self.fence) }.unwrap_or(true)
+    }
+
+    pub fn pass_on(&mut self) -> Result<(), String> {
+        if self.timing() {
+            return self.submit_wait();
+        }
+        self.submit_flip().map(|_| ())
     }
 
     pub fn begin(&mut self) {
@@ -738,6 +949,7 @@ impl Gpu {
     }
 
     fn run(&mut self, name: &'static str, p: vk::Pipeline, push: &Push, gx: u32, gy: u32) {
+        self.steps += 1;
         unsafe {
             self.dev.cmd_bind_pipeline(self.cmd, vk::PipelineBindPoint::COMPUTE, p);
             self.dev.cmd_push_constants(self.cmd, self.layout, vk::ShaderStageFlags::COMPUTE, 0, push.bytes());
@@ -844,6 +1056,58 @@ impl Gpu {
         Ok(())
     }
 
+    pub fn stage_half(&mut self, side: usize, list: &[(vk::Buffer, u64, Vec<&[u8]>)]) -> Result<(), String> {
+        const PIECE: usize = 256 << 10;
+        self.begin();
+        let (sbuf, sptr) = {
+            let s = self.staging.as_ref().unwrap();
+            (s.buf, s.ptr as usize)
+        };
+        let room = STAGING as usize / 2;
+        let mut at = side * room;
+        let mut jobs: Vec<(usize, &[u8])> = Vec::new();
+        let mut sends: Vec<(vk::Buffer, vk::BufferCopy)> = Vec::new();
+        for (dst, off, parts) in list {
+            let total: usize = parts.iter().map(|p| p.len()).sum();
+            if at + total > (side + 1) * room {
+                return Err("too many experts for one trip".into());
+            }
+            sends.push((*dst, vk::BufferCopy { src_offset: at as u64, dst_offset: *off, size: total as u64 }));
+            let mut o = at;
+            for p in parts {
+                for ch in p.chunks(PIECE) {
+                    jobs.push((o, ch));
+                    o += ch.len();
+                }
+            }
+            at = (at + total + 15) & !15;
+        }
+        crate::pool::get().run(jobs.len(), |k| {
+            let (o, ch) = jobs[k];
+            unsafe { std::ptr::copy_nonoverlapping(ch.as_ptr(), (sptr + o) as *mut u8, ch.len()) };
+        });
+        for (dst, c) in &sends {
+            unsafe { self.dev.cmd_copy_buffer(self.cmd, sbuf, *dst, &[*c]) };
+        }
+        self.stamp("stage");
+        Ok(())
+    }
+
+    pub fn half_stage() -> usize {
+        STAGING as usize / 2
+    }
+
+    pub fn calm(&mut self) -> Result<(), String> {
+        self.submit_flip()?;
+        self.wait_slot(self.slot)?;
+        self.wait_slot(self.slot ^ 1)
+    }
+
+    pub fn zero(&mut self, dst: vk::Buffer, off: u64, size: u64) {
+        self.begin();
+        unsafe { self.dev.cmd_fill_buffer(self.cmd, dst, off, size, 0) };
+    }
+
     pub fn flush_stage(&mut self) -> Result<(), String> {
         if self.stage_used > 0 {
             self.submit_wait()?;
@@ -854,6 +1118,11 @@ impl Gpu {
 
     pub fn barrier(&mut self) {
         self.begin();
+        if self.sync_all {
+            let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ)];
+            unsafe { self.dev.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+            return;
+        }
         let mb = [vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ)];
@@ -867,6 +1136,17 @@ impl Gpu {
                 &[],
                 &[],
             );
+        }
+    }
+
+    pub fn tell(&mut self, buf: vk::Buffer, off: u64, v: u32) {
+        self.begin();
+        let all = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ | vk::AccessFlags::TRANSFER_WRITE)];
+        let own = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::HOST_READ)];
+        unsafe {
+            self.dev.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &all, &[], &[]);
+            self.dev.cmd_update_buffer(self.cmd, buf, off, &v.to_le_bytes());
+            self.dev.cmd_pipeline_barrier(self.cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::HOST, vk::DependencyFlags::empty(), &own, &[], &[]);
         }
     }
 
@@ -1016,6 +1296,7 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        self.unhold();
         self.reply_all();
         unsafe {
             self.dev.device_wait_idle().ok();
@@ -1029,6 +1310,9 @@ impl Drop for Gpu {
             self.dev.destroy_pipeline_layout(self.layout, None);
             if let Some(p) = self.prof.take() {
                 self.dev.destroy_query_pool(p.pool, None);
+            }
+            if let Some(c) = self.clock.take() {
+                self.dev.destroy_query_pool(c.0, None);
             }
             for b in self.owned.drain(..).chain(self.staging.take()) {
                 self.dev.destroy_buffer(b.buf, None);
@@ -1091,6 +1375,27 @@ pub fn upload_weight(g: &mut Gpu, ty: u32, rows: usize, cols: usize, row_bytes: 
     }
 }
 
+pub fn upload_weight_q4(g: &mut Gpu, t: u32, rows: usize, cols: usize, row_bytes: usize, data: &[u8]) -> Result<GpuWeight, String> {
+    let row = cols / 256 * 144;
+    let mut out = vec![0u8; rows * row];
+    let to = RawOut(out.as_mut_ptr());
+    let per = 512usize;
+    crate::pool::get().run(rows.div_ceil(per), |task| {
+        let mut f = vec![0f32; cols];
+        let mut o = vec![0u8; row];
+        for r in task * per..((task + 1) * per).min(rows) {
+            if crate::quant::dequantize(t, &data[r * row_bytes..(r + 1) * row_bytes], cols, &mut f).is_err() {
+                continue;
+            }
+            f.chunks_exact(256).zip(o.chunks_exact_mut(144)).for_each(|(x, o)| crate::general::small::mixed(x, o));
+            o.iter().enumerate().for_each(|(i, b)| to.put(r * row + i, *b));
+        }
+    });
+    let (a, b, off) = g.arena_alloc(out.len() as u64)?;
+    g.upload(b, off, &out)?;
+    Ok(GpuWeight { kind: "mv_q4k", qs: a, sc: 0, rows, cols })
+}
+
 pub fn upload_weight_q8(g: &mut Gpu, t: u32, rows: usize, cols: usize, row_bytes: usize, data: &[u8]) -> Result<GpuWeight, String> {
     {
         {
@@ -1145,6 +1450,13 @@ pub fn mv(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, first_row: usize, rows: us
     let push = Push::new().addr(w.qs).addr(w.sc).addr(x).addr(y).u32(w.cols as u32).u32(first_row as u32).u32(accumulate as u32).f32(alpha);
     if !q || *OLD.get_or_init(|| std::env::var("LMX_OLDMV").is_ok()) {
         g.dispatch(w.kind, &push, rows as u32);
+    } else if let Some(pipe) = g.picks.get(&(w.kind, w.rows, w.cols)).copied() {
+        let per = match pipe {
+            "mv_q8" | "mv_q4k" => 1,
+            "mvr_q8x" => 64,
+            _ => 8,
+        };
+        g.dispatch(pipe, &push.u32(rows as u32), rows.div_ceil(per) as u32);
     } else if w.cols <= 512 {
         g.dispatch(if w.kind == "mv_q8" { "mvs_q8" } else { "mvs_q4k" }, &push.u32(rows as u32), rows.div_ceil(8) as u32);
     } else if rows >= 2048 && w.kind == "mv_q8" && w.cols <= 4096 && w.cols % 32 == 0 && w.qs % 16 == 0 && MVX.load(std::sync::atomic::Ordering::Relaxed) {
@@ -1154,6 +1466,95 @@ pub fn mv(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, first_row: usize, rows: us
     } else {
         g.dispatch(w.kind, &push, rows as u32);
     }
+}
+
+fn usual(w: &GpuWeight) -> &'static str {
+    let q8 = w.kind == "mv_q8";
+    if w.cols <= 512 {
+        if q8 { "mvs_q8" } else { "mvs_q4k" }
+    } else if w.rows >= 2048 && q8 && w.cols <= 4096 && w.cols % 32 == 0 && w.qs % 16 == 0 && MVX.load(std::sync::atomic::Ordering::Relaxed) {
+        "mvr_q8x"
+    } else if w.rows >= 2048 {
+        if q8 { "mvr_q8" } else { "mvr_q4k" }
+    } else {
+        w.kind
+    }
+}
+
+pub fn learn(g: &mut Gpu, list: &[GpuWeight]) -> Result<String, String> {
+    let mut sizes: Vec<GpuWeight> = Vec::new();
+    for w in list {
+        if matches!(w.kind, "mv_q8" | "mv_q4k") && w.cols % 32 == 0 && !sizes.iter().any(|s| (s.kind, s.rows, s.cols) == (w.kind, w.rows, w.cols)) {
+            sizes.push(*w);
+        }
+    }
+    let wide = sizes.iter().map(|s| s.rows.max(s.cols)).max().unwrap_or(0);
+    if wide == 0 {
+        return Ok(String::new());
+    }
+    let (x, xb) = g.buffer((8 * wide * 4) as u64)?;
+    let (y, yb) = g.buffer((8 * wide * 4) as u64)?;
+    g.fill_u32(xb, (8 * wide * 4) as u64, 0.03f32.to_bits());
+    g.submit_wait()?;
+    let mut told = Vec::new();
+    let (mut bytes, mut secs) = (0f64, 0f64);
+    for w in &sizes {
+        let now = usual(w);
+        let mut can: Vec<&'static str> = if w.kind == "mv_q8" { vec!["mv_q8", "mvs_q8", "mvr_q8"] } else { vec!["mv_q4k", "mvs_q4k", "mvr_q4k"] };
+        if w.kind == "mv_q8" && w.cols <= 4096 && w.qs % 16 == 0 {
+            can.push("mvr_q8x");
+        }
+        let size = (w.rows * w.cols) as f64 * if w.kind == "mv_q8" { 1.125 } else { 0.5625 };
+        let reps = ((4e6 / size) as usize).clamp(2, 24);
+        let mut best = vec![f64::MAX; can.len()];
+        for trial in 0..3 {
+            for (i, pipe) in can.iter().enumerate() {
+                g.picks.insert((w.kind, w.rows, w.cols), pipe);
+                let t = std::time::Instant::now();
+                for _ in 0..reps {
+                    mv(g, w, x, y, 0, w.rows, false, 1.0);
+                    g.barrier();
+                }
+                g.submit_wait()?;
+                if trial > 0 {
+                    best[i] = best[i].min(t.elapsed().as_secs_f64() / reps as f64);
+                }
+            }
+        }
+        let was = can.iter().position(|c| *c == now).unwrap_or(0);
+        let top = (0..can.len()).min_by(|a, b| best[*a].total_cmp(&best[*b])).unwrap_or(was);
+        let pick = if best[top] < 0.93 * best[was] { top } else { was };
+        g.picks.insert((w.kind, w.rows, w.cols), can[pick]);
+        (bytes, secs) = (bytes + size, secs + best[pick]);
+        if pick != was {
+            told.push(format!("{}x{} {} instead of {} ({:.0} instead of {:.0} us)", w.rows, w.cols, can[pick], now, best[pick] * 1e6, best[was] * 1e6));
+        }
+        if w.kind == "mv_q8" && g.mvi_q != 0 && matches!(w.cols, 256 | 512 | 1024 | 2048 | 4096 | 8192) {
+            let mut both = [f64::MAX; 2];
+            for trial in 0..3 {
+                for (i, slow) in [false, true].into_iter().enumerate() {
+                    g.slow8.insert((w.rows, w.cols), slow);
+                    let t = std::time::Instant::now();
+                    for _ in 0..reps.min(8) {
+                        mm(g, w, x, y, 6, w.cols);
+                        g.barrier();
+                    }
+                    g.submit_wait()?;
+                    if trial > 0 {
+                        both[i] = both[i].min(t.elapsed().as_secs_f64() / reps.min(8) as f64);
+                    }
+                }
+            }
+            let slow = both[1] < 0.93 * both[0];
+            g.slow8.insert((w.rows, w.cols), slow);
+            if slow {
+                told.push(format!("{}x{} for several words without whole numbers ({:.0} instead of {:.0} us)", w.rows, w.cols, both[1] * 1e6, both[0] * 1e6));
+            }
+        }
+    }
+    g.let_go(xb);
+    g.let_go(yb);
+    Ok(format!("shaders for this card: {} sizes tried, {:.0} GB/s{}{}", sizes.len(), bytes / secs.max(1e-9) / 1e9, if told.is_empty() { "" } else { ", changed " }, told.join(", ")))
 }
 
 pub fn small(cols: usize) -> usize {
@@ -1208,7 +1609,7 @@ pub fn mm_int8(g: &mut Gpu, w: &GpuWeight, x: u64, y: u64, n: usize, x_stride: u
         8192 => "mvi_l256",
         _ => return false,
     };
-    if g.mvi_q == 0 || w.kind != "mv_q8" || n > 8 || x_stride != w.cols {
+    if g.mvi_q == 0 || w.kind != "mv_q8" || n > 8 || x_stride != w.cols || g.slow8.get(&(w.rows, w.cols)).copied().unwrap_or(false) {
         return false;
     }
     let nb = w.cols / 32;

@@ -3,28 +3,35 @@ set -euo pipefail
 ROOT="$(cd "${LMX_ROOT:-$(dirname "$0")/..}" && pwd)"
 OUT="${LMX_OUT:-$ROOT/release}"
 ELECTRON_VERSION=45.4.1
-ELECTRON_ZIP="electron-v$ELECTRON_VERSION-darwin-arm64.zip"
-ELECTRON_SHA256=d080c3b05a01bd16137f2c12ab9ebf083c577757fe846844ba325bafa8e8bdf4
+CHIP="${LMX_CHIP:-$(uname -m)}"
+case "$CHIP" in
+  arm64) CHIP=arm64; SLICE=arm64; TARGET=aarch64-apple-darwin; KIND="Apple Silicon"; ELECTRON_SHA256=d080c3b05a01bd16137f2c12ab9ebf083c577757fe846844ba325bafa8e8bdf4 ;;
+  x64|x86_64) CHIP=x64; SLICE=x86_64; TARGET=x86_64-apple-darwin; KIND="Intel"; ELECTRON_SHA256=1c80d2ccf71b02c8fd9940fd09cafe88090a48c1bab0193c79b597b08d890e79 ;;
+  *) echo "LMX_CHIP must be arm64 or x64" >&2; exit 1 ;;
+esac
+ELECTRON_ZIP="electron-v$ELECTRON_VERSION-darwin-$CHIP.zip"
 MOLTENVK_VERSION=1.4.2
 MOLTENVK_TAR=MoltenVK-macos.tar
 MOLTENVK_SHA256=f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e
 APP_ID=org.localmaxxer.app
-NAME=LocalMaxxer-macos-arm64.dmg
+NAME="LocalMaxxer-macos-$CHIP.dmg"
 SIGN="${LMX_SIGN_ID:--}"
 keychain=""
 
-[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] || { echo "Run this on a Mac with Apple Silicon." >&2; exit 1; }
+[ "$(uname -s)" = Darwin ] || { echo "Run this on a Mac." >&2; exit 1; }
 version=$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' "$ROOT/app/package.json" | head -1)
-echo "Packaging LocalMaxxer $version for Apple Silicon"
+echo "Packaging LocalMaxxer $version for $KIND"
 
 if [ -z "${LMX_SKIP_BUILD:-}" ]; then
   (cd "$ROOT/app" && npm ci --ignore-scripts && npm run build)
   if [ -z "${LMX_GLSLANG:-}" ]; then LMX_GLSLANG="$(command -v glslang || command -v glslangValidator || true)"; export LMX_GLSLANG; fi
   [ -n "$LMX_GLSLANG" ] || { echo "glslang not found: install it or set LMX_GLSLANG" >&2; exit 1; }
-  (cd "$ROOT/engine" && MACOSX_DEPLOYMENT_TARGET=13.0 RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~ --remap-path-prefix=$ROOT=." cargo build --release)
+  (cd "$ROOT/engine" && MACOSX_DEPLOYMENT_TARGET=13.0 RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=~ --remap-path-prefix=$ROOT=." cargo build --release --target "$TARGET")
 fi
-engine="$ROOT/engine/target/release/lmx-engine"
+engine="$ROOT/engine/target/$TARGET/release/lmx-engine"
+[ -x "$engine" ] || engine="$ROOT/engine/target/release/lmx-engine"
 [ -x "$engine" ] || { echo "Engine not built at $engine" >&2; exit 1; }
+lipo "$engine" -verify_arch "$SLICE" || { echo "The engine at $engine is not built for $KIND" >&2; exit 1; }
 [ -f "$ROOT/app/dist/main/main.js" ] || { echo "App not built (app/dist missing)" >&2; exit 1; }
 
 work="$(mktemp -d)"
@@ -95,7 +102,7 @@ cp "$ROOT/app/assets/icon.car" "$res/Assets.car"
 cp "$engine" "$res/engine/lmx-engine"
 strip -x "$res/engine/lmx-engine" 2>/dev/null || true
 chmod 755 "$res/engine/lmx-engine"
-lipo "$work/moltenvk/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" -thin arm64 -output "$res/engine/libMoltenVK.dylib"
+lipo "$work/moltenvk/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" -thin "$SLICE" -output "$res/engine/libMoltenVK.dylib"
 cp "$work/moltenvk/MoltenVK/LICENSE" "$res/engine/LICENSE.MoltenVK.txt"
 cp "$work/electron/LICENSE" "$res/LICENSE.electron.txt"
 cp "$work/electron/LICENSES.chromium.html" "$res/"

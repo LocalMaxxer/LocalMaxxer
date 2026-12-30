@@ -472,13 +472,14 @@ function music(k: Kit, out: AudioNode, o: Record<string, unknown>, duration: num
   }
 }
 
-export const SFX_NAMES = ['whoosh', 'swoosh', 'swipe', 'pop', 'bubble', 'click', 'tick', 'typing', 'ding', 'chime', 'success', 'error', 'notification', 'coin', 'impact', 'hit', 'thud', 'punch', 'explosion', 'riser', 'drop', 'reverse', 'camera', 'heartbeat', 'applause', 'cheer', 'magic', 'boing', 'glitch', 'beep', 'alarm', 'clock', 'thunder', 'wind', 'rain', 'splash', 'engine', 'knock', 'whistle', 'drumroll', 'tada', 'levelup', 'scratch'];
+export const SFX_NAMES = ['whoosh', 'swoosh', 'swipe', 'pop', 'bubble', 'click', 'tick', 'typing', 'ding', 'chime', 'success', 'error', 'notification', 'coin', 'impact', 'hit', 'thud', 'punch', 'explosion', 'riser', 'drop', 'reverse', 'camera', 'heartbeat', 'applause', 'cheer', 'magic', 'boing', 'glitch', 'beep', 'alarm', 'clock', 'thunder', 'wind', 'rain', 'splash', 'engine', 'knock', 'whistle', 'drumroll', 'tada', 'levelup', 'scratch', 'glass', 'footsteps', 'meow', 'bark', 'birds', 'fire', 'ocean', 'crickets', 'sizzle', 'pour', 'crunch', 'horn'];
 
-const SFX_ALIAS: Record<string, string> = { swish: 'swoosh', transition: 'whoosh', woosh: 'whoosh', tap: 'click', keyboard: 'typing', type: 'typing', bell: 'ding', correct: 'success', win: 'success', wrong: 'error', buzzer: 'error', fail: 'error', message: 'notification', notify: 'notification', collect: 'coin', boom: 'impact', slam: 'impact', bass: 'drop', bassdrop: 'drop', build: 'riser', rise: 'riser', shutter: 'camera', snap: 'camera', clapping: 'applause', crowd: 'cheer', sparkle: 'magic', twinkle: 'magic', shine: 'magic', jump: 'boing', spring: 'boing', siren: 'alarm', 'tick-tock': 'clock', ticktock: 'clock', countdown: 'clock', hum: 'engine', water: 'splash', door: 'knock', fanfare: 'tada', 'level-up': 'levelup', 'record-scratch': 'scratch', explode: 'explosion' };
+const SFX_ALIAS: Record<string, string> = { swish: 'swoosh', transition: 'whoosh', woosh: 'whoosh', tap: 'click', keyboard: 'typing', type: 'typing', bell: 'ding', correct: 'success', win: 'success', wrong: 'error', buzzer: 'error', fail: 'error', message: 'notification', notify: 'notification', collect: 'coin', boom: 'impact', slam: 'impact', bass: 'drop', bassdrop: 'drop', build: 'riser', rise: 'riser', shutter: 'camera', snap: 'camera', clapping: 'applause', crowd: 'cheer', sparkle: 'magic', twinkle: 'magic', shine: 'magic', jump: 'boing', spring: 'boing', siren: 'alarm', 'tick-tock': 'clock', ticktock: 'clock', countdown: 'clock', hum: 'engine', water: 'splash', door: 'knock', fanfare: 'tada', 'level-up': 'levelup', 'record-scratch': 'scratch', explode: 'explosion', break: 'glass', shatter: 'glass', smash: 'glass', crash: 'glass', 'glass-break': 'glass', glassbreak: 'glass', footstep: 'footsteps', steps: 'footsteps', step: 'footsteps', walk: 'footsteps', walking: 'footsteps', running: 'footsteps', cat: 'meow', purr: 'meow', dog: 'bark', woof: 'bark', bird: 'birds', chirp: 'birds', tweet: 'birds', birdsong: 'birds', nature: 'birds', forest: 'birds', campfire: 'fire', crackle: 'fire', flame: 'fire', sea: 'ocean', waves: 'ocean', wave: 'ocean', beach: 'ocean', cricket: 'crickets', night: 'crickets', frying: 'sizzle', grill: 'sizzle', steam: 'sizzle', pouring: 'pour', drink: 'pour', bite: 'crunch', eat: 'crunch', chew: 'crunch', munch: 'crunch', honk: 'horn', carhorn: 'horn', thump: 'thud', land: 'thud', fall: 'thud', cash: 'coin', money: 'coin', zap: 'glitch', laser: 'glitch', storm: 'thunder', breeze: 'wind', air: 'wind', heart: 'heartbeat', ring: 'notification', phone: 'notification', laugh: 'cheer', yay: 'cheer', celebrate: 'cheer', party: 'tada', car: 'engine', motor: 'engine', plane: 'engine', rocket: 'explosion', punchline: 'boing', bounce: 'boing', swing: 'swoosh', fly: 'swoosh', sword: 'swipe', paper: 'swipe', page: 'swipe', drip: 'bubble', droplet: 'bubble', blink: 'tick', sting: 'chime' };
 
 function sfx(k: Kit, out: AudioNode, raw: string, w: number, o: Record<string, unknown>, warn: string[]) {
   const name0 = String(raw ?? '').toLowerCase().trim();
-  const name = SFX_NAMES.includes(name0) ? name0 : SFX_ALIAS[name0];
+  const words = name0.split(/[\s_-]+/);
+  const name = SFX_NAMES.includes(name0) ? name0 : SFX_ALIAS[name0] ?? SFX_ALIAS[words.join('')] ?? words.map((q) => (SFX_NAMES.includes(q) ? q : SFX_ALIAS[q])).find(Boolean);
   if (!name) {
     warn.push(`Sound "${raw}" does not exist. Sounds: ${SFX_NAMES.join(', ')}.`);
     return;
@@ -732,6 +733,127 @@ function sfx(k: Kit, out: AudioNode, raw: string, w: number, o: Record<string, u
     }
     case 'tada':
       [60, 64, 67, 72].forEach((m, i) => voice(k, 'brass', m, w + i * 0.09, 0.9 - i * 0.09, 0.09, dest, k.verb));
+      break;
+    case 'glass':
+      n(w, 0.05, 'highpass', 3500, 0.9, 0.04);
+      for (let i = 0; i < 16; i++) {
+        const tt = w + 0.01 + rnd(i * 3.1 + w) * 0.42 * (i / 16 + 0.2);
+        tone('sine', 2400 + rnd(i * 7.7 + w) * 4600, tt, 0.16 * (1 - i / 22), 0.08 + rnd(i) * 0.22);
+        if (i % 3 === 0) n(tt, 0.04, 'highpass', 5000, 0.3, 0.03);
+      }
+      break;
+    case 'footsteps': {
+      const d = dur > 0.05 ? dur : 1.5;
+      for (let tt = w, i = 0; tt < w + d; tt += 0.42, i++) {
+        tone('sine', 110 + (i % 2) * 14, tt, 0.4, 0.07, 60, 0.05);
+        n(tt, 0.06, 'bandpass', 700 + (i % 2) * 250, 0.32, 0.05, 1.1);
+        n(tt + 0.09, 0.05, 'bandpass', 1500, 0.12, 0.04, 1);
+      }
+      break;
+    }
+    case 'meow': {
+      const g = gain(k, 0, dest);
+      g.gain.setValueAtTime(0.0001, w);
+      g.gain.linearRampToValueAtTime(0.42, w + 0.09);
+      g.gain.linearRampToValueAtTime(0.34, w + 0.36);
+      g.gain.exponentialRampToValueAtTime(0.0001, w + 0.68);
+      const f1 = filt(k, 'bandpass', 900, 2.2, g);
+      f1.frequency.setValueAtTime(700, w);
+      f1.frequency.linearRampToValueAtTime(1700, w + 0.2);
+      f1.frequency.linearRampToValueAtTime(800, w + 0.62);
+      const o1 = osc(k, 'sawtooth', 480, w, 0.7, f1);
+      o1.frequency.setValueAtTime(460, w);
+      o1.frequency.linearRampToValueAtTime(760, w + 0.17);
+      o1.frequency.linearRampToValueAtTime(690, w + 0.34);
+      o1.frequency.linearRampToValueAtTime(410, w + 0.66);
+      break;
+    }
+    case 'bark':
+      for (const at of [0, 0.24]) {
+        const g = gain(k, 0, dest);
+        env(g, w + at, 0.75, 0.008, 0.13);
+        const f1 = filt(k, 'bandpass', 780, 1.1, g);
+        osc(k, 'sawtooth', 330, w + at, 0.2, f1, 150, 0.12);
+        n(w + at, 0.08, 'bandpass', 1300, 0.3, 0.07, 0.8);
+      }
+      break;
+    case 'birds': {
+      const d = dur > 0.05 ? dur : 3;
+      for (let tt = w + 0.1, i = 0; tt < w + d - 0.2; i++) {
+        const base = 2300 + rnd(i * 4.3 + 1) * 1900;
+        const notes = 2 + Math.floor(rnd(i * 2.9) * 4);
+        for (let q = 0; q < notes; q++) tone('sine', base * (1 + 0.12 * rnd(i + q * 3)), tt + q * 0.095, 0.2, 0.06, base * (q % 2 ? 1.35 : 0.78), 0.05, 0.01);
+        tt += notes * 0.095 + 0.25 + rnd(i * 6.1) * 0.7;
+      }
+      break;
+    }
+    case 'fire': {
+      const d = dur > 0.05 ? dur : 3;
+      const g = gain(k, 0, dest);
+      g.gain.setValueAtTime(0.0001, w);
+      g.gain.linearRampToValueAtTime(0.16, w + Math.min(0.4, d / 4));
+      g.gain.setValueAtTime(0.16, w + d - Math.min(0.4, d / 4));
+      g.gain.linearRampToValueAtTime(0.0001, w + d);
+      noiseSrc(k, w, d, filt(k, 'lowpass', 420, 0.6, g), w);
+      for (let i = 0; i < d * 13; i++) n(w + rnd(i * 3.7) * d, 0.02, 'bandpass', 1400 + rnd(i * 5) * 3800, 0.12 + rnd(i) * 0.25, 0.012, 2);
+      break;
+    }
+    case 'ocean': {
+      const d = dur > 0.05 ? dur : 4;
+      const g = gain(k, 0, dest);
+      g.gain.setValueAtTime(0.0001, w);
+      for (let tt = 0; tt < d; tt += 3.4) {
+        g.gain.linearRampToValueAtTime(0.3, w + Math.min(d, tt + 1.3));
+        g.gain.linearRampToValueAtTime(0.07, w + Math.min(d, tt + 3.3));
+      }
+      g.gain.linearRampToValueAtTime(0.0001, w + d + 0.05);
+      const f1 = filt(k, 'lowpass', 700, 0.5, g);
+      for (let tt = 0; tt < d; tt += 3.4) {
+        f1.frequency.linearRampToValueAtTime(1900, w + Math.min(d, tt + 1.4));
+        f1.frequency.linearRampToValueAtTime(500, w + Math.min(d, tt + 3.3));
+      }
+      noiseSrc(k, w, d + 0.1, f1, w);
+      break;
+    }
+    case 'crickets': {
+      const d = dur > 0.05 ? dur : 3;
+      for (let tt = w, i = 0; tt < w + d; tt += 0.62 + rnd(i) * 0.12, i++) for (let q = 0; q < 4; q++) tone('sine', 4300 + (i % 3) * 180, tt + q * 0.045, 0.13, 0.022, undefined, 0.1, 0.004);
+      break;
+    }
+    case 'sizzle': {
+      const d = dur > 0.05 ? dur : 1.8;
+      const g = gain(k, 0, dest);
+      g.gain.setValueAtTime(0.0001, w);
+      g.gain.linearRampToValueAtTime(0.26, w + 0.05);
+      g.gain.linearRampToValueAtTime(0.1, w + d * 0.6);
+      g.gain.linearRampToValueAtTime(0.0001, w + d);
+      noiseSrc(k, w, d, filt(k, 'highpass', 4200, 0.6, g), w);
+      for (let i = 0; i < d * 16; i++) n(w + rnd(i * 2.3) * d, 0.015, 'bandpass', 3500 + rnd(i) * 3500, 0.12, 0.01, 2);
+      break;
+    }
+    case 'pour': {
+      const d = dur > 0.05 ? dur : 1.8;
+      const g = gain(k, 0, dest);
+      g.gain.setValueAtTime(0.0001, w);
+      g.gain.linearRampToValueAtTime(0.22, w + 0.08);
+      g.gain.setValueAtTime(0.22, w + d - 0.15);
+      g.gain.linearRampToValueAtTime(0.0001, w + d);
+      const f1 = filt(k, 'bandpass', 700, 1.4, g);
+      f1.frequency.setValueAtTime(620, w);
+      f1.frequency.linearRampToValueAtTime(1900, w + d);
+      noiseSrc(k, w, d, f1, w);
+      for (let i = 0; i < d * 14; i++) tone('sine', 500 + (i / (d * 14)) * 900 + rnd(i) * 300, w + rnd(i * 3.3) * d, 0.1, 0.05, 1200 + rnd(i) * 500, 0.04);
+      break;
+    }
+    case 'crunch':
+      for (let i = 0; i < 9; i++) n(w + i * 0.022 + rnd(i * 5 + w) * 0.015, 0.03, 'bandpass', 1300 + rnd(i * 3) * 2600, 0.65 * (1 - i / 13), 0.025, 1.4);
+      break;
+    case 'horn':
+      for (const at of [0, 0.32]) for (const f1 of [392, 494]) {
+        const g = gain(k, 0, dest);
+        env(g, w + at, 0.22, 0.015, at ? 0.42 : 0.18);
+        osc(k, 'sawtooth', f1, w + at, at ? 0.5 : 0.24, filt(k, 'lowpass', 1500, 0.8, g));
+      }
       break;
     case 'levelup':
       [72, 76, 79, 84, 88].forEach((m, i) => voice(k, 'square', m, w + i * 0.07, 0.07, 0.12, dest));

@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 
 layout(local_size_x = 128) in;
@@ -47,7 +48,7 @@ void main() {
     float an = p.a_neg.v[n];
     float dtb = p.dt.v[n];
     float st[R];
-    for (uint i = 0u; i < R; i++) st[i] = p.state.v[sbase + (r0 + i) * d + j];
+    [[unroll]] for (uint i = 0u; i < R; i++) st[i] = p.state.v[sbase + (r0 + i) * d + j];
     for (uint t = 0; t < p.n_tok; t++) {
         uint qb = t * p.qkv_stride;
         barrier();
@@ -60,14 +61,14 @@ void main() {
         float sp = x > 20.0 ? x : log(1.0 + exp(x));
         float decay = exp(an * sp);
         float kv = 0.0;
-        for (uint i = 0u; i < R; i++) kv += st[i] * decay * ks[r0 + i];
+        [[unroll]] for (uint i = 0u; i < R; i++) kv += st[i] * decay * ks[r0 + i];
         rkv[lid] = kv;
         barrier();
         kv = rkv[lc] + rkv[32u + lc] + rkv[64u + lc] + rkv[96u + lc];
         float vj = p.qkv.v[qb + 2 * qk + n * d + j];
         float delta = beta * (vj - kv);
         float o = 0.0;
-        for (uint i = 0u; i < R; i++) {
+        [[unroll]] for (uint i = 0u; i < R; i++) {
             float s = st[i] * decay + ks[r0 + i] * delta;
             st[i] = s;
             o += s * qs[r0 + i];
@@ -77,8 +78,8 @@ void main() {
         if (rg == 0u) p.o.v[t * p.o_stride + n * d + j] = ro[lc] + ro[32u + lc] + ro[64u + lc] + ro[96u + lc];
         if (t >= p.ck_t && t - p.ck_t < p.ck_n) {
             uint so = (t - p.ck_t) * p.ck_stride;
-            for (uint i = 0u; i < R; i++) p.ck.v[so + sbase + (r0 + i) * d + j] = st[i];
+            [[unroll]] for (uint i = 0u; i < R; i++) p.ck.v[so + sbase + (r0 + i) * d + j] = st[i];
         }
     }
-    for (uint i = 0u; i < R; i++) p.state.v[sbase + (r0 + i) * d + j] = st[i];
+    [[unroll]] for (uint i = 0u; i < R; i++) p.state.v[sbase + (r0 + i) * d + j] = st[i];
 }

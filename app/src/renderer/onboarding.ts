@@ -2,9 +2,10 @@ import { Bench, HwReport, ModelRec, Plan, request } from './api.js';
 import { clear, fmt, h, icon, logo, sleep, PC } from './dom.js';
 import { downloadPanel, variantsOf } from './downloads.js';
 import { setupPin } from './lock.js';
-import { IMAGE_VARIANTS, imageSize, startImageDownload } from './images.js';
+import { imageKind, imageSize, startImageDownload } from './images.js';
 import { setThemePref, effectiveTheme } from './theme.js';
-import { demoHw, demoPlan, myTier, tiers, wontFit } from './tiers.js';
+import { bitsOf, demoHw, demoPlan, fromDrive, myTier, tiers } from './tiers.js';
+import { NOBODY, meFace, nameInput, nameNote } from './me.js';
 import * as store from './store.js';
 
 export interface OnboardResult {
@@ -14,8 +15,8 @@ export interface OnboardResult {
   modelId: string | null;
 }
 
-type Step = 'welcome' | 'scan' | 'pc' | 'theme' | 'models' | 'lock' | 'access' | 'ready';
-const STEPS: Step[] = ['welcome', 'scan', 'pc', 'theme', 'models', 'lock', ...(PC === 'Mac' ? ['access' as Step] : []), 'ready'];
+type Step = 'welcome' | 'name' | 'scan' | 'pc' | 'theme' | 'models' | 'lock' | 'access' | 'ready';
+const STEPS: Step[] = ['welcome', 'name', 'scan', 'pc', 'theme', 'models', 'lock', ...(PC === 'Mac' ? ['access' as Step] : []), 'ready'];
 
 export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: OnboardResult) => void): void {
   let hw: HwReport | null = null;
@@ -37,7 +38,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
     body.classList.remove('enter');
     void body.offsetWidth;
     body.classList.add('enter');
-    ({ welcome, scan, pc, theme, models, lock, access, ready })[step]();
+    ({ welcome, name, scan, pc, theme, models, lock, access, ready })[step]();
   };
 
   function welcome() {
@@ -48,15 +49,28 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
         h('p', { class: 'lead' },
           mac ? 'Run large AI models privately on the Mac you already have. LocalMaxxer adapts to your chip and how much memory it has.' : 'Run large AI models privately on the PC you already have. LocalMaxxer is tuned for the most common setup — an 8GB graphics card and 16GB of RAM — and adapts to yours.'),
         h('div', { class: 'feature-row' },
-          feature('gpu', mac ? 'Built for Apple Silicon' : 'Built for 8GB GPUs', 'Smart loading runs big models on everyday hardware.'),
+          feature('gpu', mac ? 'Built for your Mac' : 'Built for 8GB GPUs', 'Smart loading runs big models on everyday hardware.'),
           feature('gauge', 'Tuned to your hardware', 'A quick speed test finds the best setup for you.'),
           feature('layers', 'Private & offline', `Models run on your ${PC}, and your chats stay there.`),
         ),
         h('div', { class: 'actions' },
-          h('button', { class: 'btn btn-primary btn-lg', onclick: () => show('scan') }, 'Scan my hardware', icon('arrowRight', 18)),
+          h('button', { class: 'btn btn-primary btn-lg', onclick: () => show('name') }, 'Get started', icon('arrowRight', 18)),
         ),
       ),
     );
+  }
+
+  function name() {
+    const go = () => show('scan');
+    const input = nameInput(go);
+    body.append(
+      h('div', { class: 'panel-head me-ask' }, meFace(72), h('h2', null, 'Choose a display name'), input,
+        h('p', { class: 'sub me-default' }, h('span', { class: 'me-info', role: 'img', 'data-tip': nameNote, 'aria-label': nameNote }, icon('info', 16)), `Default will say “${NOBODY}” if not selected`)),
+      h('div', { class: 'actions' },
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => show('welcome') }, 'Back'),
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: go }, 'Continue', icon('arrowRight', 16))),
+    );
+    input.focus();
   }
 
   const mac = window.lmx.platform === 'darwin';
@@ -122,12 +136,13 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
         ['rambw', 'vrambw', 'pcie'].forEach(active);
         const b = await request<{ bench: Bench; plan: Plan }>({ type: 'bench' }, ['bench_result'], (m) => {
           if (m.type === 'bench_progress') progress(0.32 + 0.6 * (m.progress ?? 0));
-        });
-        bench = b.bench;
-        plan = demoPlan(b.plan);
-        set('rambw', `${fmt(bench.ram.read_gbs, 1)} GB/s`);
+        }, 45_000).catch(() => null);
+        bench = b?.bench ?? null;
+        if (b) plan = demoPlan(b.plan);
+        if (bench) set('rambw', `${fmt(bench.ram.read_gbs, 1)} GB/s`);
+        else set('rambw', 'Skipped', false);
         await sleep(140);
-        if (bench.gpu) {
+        if (bench?.gpu) {
           set('vrambw', `${fmt(bench.gpu.vram_bw_gbs)} GB/s`);
           await sleep(140);
           set('pcie', `${fmt(bench.gpu.h2d_gbs, 1)} GB/s`);
@@ -189,7 +204,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
           : hwCard('gpu', 'Graphics', 'None detected', [['Mode', 'CPU only']]),
       ),
       h('div', { class: 'card how' },
-        h('div', { class: 'how-title' }, icon('spark', 16), 'How LocalMaxxer will use it'),
+        h('div', { class: 'how-title' }, icon('gauge', 16), 'How LocalMaxxer will use it'),
         h('ul', null,
           g ? h('li', null, h('b', null, 'GPU: '), `${g.backend} · ${gpuKernelName(g.kernel_path)}`) : h('li', null, h('b', null, 'GPU: '), 'not used'),
           h('li', null, h('b', null, 'CPU: '), `${kernelName(hw.cpu.kernel_path)} expert kernels on ${hw.cpu.perf_cores} performance cores`),
@@ -248,7 +263,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
       const m = plan!.models.find((x) => x.id === id);
       const v = variantsOf(id).find((x) => x.variant === vid);
       const pv = m?.variants?.find((x) => x.id === vid);
-      return { name: m?.name ?? id, ver: v?.label ?? pv?.label ?? '', gb: v ? v.total / 1e9 : pv?.download_gb ?? 0 };
+      return { name: m?.name ?? id, ver: bitsOf(vid) ? `${bitsOf(vid)}-bit` : '', gb: v ? v.total / 1e9 : pv?.download_gb ?? 0 };
     };
     let pick: [string, string | null] | null = null;
     const saved = store.load<string | null>('model', null);
@@ -257,16 +272,14 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
       pick = t.picks.find(([id]) => id === saved) ?? t.picks[0] ?? null;
     }
     const list = h('div', { class: 'onb-tiers' });
-    const vram = primaryGpu(hw)?.vram_gb ?? 0;
     let imgPick: string | null = null;
     const imageRow = (v: string) => {
-      const info = IMAGE_VARIANTS[v];
-      const ok = vram + 0.5 >= info.vram;
+      const info = imageKind(v)!;
       const on = imgPick === v;
-      return h('button', { class: `onb-pick onb-img ${on ? 'on' : ''}`, type: 'button', disabled: !ok, onclick: () => { imgPick = on ? null : v; render(); } },
+      return h('button', { class: `onb-pick onb-img ${on ? 'on' : ''}`, type: 'button', onclick: () => { imgPick = on ? null : v; render(); } },
         h('span', { class: 'onb-pick-main' },
-          h('span', { class: 'onb-pick-name' }, 'Qwen-Image-2.1 Turbo', h('span', { class: 'tier-ver' }, `Image generation · ${info.bits}`)),
-          h('span', { class: 'onb-pick-sub' }, ok ? `Optional · ${fmt(imageSize(v) / 1e9, 1)} GB download · makes pictures from your words` : `Won't fit this ${PC}: needs ${info.vram} GB of graphics memory`),
+          h('span', { class: 'onb-pick-name' }, info.name, h('span', { class: 'tier-ver' }, info.bits)),
+          h('span', { class: 'onb-pick-sub' }, `Optional · ${fmt(imageSize(v) / 1e9, 1)} GB download · makes pictures from your words`),
         ),
         h('span', { class: `onb-box ${on ? 'on' : ''}` }, on ? icon('check', 13) : null),
       );
@@ -277,19 +290,16 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
           h('div', { class: 'onb-tier-head' }, t.title, t.ram === mine ? h('span', { class: 'badge accent' }, `This ${PC}`) : null),
           ...t.picks.filter(([, vid]) => vid).map(([id, vid]) => {
             const l = label(id, vid);
-            const no = variantsOf(id).find((x) => x.variant === vid)?.status === 'done' ? null : wontFit(id, vid, { ram, vram });
-            const ok = !no;
             const on = !!pick && pick[0] === id && pick[1] === vid;
             return h('button', {
               class: `onb-pick ${on ? 'on' : ''}`,
               type: 'button',
-              disabled: !ok,
               onclick: () => {
                 pick = [id, vid];
                 render();
               },
             },
-              h('span', { class: 'onb-pick-main' }, h('span', { class: 'onb-pick-name' }, l.name, h('span', { class: 'tier-ver' }, l.ver)), h('span', { class: 'onb-pick-sub' }, no ?? `${fmt(l.gb, 1)} GB download`)),
+              h('span', { class: 'onb-pick-main' }, h('span', { class: 'onb-pick-name' }, l.name, h('span', { class: 'tier-ver' }, l.ver)), h('span', { class: 'onb-pick-sub' }, `${fmt(l.gb, 1)} GB download${fromDrive(id, vid, ram) ? ' · partly from the SSD, slower' : ''}`)),
               on ? h('span', { class: 'om-check' }, icon('check', 15)) : null,
             );
           }),
@@ -298,7 +308,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
       }));
     };
     render();
-    requestAnimationFrame(() => list.querySelector('.onb-tier.mine')?.scrollIntoView({ block: 'center' }));
+    requestAnimationFrame(() => list.querySelector('.onb-tier.mine')?.scrollIntoView({ block: 'start' }));
     body.append(
       h('div', { class: 'panel-head' }, h('h2', null, 'Choose a model'), h('p', { class: 'sub' }, `We picked the best fit for ${fmt(ram)} GB of RAM. You can add or switch models any time in Settings.`)),
       list,
@@ -319,11 +329,11 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
 
   function lock() {
     const on = store.vaultOn();
-    const status = h('div', { class: 'lock-status' }, on ? `App lock is on. Your chats and jobs are encrypted on this ${PC}.` : '');
+    const status = h('div', { class: 'lock-status' }, on ? `App lock is on. Your chats and bots are encrypted on this ${PC}.` : '');
     body.append(
-      h('div', { class: 'panel-head' }, h('div', { class: 'lock-hero' }, icon('lock', 28)), h('h2', null, 'Lock it with a PIN'), h('p', { class: 'sub' }, `Optional. With a PIN, your chats and jobs are encrypted on this ${PC} (AES-256), and LocalMaxxer asks for the PIN when it starts. Three wrong PINs erase everything.`)),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lock-hero' }, icon('lock', 28)), h('h2', null, 'Lock it with a PIN'), h('p', { class: 'sub' }, `Optional. With a PIN, your chats and bots are encrypted on this ${PC} (AES-256), and LocalMaxxer asks for the PIN when it starts. Three wrong PINs erase everything.`)),
       h('div', { class: 'card lock-points' },
-        h('div', null, icon('shield', 16), 'Encrypted chats and jobs, decrypted only in memory'),
+        h('div', null, icon('shield', 16), 'Encrypted chats and bots, decrypted only in memory'),
         h('div', null, icon('lock', 16), 'Lock instantly from the sidebar'),
         h('div', null, icon('alert', 16), 'Panic button in Settings erases everything'),
       ),

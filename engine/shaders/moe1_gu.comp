@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
@@ -24,6 +25,14 @@ layout(push_constant) uniform P {
     uint lne;
 } p;
 
+#ifdef TWO
+#define KG (p.kind & 255u)
+#define KU (p.kind >> 8)
+#else
+#define KG p.kind
+#define KU p.kind
+#endif
+
 shared float red[16];
 
 void main() {
@@ -37,8 +46,8 @@ void main() {
     float g = 0.0;
     float u = 0.0;
     for (uint j = gl_LocalInvocationID.x; j < nsub; j += 64u) {
-        g += xsub(p.kind, gw, p.grid, r, p.cols, j, p.x, 0u);
-        u += xsub(p.kind, uw, p.grid, r, p.cols, j, p.x, 0u);
+        g += xsub(KG, gw, p.grid, r, p.cols, j, p.x, 0u);
+        u += xsub(KU, uw, p.grid, r, p.cols, j, p.x, 0u);
     }
     g = subgroupAdd(g);
     u = subgroupAdd(u);

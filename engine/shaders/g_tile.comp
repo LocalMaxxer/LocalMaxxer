@@ -1,0 +1,125 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(local_size_x_id = 3) in;
+
+#include "any.glsl"
+#include "codes.glsl"
+
+layout(constant_id = 1) const uint BANDS = 4u;
+layout(constant_id = 2) const uint ROWS = 64u;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Q4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer S4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 sc;
+    U32 grid;
+    Q4 q;
+    S4 s;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n;
+    uint y_stride;
+} p;
+
+const uint DEEP = 2u;
+const uint STEP = ROWS / 8u;
+shared uvec4 wq[ROWS * 2u * DEEP];
+shared vec4 wd[ROWS * DEEP];
+shared uvec4 xq[16u * BANDS * 2u * DEEP];
+shared vec4 xd[16u * BANDS * DEEP];
+
+#define DOT(a, b) dotPacked4x8EXT(int(a), int(b))
+#define MEET(m, part) { \
+    int d0 = DOT(a.x, u##m.x) + DOT(a.y, u##m.y) + DOT(a.z, u##m.z) + DOT(a.w, u##m.w); \
+    int d1 = DOT(b.x, v##m.x) + DOT(b.y, v##m.y) + DOT(b.z, v##m.z) + DOT(b.w, v##m.w); \
+    if (halves()) part += f##m.x * (e.x * float(d0) + e.y * float(d1)); \
+    else part += f##m.x * e.x * float(d0 + d1); \
+    if (!plain()) part -= e.z * f##m.y + e.w * f##m.z; \
+}
+#define LINE(i) { \
+    uint at = k * ROWS + tr + STEP * uint(i); \
+    uvec4 a = wq[2u * at]; \
+    uvec4 b = wq[2u * at + 1u]; \
+    vec4 e = wd[at]; \
+    MEET(0, c##i.x) \
+    if (BANDS > 1u) { MEET(1, c##i.y) } \
+    if (BANDS > 2u) { MEET(2, c##i.z) MEET(3, c##i.w) } \
+}
+#define TAKE(m) uvec4 u##m; uvec4 v##m; vec4 f##m; if (uint(m) < BANDS) { \
+    uint at = k * 16u * BANDS + tt + 16u * uint(m); \
+    u##m = xq[2u * at]; v##m = xq[2u * at + 1u]; f##m = xd[at]; }
+#define PUT(i) { \
+    uint row = r0 + tr + STEP * uint(i); \
+    if (row < p.rows) { \
+        [[unroll]] for (uint m = 0u; m < BANDS; m++) { \
+            uint tok = t0 + tt + 16u * m; \
+            if (tok < p.n) p.y.v[tok * p.y_stride + row] = c##i[m]; \
+        } \
+    } \
+}
+#define ALL(M) M(0) M(1) M(2) M(3) M(4) M(5) M(6) M(7)
+#define ZERO(i) vec4 c##i = vec4(0.0);
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * ROWS;
+    uint t0 = gl_WorkGroupID.y * 16u * BANDS;
+    uint lr = tid % ROWS;
+    uint d = tid / ROWS;
+    uint tr = tid % STEP;
+    uint tt = tid / STEP;
+    uint nb = p.cols >> 5;
+    ALL(ZERO)
+    for (uint j0 = 0u; j0 < nb; j0 += DEEP) {
+        uint j = j0 + d;
+        uint at = d * ROWS + lr;
+        uvec4 g = uvec4(0u);
+        uvec4 h = uvec4(0u);
+        vec4 e = vec4(0.0);
+        if (r0 + lr < p.rows && j < nb) {
+            uint c[8];
+            vec2 s;
+            vec2 o;
+            take32(p.w, p.sc, p.grid, p.cols, r0 + lr, j, c, s, o);
+            g = uvec4(c[0], c[1], c[2], c[3]);
+            h = uvec4(c[4], c[5], c[6], c[7]);
+            e = vec4(s, o);
+        }
+        wq[2u * at] = g;
+        wq[2u * at + 1u] = h;
+        wd[at] = e;
+        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+            uint xa = tid + r * 2u * ROWS;
+            if (xa >= 16u * BANDS * DEEP) continue;
+            uint tok = t0 + xa % (16u * BANDS);
+            uint jx = j0 + xa / (16u * BANDS);
+            bool on = tok < p.n && jx < nb;
+            uint from = tok * nb + jx;
+            g = uvec4(0u);
+            h = uvec4(0u);
+            e = vec4(0.0);
+            if (on) {
+                g = p.q.v[2u * from];
+                h = p.q.v[2u * from + 1u];
+                e = p.s.v[from];
+            }
+            xq[2u * xa] = g;
+            xq[2u * xa + 1u] = h;
+            xd[xa] = e;
+        }
+        barrier();
+        [[unroll]] for (uint k = 0u; k < DEEP; k++) {
+            TAKE(0) TAKE(1) TAKE(2) TAKE(3)
+            ALL(LINE)
+        }
+        barrier();
+    }
+    ALL(PUT)
+}

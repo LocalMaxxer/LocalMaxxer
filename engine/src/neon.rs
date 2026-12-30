@@ -69,6 +69,9 @@ ops! {
     }
 
     _mm_loadu_si128(p: *const __m128i) -> __m128i { vld1q_s8(p as *const i8) }
+    _mm_set_epi64x(h: i64, l: i64) -> __m128i { of64(vcombine_s64(vcreate_s64(l as u64), vcreate_s64(h as u64))) }
+    _mm256_set_m128(h: __m128, l: __m128) -> __m256 { __m256(l, h) }
+    _mm256_cmpgt_epi8(a: __m256i, b: __m256i) -> __m256i { __m256i(of8(vcgtq_s8(a.0, b.0)), of8(vcgtq_s8(a.1, b.1))) }
     _mm_storeu_si128(p: *mut __m128i, v: __m128i) -> () { vst1q_s8(p as *mut i8, v) }
     _mm_store_si128(p: *mut __m128i, v: __m128i) -> () { vst1q_s8(p as *mut i8, v) }
     _mm_loadl_epi64(p: *const __m128i) -> __m128i { vcombine_s8(vld1_s8(p as *const i8), vdup_n_s8(0)) }
@@ -136,6 +139,20 @@ ops! {
     _mm_packus_epi16(a: __m128i, b: __m128i) -> __m128i { of8(vcombine_u8(vqmovun_s16(s16(a)), vqmovun_s16(s16(b)))) }
     _mm_unpacklo_epi16(a: __m128i, b: __m128i) -> __m128i { of16(vzip1q_s16(s16(a), s16(b))) }
     _mm_unpackhi_epi16(a: __m128i, b: __m128i) -> __m128i { of16(vzip2q_s16(s16(a), s16(b))) }
+    _mm_set1_epi32(v: i32) -> __m128i { of32(vdupq_n_s32(v)) }
+    _mm_sub_epi32(a: __m128i, b: __m128i) -> __m128i { of32(vsubq_s32(s32(a), s32(b))) }
+    _mm_srli_epi32(v: __m128i, n: i32) -> __m128i { vreinterpretq_s8_u32(vshlq_u32(vreinterpretq_u32_s8(v), vdupq_n_s32(-n))) }
+    _mm_unpacklo_epi8(a: __m128i, b: __m128i) -> __m128i { vzip1q_s8(a, b) }
+    _mm_unpacklo_epi64(a: __m128i, b: __m128i) -> __m128i { of64(vzip1q_s64(s64(a), s64(b))) }
+    _mm256_cvtepu8_epi16(v: __m128i) -> __m256i { __m256i(ofu16(vmovl_u8(vget_low_u8(u8s(v)))), ofu16(vmovl_high_u8(u8s(v)))) }
+    _mm256_cvtepi8_epi16(v: __m128i) -> __m256i { __m256i(of16(vmovl_s8(vget_low_s8(v))), of16(vmovl_high_s8(v))) }
+    _mm256_cvtepu8_epi32(v: __m128i) -> __m256i {
+        let h = vmovl_u8(vget_low_u8(u8s(v)));
+        __m256i(vreinterpretq_s8_u32(vmovl_u16(vget_low_u16(h))), vreinterpretq_s8_u32(vmovl_high_u16(h)))
+    }
+    _mm256_setr_epi16(a: i16, b: i16, c: i16, d: i16, e: i16, f: i16, g: i16, h: i16, i: i16, j: i16, k: i16, l: i16, m: i16, n: i16, o: i16, p: i16) -> __m256i {
+        __m256i(transmute([a, b, c, d, e, f, g, h]), transmute([i, j, k, l, m, n, o, p]))
+    }
     _mm_cvtepu8_epi16(v: __m128i) -> __m128i { ofu16(vmovl_u8(vget_low_u8(u8s(v)))) }
     _mm_cvtepi32_ps(v: __m128i) -> __m128 { vcvtq_f32_s32(s32(v)) }
     _mm_cvtps_epi32(v: __m128) -> __m128i { of32(vcvtnq_s32_f32(v)) }
@@ -236,6 +253,7 @@ both! {
     _mm256_sub_epi16 = _mm_sub_epi16(a, b): __m256i;
     _mm256_mullo_epi16 = _mm_mullo_epi16(a, b): __m256i;
     _mm256_add_epi32 = _mm_add_epi32(a, b): __m256i;
+    _mm256_sub_epi32 = _mm_sub_epi32(a, b): __m256i;
     _mm256_add_epi64 = _mm_add_epi64(a, b): __m256i;
     _mm256_shuffle_epi8 = _mm_shuffle_epi8(a, b): __m256i;
     _mm256_sign_epi8 = _mm_sign_epi8(a, b): __m256i;
@@ -258,6 +276,7 @@ shifts! {
     _mm256_srli_epi16 = _mm_srli_epi16: i32;
     _mm256_srai_epi16 = _mm_srai_epi16: i32;
     _mm256_slli_epi32 = _mm_slli_epi32: i32;
+    _mm256_srli_epi32 = _mm_srli_epi32: i32;
     _mm256_sll_epi16 = _mm_sll_epi16: __m128i;
     _mm256_srl_epi16 = _mm_srl_epi16: __m128i;
 }

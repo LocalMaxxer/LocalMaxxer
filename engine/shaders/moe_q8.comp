@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_EXT_integer_dot_product : require
@@ -71,7 +72,7 @@ void main() {
     uint xw = p.cols / 4u;
     float ag[16];
     float au[16];
-    for (uint i = 0u; i < 16u; i++) {
+    [[unroll]] for (uint i = 0u; i < 16u; i++) {
         ag[i] = 0.0;
         au[i] = 0.0;
     }
@@ -132,25 +133,25 @@ void main() {
         barrier();
         if (row < p.rows) {
             uint w0[8];
-            for (uint k = 0u; k < 8u; k++) w0[k] = wg[lr * WS + k];
+            [[unroll]] for (uint k = 0u; k < 8u; k++) w0[k] = wg[lr * WS + k];
             float s0 = gsc[lr * 8u + s];
             float m0 = gmn[lr * 8u + s];
             for (uint q = 0u; q < 16u; q++) {
                 if (q >= nt) break;
                 uint lt = tg + 4u * q;
                 int dp = 0;
-                for (uint k = 0u; k < 8u; k++) dp += dotPacked4x8EXT(int(w0[k]), int(xq[lt * 8u + k]));
+                [[unroll]] for (uint k = 0u; k < 8u; k++) dp += dotPacked4x8EXT(int(w0[k]), int(xq[lt * 8u + k]));
                 ag[q] += s0 * xd[lt] * float(dp) - m0 * xs[lt];
             }
             if (p.gu != 0u) {
-                for (uint k = 0u; k < 8u; k++) w0[k] = wu[lr * WS + k];
+                [[unroll]] for (uint k = 0u; k < 8u; k++) w0[k] = wu[lr * WS + k];
                 s0 = usc[lr * 8u + s];
                 m0 = umn[lr * 8u + s];
                 for (uint q = 0u; q < 16u; q++) {
                     if (q >= nt) break;
                     uint lt = tg + 4u * q;
                     int dp = 0;
-                    for (uint k = 0u; k < 8u; k++) dp += dotPacked4x8EXT(int(w0[k]), int(xq[lt * 8u + k]));
+                    [[unroll]] for (uint k = 0u; k < 8u; k++) dp += dotPacked4x8EXT(int(w0[k]), int(xq[lt * 8u + k]));
                     au[q] += s0 * xd[lt] * float(dp) - m0 * xs[lt];
                 }
             }

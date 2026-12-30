@@ -1,0 +1,71 @@
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 state;
+    F32 mix_;
+    F32 al;
+    F32 be;
+    F32 an;
+    F32 dt;
+    F32 o;
+    uint d;
+    uint vd;
+    uint heads;
+    uint steps;
+    uint n;
+    uint ch;
+    F32 to;
+} p;
+
+const uint R = 32u;
+
+shared float ks[128];
+shared float red[128];
+
+void main() {
+    uint tiles = p.vd / 32u;
+    uint h = gl_WorkGroupID.x / tiles;
+    uint lid = gl_LocalInvocationID.x;
+    uint lc = lid & 31u;
+    uint rg = lid >> 5;
+    uint j = (gl_WorkGroupID.x % tiles) * 32u + lc;
+    uint r0 = rg * R;
+    uint base = h * p.d * p.vd;
+    uint qn = p.heads * p.d;
+    uint kn = qn * p.steps;
+    float st[R];
+    [[unroll]] for (uint i = 0u; i < R; i++) st[i] = p.state.v[base + (r0 + i) * p.vd + j];
+    for (uint t = 0u; t < p.n; t++) {
+        uint b = t * p.ch;
+        float x = p.al.v[t * p.heads + h] + p.dt.v[h];
+        float sp = x > 20.0 ? x : log(1.0 + exp(x));
+        float decay = exp(p.an.v[h] * sp);
+        [[unroll]] for (uint i = 0u; i < R; i++) st[i] *= decay;
+        for (uint s = 0u; s < p.steps; s++) {
+            barrier();
+            ks[lid] = lid < p.d ? p.mix_.v[b + qn + (s * p.heads + h) * p.d + lid] : 0.0;
+            barrier();
+            float a = 0.0;
+            [[unroll]] for (uint i = 0u; i < R; i++) a += st[i] * ks[r0 + i];
+            red[lid] = a;
+            barrier();
+            a = red[lc] + red[32u + lc] + red[64u + lc] + red[96u + lc];
+            float beta = 1.0 / (1.0 + exp(-p.be.v[t * p.heads * p.steps + s * p.heads + h]));
+            float dv = beta * (p.mix_.v[b + qn + kn + (s * p.heads + h) * p.vd + j] - a);
+            [[unroll]] for (uint i = 0u; i < R; i++) st[i] += ks[r0 + i] * dv;
+        }
+        float o = 0.0;
+        [[unroll]] for (uint i = 0u; i < R; i++) o += st[i] * p.mix_.v[b + h * p.d + r0 + i];
+        barrier();
+        red[lid] = o;
+        barrier();
+        if (rg == 0u) p.o.v[(t * p.heads + h) * p.vd + j] = red[lc] + red[32u + lc] + red[64u + lc] + red[96u + lc];
+    }
+    [[unroll]] for (uint i = 0u; i < R; i++) p.to.v[base + (r0 + i) * p.vd + j] = st[i];
+}

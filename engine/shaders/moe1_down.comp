@@ -1,4 +1,5 @@
 #version 460
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
@@ -50,7 +51,7 @@ float q4k_sub_hs(U32 w, uint row, uint cols, uint j, uint hb) {
     uint shift = 4u * (s & 1u);
     float sum = 0.0;
     float xs = 0.0;
-    for (uint k = 0u; k < 8u; k++) {
+    [[unroll]] for (uint k = 0u; k < 8u; k++) {
         uint q = w.v[qb + k] >> shift;
         for (uint e = 0u; e < 4u; e++) {
             float xv = hs[hb + 4u * k + e];
@@ -92,7 +93,7 @@ void main() {
                 } else {
                     for (uint part = 0u; part < 4u; part++) {
                         dec8x(dw, p.grid, p.kind, p.cols, row, k0, part, v);
-                        for (uint q = 0u; q < 8u; q++) s += v[q] * hs[hb + part * 8u + q];
+                        [[unroll]] for (uint q = 0u; q < 8u; q++) s += v[q] * hs[hb + part * 8u + q];
                     }
                 }
                 acc += uintBitsToFloat(p.tab.v[tb + 7u]) * s;

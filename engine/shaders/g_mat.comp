@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+#include "any.glsl"
+
+layout(constant_id = 1) const uint BANDS = 4u;
+
+layout(push_constant) uniform P {
+    U32 w;
+    F32 sc;
+    U32 grid;
+    F32 x;
+    F32 y;
+    uint cols;
+    uint rows;
+    uint n;
+    uint x_stride;
+    uint y_stride;
+} p;
+
+shared float ws[2048];
+shared float xs[2048];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r0 = gl_WorkGroupID.x * 64u;
+    uint t0 = gl_WorkGroupID.y * 16u * BANDS;
+    uint lr = tid >> 2;
+    uint part = tid & 3u;
+    uint tr = tid & 15u;
+    uint tt = tid >> 4;
+    uint wrow = r0 + lr;
+    uint xtok = t0 + lr;
+    float acc[16];
+    [[unroll]] for (uint i = 0u; i < 16u; i++) acc[i] = 0.0;
+    float v[8];
+    for (uint k0 = 0u; k0 < p.cols; k0 += 32u) {
+        if (wrow < p.rows) any8(p.w, p.sc, p.grid, p.cols, wrow, k0, part, v);
+        else [[unroll]] for (uint e = 0u; e < 8u; e++) v[e] = 0.0;
+        [[unroll]] for (uint e = 0u; e < 8u; e++) ws[(part * 8u + e) * 64u + lr] = v[e];
+        uint xb = xtok * p.x_stride + k0 + part * 8u;
+        bool on = xtok < p.n;
+        if (lr < 16u * BANDS) [[unroll]] for (uint e = 0u; e < 8u; e++) xs[(part * 8u + e) * 64u + lr] = on ? p.x.v[xb + e] : 0.0;
+        barrier();
+        for (uint k = 0u; k < 32u; k++) {
+            uint kb = k * 64u;
+            vec4 a = vec4(ws[kb + tr], ws[kb + tr + 16u], ws[kb + tr + 32u], ws[kb + tr + 48u]);
+            [[unroll]] for (uint j = 0u; j < BANDS; j++) {
+                float b = xs[kb + tt + 16u * j];
+                [[unroll]] for (uint i = 0u; i < 4u; i++) acc[i * 4u + j] += a[i] * b;
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+        uint row = r0 + tr + 16u * i;
+        if (row >= p.rows) continue;
+        [[unroll]] for (uint j = 0u; j < BANDS; j++) {
+            uint tok = t0 + tt + 16u * j;
+            if (tok < p.n) p.y.v[tok * p.y_stride + row] = acc[i * 4u + j];
+        }
+    }
+}

@@ -13,6 +13,7 @@ pub enum ChatStyle {
     Glm,
     Gemma,
     DeepSeek,
+    Template,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -20,12 +21,21 @@ pub struct Pre {
     pub marks: bool,
     pub digits: usize,
     pub o200k: bool,
+    pub kind: u8,
+    pub right: bool,
 }
 
-pub const PRE_QWEN: Pre = Pre { marks: true, digits: 1, o200k: false };
-pub const PRE_LLAMA3: Pre = Pre { marks: false, digits: 3, o200k: false };
-pub const PRE_O200K: Pre = Pre { marks: true, digits: 3, o200k: true };
-pub const PRE_DS: Pre = Pre { marks: true, digits: 0, o200k: false };
+const FREE: u8 = 1;
+const GPT2: u8 = 2;
+
+pub const PRE_QWEN: Pre = Pre { marks: true, digits: 1, o200k: false, kind: 0, right: false };
+pub const PRE_QWEN2: Pre = Pre { marks: false, digits: 1, o200k: false, kind: 0, right: false };
+pub const PRE_LLAMA3: Pre = Pre { marks: false, digits: 3, o200k: false, kind: 0, right: false };
+pub const PRE_O200K: Pre = Pre { marks: true, digits: 3, o200k: true, kind: 0, right: false };
+pub const PRE_DS: Pre = Pre { marks: true, digits: 0, o200k: false, kind: 0, right: false };
+pub const PRE_TEKKEN: Pre = Pre { marks: false, digits: 1, o200k: false, kind: FREE, right: false };
+pub const PRE_TEKKEN3: Pre = Pre { marks: false, digits: 3, o200k: false, kind: FREE, right: true };
+pub const PRE_GPT2: Pre = Pre { marks: false, digits: usize::MAX, o200k: false, kind: GPT2, right: false };
 
 const THINK: [(&str, &str); 7] = [("<think>", "</think>"), ("<|channel>", "<channel|>"), ("<thinking>", "</thinking>"), ("<seed:think>", "</seed:think>"), ("[THINK]", "[/THINK]"), ("<|START_THINKING|>", "<|END_THINKING|>"), ("<|think_start|>", "<|think_end|>")];
 
@@ -43,6 +53,21 @@ pub struct Tokenizer {
     merges: Option<HashMap<Vec<u8>, u32>>,
     byte_ids: Vec<u32>,
     said: Mutex<HashMap<u64, Vec<u32>>>,
+    pub any: Option<Any>,
+}
+
+pub struct Any {
+    pub template: crate::general::jinja::Template,
+    pub stops: Vec<u32>,
+    pub home: String,
+    pub own_tools: bool,
+    pub bos_text: String,
+    pub eos_text: String,
+    pub add_bos: bool,
+    scores: Vec<f32>,
+    front: bool,
+    order: HashMap<Vec<u8>, u32>,
+    heads: HashMap<u8, Vec<(String, u32)>>,
 }
 
 fn byte_chars() -> [char; 256] {
@@ -62,6 +87,8 @@ fn byte_chars() -> [char; 256] {
     }
     out
 }
+
+const PLAIN_TEMPLATE: &str = "{% for m in messages %}{{ '<|im_start|>' + m.role + '\\n' + m.content + '<|im_end|>\\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}";
 
 const TYPE_NORMAL: i64 = 1;
 const TYPE_BYTE: i64 = 6;
@@ -107,7 +134,7 @@ impl Tokenizer {
         }
         let eos = g.u64("tokenizer.ggml.eos_token_id").ok_or("eos token id missing")? as u32;
         let bos = g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32);
-        Ok(Tokenizer { style: ChatStyle::Gemma, thinks: true, lfm_tools: false, pre: PRE_QWEN, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: Some(merges), byte_ids, said: Default::default() })
+        Ok(Tokenizer { style: ChatStyle::Gemma, thinks: true, lfm_tools: false, pre: PRE_QWEN, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: Some(merges), byte_ids, said: Default::default(), any: None })
     }
 
     fn encode_spm_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
@@ -208,7 +235,263 @@ impl Tokenizer {
         let bos = if style == ChatStyle::DeepSeek || head.contains("bos_token") { g.u64("tokenizer.ggml.bos_token_id").map(|v| v as u32) } else { None };
         let lfm_tools = tpl.contains("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_start|>") && specials_by_text.contains_key("<|tool_call_end|>");
         let thinks = THINK.iter().any(|(a, _)| tpl.contains(a));
-        Ok(Tokenizer { style, thinks, lfm_tools, pre, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: None, byte_ids: Vec::new(), said: Default::default() })
+        Ok(Tokenizer { style, thinks, lfm_tools, pre, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: None, byte_ids: Vec::new(), said: Default::default(), any: None })
+    }
+
+    pub fn from_hf_json(path: &std::path::Path) -> Result<Tokenizer, String> {
+        let text = std::fs::read_to_string(path).map_err(|e| format!("The word list cannot be read: {e}"))?;
+        let j = crate::json::parse(&text)?;
+        let Some(crate::json::Json::Obj(vocab)) = j.get("model").and_then(|m| m.get("vocab")) else { return Err("The word list has no words.".into()) };
+        let mut inv: HashMap<char, u8> = HashMap::with_capacity(256);
+        for (b, c) in byte_chars().iter().enumerate() {
+            inv.insert(*c, b as u8);
+        }
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let mut put = |id: usize, b: Vec<u8>| {
+            if pieces.len() <= id {
+                pieces.resize(id + 1, Vec::new());
+            }
+            pieces[id] = b;
+        };
+        let mut ranks = HashMap::with_capacity(vocab.len());
+        for (s, id) in vocab {
+            let Some(id) = id.as_f64().map(|v| v as usize).filter(|v| *v < 1 << 24) else { continue };
+            let mut b = Vec::with_capacity(s.len());
+            for c in s.chars() {
+                match inv.get(&c) {
+                    Some(&x) => b.push(x),
+                    None => b.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+                }
+            }
+            ranks.entry(b.clone()).or_insert(id as u32);
+            put(id, b);
+        }
+        let mut specials_by_text = HashMap::new();
+        for t in j.get("added_tokens").and_then(|a| a.as_arr()).unwrap_or(&[]) {
+            let (Some(s), Some(id)) = (t.str_of("content"), t.num_of("id")) else { continue };
+            specials_by_text.insert(s.to_string(), id as u32);
+            put(id as usize, s.as_bytes().to_vec());
+        }
+        let eos = specials_by_text.get("<|im_end|>").or(specials_by_text.get("<|endoftext|>")).copied().unwrap_or(0);
+        Ok(Tokenizer { style: ChatStyle::Qwen4, thinks: false, lfm_tools: false, pre: PRE_QWEN2, bos: None, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: None, byte_ids: Vec::new(), said: Default::default(), any: None })
+    }
+
+    pub fn open_any(g: &Gguf) -> Result<Tokenizer, String> {
+        let tokens = g.get("tokenizer.ggml.tokens").and_then(|v| v.as_arr()).ok_or("This file has no word list.")?;
+        let types = g.get("tokenizer.ggml.token_type").and_then(|v| v.as_arr());
+        let model = g.str("tokenizer.ggml.model").unwrap_or("gpt2").to_string();
+        let tpl = g.str("tokenizer.chat_template").unwrap_or("").to_string();
+        let template = crate::general::jinja::Template::parse(if tpl.trim().is_empty() { PLAIN_TEMPLATE } else { &tpl }).map_err(|e| format!("The chat format of this model cannot be read: {e}"))?;
+        let bytes = model == "gpt2";
+        if !bytes && !matches!(model.as_str(), "llama" | "gemma4") {
+            return Err(format!("The word list of this model ({model}) is not supported yet."));
+        }
+        let mut inv: HashMap<char, u8> = HashMap::with_capacity(256);
+        for (b, c) in byte_chars().iter().enumerate() {
+            inv.insert(*c, b as u8);
+        }
+        let raw = |s: &str| -> Vec<u8> {
+            let mut out = Vec::with_capacity(s.len());
+            for c in s.chars() {
+                match inv.get(&c) {
+                    Some(&b) => out.push(b),
+                    None => out.extend_from_slice(c.encode_utf8(&mut [0u8; 4]).as_bytes()),
+                }
+            }
+            out
+        };
+        let mut pieces = Vec::with_capacity(tokens.len());
+        let mut ranks = HashMap::with_capacity(tokens.len());
+        let mut specials_by_text = HashMap::new();
+        let mut byte_ids = vec![u32::MAX; 256];
+        let mut heads: HashMap<u8, Vec<(String, u32)>> = HashMap::new();
+        for (id, t) in tokens.iter().enumerate() {
+            let s = t.as_str().ok_or("The word list of this file is damaged.")?;
+            let ty = types.and_then(|a| a.get(id)).and_then(|v| v.as_i64()).unwrap_or(TYPE_NORMAL);
+            let byte = s.strip_prefix("<0x").and_then(|h| h.strip_suffix('>')).and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let (false, true, Some(b)) = (bytes, ty == TYPE_BYTE, byte) {
+                byte_ids[b as usize] = id as u32;
+                pieces.push(vec![b]);
+            } else if ty == TYPE_NORMAL || ty == TYPE_BYTE || ty == 5 {
+                let key = if bytes { raw(s) } else { s.as_bytes().to_vec() };
+                ranks.entry(key.clone()).or_insert(id as u32);
+                pieces.push(if bytes { key } else { s.replace('\u{2581}', " ").into_bytes() });
+            } else {
+                specials_by_text.insert(s.to_string(), id as u32);
+                if let Some(b) = s.bytes().next() {
+                    heads.entry(b).or_default().push((s.to_string(), id as u32));
+                }
+                pieces.push(if bytes || ty == 3 { s.as_bytes().to_vec() } else { s.replace('\u{2581}', " ").into_bytes() });
+            }
+        }
+        heads.values_mut().for_each(|v| v.sort_by_key(|e| std::cmp::Reverse(e.0.len())));
+        let mut merges = HashMap::new();
+        let mut order = HashMap::new();
+        if let Some(arr) = g.get("tokenizer.ggml.merges").and_then(|v| v.as_arr()) {
+            for (rank, m) in arr.iter().enumerate() {
+                let Some(s) = m.as_str() else { continue };
+                let Some(at) = s.char_indices().skip(1).find(|(_, c)| *c == ' ').map(|(i, _)| i) else { continue };
+                let (a, b) = (&s[..at], &s[at + 1..]);
+                if bytes {
+                    order.entry(raw(&format!("{a}{b}"))).or_insert(rank as u32);
+                } else {
+                    let mut key = a.as_bytes().to_vec();
+                    key.push(0xFF);
+                    key.extend_from_slice(b.as_bytes());
+                    merges.entry(key).or_insert(rank as u32);
+                }
+            }
+        }
+        let scores: Vec<f32> = if model == "llama" { g.get("tokenizer.ggml.scores").and_then(|v| v.as_arr()).map(|a| a.iter().map(|v| v.as_f64().unwrap_or(0.0) as f32).collect()).unwrap_or_default() } else { Vec::new() };
+        let pre = match g.str("tokenizer.ggml.pre").unwrap_or("") {
+            "qwen4" | "qwen35" => PRE_QWEN,
+            "qwen2" | "hunyuan" | "deepseek-r1-qwen" | "bailingmoe2" | "bailingmoe" | "stablelm2" | "megrez" => PRE_QWEN2,
+            "gpt-4o" | "o200k" | "inkling2" | "minimax-m2" | "llama4" => PRE_O200K,
+            "joyai-llm" | "deepseek-v3" | "hunyuan-dense" | "hy_v4" => PRE_DS,
+            "tekken" | "pixtral" => PRE_TEKKEN,
+            "tekken-num3" => PRE_TEKKEN3,
+            "gpt-2" | "gpt2" | "granite-docling" | "phi-2" | "olmo" | "mpt" | "starcoder" | "refact" | "command-r" | "smollm" | "codeshell" | "exaone" | "trillion" | "jais" | "default" => PRE_GPT2,
+            _ => PRE_LLAMA3,
+        };
+        let id = |k: &str| g.u64(&format!("tokenizer.ggml.{k}")).map(|v| v as u32).filter(|v| (*v as usize) < tokens.len());
+        let eos = id("eos_token_id").or(id("eot_token_id")).ok_or("This file does not say how an answer ends.")?;
+        let mut stops = vec![eos];
+        stops.extend(id("eot_token_id"));
+        for t in ["<|im_end|>", "<|eot_id|>", "<|eot|>", "<|end_of_turn|>", "<end_of_turn>", "<turn|>", "<|end|>", "<|endoftext|>", "</s>", "<|END_OF_TURN_TOKEN|>", "<|call|>", "<|return|>", "<|eom_id|>", "<|user|>", "<|observation|>", "<\u{ff5c}end\u{2581}of\u{2581}sentence\u{ff5c}>", "<|end_of_text|>", "<|end_of_role|>"] {
+            stops.extend(specials_by_text.get(t));
+        }
+        if crate::general::calls::channels(&tpl) {
+            stops.retain(|t| Some(t) != specials_by_text.get("<|end|>"));
+        }
+        stops.sort();
+        stops.dedup();
+        let word = |i: Option<u32>| i.and_then(|i| tokens[i as usize].as_str()).unwrap_or("").to_string();
+        let bos = id("bos_token_id");
+        let flag = |k: &str| g.get(&format!("tokenizer.ggml.{k}")).and_then(|v| v.as_u64()).map(|v| v != 0);
+        let any = Any {
+            home: String::new(),
+            own_tools: crate::general::calls::writes_tools(&tpl),
+            bos_text: word(bos),
+            eos_text: word(Some(eos)),
+            add_bos: flag("add_bos_token").unwrap_or(model == "llama") && bos.is_some(),
+            scores,
+            front: flag("add_space_prefix").unwrap_or(model == "llama"),
+            order,
+            heads,
+            stops,
+            template,
+        };
+        Ok(Tokenizer { style: ChatStyle::Template, thinks: true, lfm_tools: false, pre, bos, pieces, ranks, specials_by_text, eos, cache: Mutex::new(HashMap::new()), merges: if model == "gemma4" { Some(merges) } else { None }, byte_ids, said: Default::default(), any: Some(any) })
+    }
+
+    pub fn encode_all(&self, text: &str) -> Vec<u32> {
+        let Some(any) = &self.any else { return self.encode(text) };
+        let mut out = Vec::new();
+        if any.add_bos && (any.bos_text.is_empty() || !text.starts_with(&any.bos_text)) {
+            out.extend(self.bos);
+        }
+        for (n, bit) in crate::eyes::cut(text).into_iter().enumerate() {
+            match bit {
+                crate::eyes::Bit::Shot(id) => out.push(id),
+                crate::eyes::Bit::Text(t) => self.scan(t, n == 0, &mut out),
+            }
+        }
+        out
+    }
+
+    fn scan(&self, text: &str, start: bool, out: &mut Vec<u32>) {
+        let Some(any) = &self.any else { return out.extend(self.encode(text)) };
+        let b = text.as_bytes();
+        let (mut from, mut i) = (0, 0);
+        while i < b.len() {
+            let hit = any.heads.get(&b[i]).and_then(|v| v.iter().find(|(s, _)| b[i..].starts_with(s.as_bytes())));
+            if let Some((s, id)) = hit {
+                if i > from {
+                    self.encode_into(&text[from..i], start && from == 0 || any.front, out);
+                }
+                out.push(*id);
+                i += s.len();
+                from = i;
+            } else {
+                i += 1;
+            }
+        }
+        if from < b.len() {
+            self.encode_into(&text[from..], start && from == 0 || any.front, out);
+        }
+    }
+
+    fn encode_into(&self, text: &str, first: bool, out: &mut Vec<u32>) {
+        match &self.any {
+            Some(any) if !any.scores.is_empty() => {
+                let mut t = text.replace(' ', "\u{2581}");
+                if any.front && first {
+                    t.insert(0, '\u{2581}');
+                }
+                self.pairs(&t, &any.scores, out);
+            }
+            _ => out.extend(self.encode(text)),
+        }
+    }
+
+    fn pairs(&self, t: &str, scores: &[f32], out: &mut Vec<u32>) {
+        use std::cmp::{Ordering, Reverse};
+        #[derive(PartialEq)]
+        struct Best(f32, Reverse<usize>, usize, usize);
+        impl Eq for Best {}
+        impl PartialOrd for Best {
+            fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+                Some(self.cmp(o))
+            }
+        }
+        impl Ord for Best {
+            fn cmp(&self, o: &Self) -> Ordering {
+                self.0.total_cmp(&o.0).then(self.1.cmp(&o.1))
+            }
+        }
+        let b = t.as_bytes();
+        let mut at: Vec<(usize, usize)> = t.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+        let n = at.len();
+        let mut next: Vec<usize> = (1..=n).collect();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut heap = std::collections::BinaryHeap::new();
+        let look = |a: (usize, usize), z: (usize, usize)| self.ranks.get(&b[a.0..z.1]).map(|id| scores.get(*id as usize).copied().unwrap_or(0.0));
+        for i in 0..n.saturating_sub(1) {
+            if let Some(s) = look(at[i], at[i + 1]) {
+                heap.push(Best(s, Reverse(i), i + 1, at[i + 1].1 - at[i].0));
+            }
+        }
+        while let Some(Best(_, Reverse(i), j, len)) = heap.pop() {
+            if at[i].0 == at[i].1 || next[i] != j || at[j].1 - at[i].0 != len || at[j].0 == at[j].1 {
+                continue;
+            }
+            at[i].1 = at[j].1;
+            at[j] = (0, 0);
+            next[i] = next[j];
+            if next[j] < n {
+                prev[next[j]] = i;
+            }
+            if next[i] < n {
+                if let Some(s) = look(at[i], at[next[i]]) {
+                    heap.push(Best(s, Reverse(i), next[i], at[next[i]].1 - at[i].0));
+                }
+            }
+            if prev[i] != usize::MAX {
+                let p = prev[i];
+                if let Some(s) = look(at[p], at[i]) {
+                    heap.push(Best(s, Reverse(p), i, at[i].1 - at[p].0));
+                }
+            }
+        }
+        let mut i = 0;
+        while i < n {
+            let part = &b[at[i].0..at[i].1];
+            match self.ranks.get(part) {
+                Some(id) => out.push(*id),
+                None => out.extend(part.iter().map(|b| self.byte_ids[*b as usize]).filter(|v| *v != u32::MAX)),
+            }
+            i = next[i];
+        }
     }
 
     pub fn remember(&self, reasoning: &str, content: &str, calls: &[ToolCall], ids: &[u32]) {
@@ -252,6 +535,13 @@ impl Tokenizer {
     }
 
     pub fn encode(&self, text: &str) -> Vec<u32> {
+        if crate::eyes::marked(text) {
+            return crate::eyes::cut(text).into_iter().flat_map(|bit| match bit {
+                crate::eyes::Bit::Shot(id) => vec![id],
+                crate::eyes::Bit::Text(t) if crate::eyes::marked(t) => self.encode(&t.replace('\u{E000}', "")),
+                crate::eyes::Bit::Text(t) => self.encode(t),
+            }).collect();
+        }
         let mut out = Vec::with_capacity(text.len() / 3 + 1);
         if self.merges.is_some() {
             let norm = text.replace(' ', "\u{2581}");
@@ -301,7 +591,8 @@ impl Tokenizer {
         loop {
             let mut best: Option<(u32, usize)> = None;
             for i in 0..bounds.len().saturating_sub(2) {
-                if let Some(&r) = self.ranks.get(&b[bounds[i]..bounds[i + 2]]) {
+                let part = &b[bounds[i]..bounds[i + 2]];
+                if let Some(&r) = self.any.as_ref().filter(|a| !a.order.is_empty()).map(|a| a.order.get(part)).unwrap_or_else(|| self.ranks.get(part)) {
                     if best.map(|(br, _)| r < br).unwrap_or(true) {
                         best = Some((r, i));
                     }
@@ -606,16 +897,44 @@ fn match_o200k(i: usize, n: usize, at: &dyn Fn(usize) -> char) -> usize {
     run_end - 1
 }
 
+fn match_gpt2(i: usize, n: usize, at: &dyn Fn(usize) -> char) -> usize {
+    let c = at(i);
+    if c == '\'' {
+        let e = contraction(at, i, n);
+        if e > i && (i + 1..e).all(|k| at(k).is_ascii_lowercase()) {
+            return e;
+        }
+    }
+    let j = if c == ' ' && i + 1 < n && !is_s(at(i + 1)) { i + 1 } else { i };
+    let kind = |c: char| if is_l(c) { 1 } else if is_n(c) { 2 } else if is_s(c) { 0 } else { 3 };
+    let k = kind(at(j));
+    if k > 0 {
+        let mut e = j;
+        while e < n && kind(at(e)) == k {
+            e += 1;
+        }
+        return e;
+    }
+    let mut e = i;
+    while e < n && is_s(at(e)) {
+        e += 1;
+    }
+    if e < n && e - i > 1 { e - 1 } else { e }
+}
+
 fn match_at(chars: &[(usize, char)], i: usize, at: &dyn Fn(usize) -> char, pre: Pre) -> usize {
     let n = chars.len();
     let c = at(i);
     if pre.o200k {
         return match_o200k(i, n, at);
     }
+    if pre.kind == GPT2 {
+        return match_gpt2(i, n, at);
+    }
     let is_lm = |c: char| is_l(c) || (pre.marks && is_m(c));
     let is_punct_class = |c: char| !is_s(c) && !is_l(c) && !(pre.marks && is_m(c)) && !is_n(c);
 
-    if c == '\'' && i + 1 < n {
+    if pre.kind != FREE && c == '\'' && i + 1 < n {
         let lower = |k: usize| if i + k < n { at(i + k).to_ascii_lowercase() } else { '\0' };
         let (a, b) = (lower(1), lower(2));
         for (s, len) in [("s", 1), ("t", 1), ("re", 2), ("ve", 2), ("m", 1), ("ll", 2), ("d", 1)] {
@@ -641,11 +960,12 @@ fn match_at(chars: &[(usize, char)], i: usize, at: &dyn Fn(usize) -> char, pre: 
     }
 
     if is_n(c) {
+        let long = if pre.right { 999 } else { pre.digits };
         let mut j = i + 1;
-        while j < n && j - i < pre.digits && is_n(at(j)) {
+        while j < n && j - i < long && is_n(at(j)) {
             j += 1;
         }
-        return j;
+        return if pre.right { i + (j - i - 1) % pre.digits + 1 } else { j };
     }
 
     {
@@ -740,6 +1060,9 @@ pub fn chat_prompt_with(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
 }
 
 pub fn supports_tools(tok: &Tokenizer) -> bool {
+    if tok.any.is_some() {
+        return true;
+    }
     if tok.lfm_tools || tok.style == ChatStyle::DeepSeek {
         return true;
     }
@@ -1088,6 +1411,9 @@ fn lfm_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: 
 }
 
 pub fn close_think(tok: &Tokenizer, ids: &mut Vec<u32>) {
+    if tok.any.is_some() {
+        return crate::general::talk::no_thoughts(tok, ids);
+    }
     let (Some(open), Some(shut)) = (tok.special("<think>"), tok.special("</think>")) else { return };
     match ids.iter().rposition(|t| *t == open) {
         Some(i) if i + 1 == ids.len() => ids.push(shut),
@@ -1101,6 +1427,17 @@ pub fn close_think(tok: &Tokenizer, ids: &mut Vec<u32>) {
 }
 
 pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {
+    let ids = plain_prompt(tok, messages, effort, tools, add_gen)?;
+    if !messages.iter().any(|m| crate::eyes::marked(&m.content)) {
+        return Ok(ids);
+    }
+    Ok(crate::eyes::splice(&ids, ["<|vision_start|>", "<|image_start|>", "<|image>"].iter().find_map(|t| tok.special(t)), tok.special("[IMG_BREAK]"), ["<|vision_end|>", "<|image_end|>", "[IMG_END]", "<image|>"].iter().find_map(|t| tok.special(t))))
+}
+
+fn plain_prompt(tok: &Tokenizer, messages: &[ChatMessage], effort: Effort, tools: Option<&str>, add_gen: bool) -> Result<Vec<u32>, String> {
+    if tok.any.is_some() {
+        return crate::general::talk::prompt(tok, messages, effort, tools, add_gen);
+    }
     if tok.lfm_tools {
         return lfm_prompt(tok, messages, effort, tools, add_gen);
     }
@@ -1227,7 +1564,7 @@ pub fn chat_prompt_full(tok: &Tokenizer, messages: &[ChatMessage], effort: Effor
             ids.push(think_end);
             ids.extend(tok.encode("\n\n"));
         }
-        ChatStyle::QwenPlain | ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::DeepSeek => {}
+        ChatStyle::QwenPlain | ChatStyle::Harmony | ChatStyle::Glm | ChatStyle::Gemma | ChatStyle::DeepSeek | ChatStyle::Template => {}
         ChatStyle::ThinkPlain => {
             if effort == Effort::Off {
                 ids.push(think);

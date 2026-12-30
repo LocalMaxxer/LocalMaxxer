@@ -34,10 +34,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release upload "$TAG" release/LocalMaxxer-linux-x64.tar.gz release/LocalMaxxer-linux-x64.tar.gz.sha256 release/LocalMaxxer-linux-x64.run --clobber
 
-  macos-arm64:
+  macos:
     runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chip: arm64
+            target: aarch64-apple-darwin
+          - chip: x64
+            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
+      - name: Rust target
+        run: rustup target add ${{ matrix.target }}
       - name: glslang
         run: |
           curl -fsSL -o /tmp/glslang.tgz "https://github.com/KhronosGroup/glslang/releases/download/$GLSLANG/glslang-$GLSLANG-macos-universal-release.tar.gz"
@@ -57,8 +67,9 @@ jobs:
       - name: Build and package
         env:
           LMX_SIGN_PASSWORD: ${{ secrets.MAC_SIGN_PASSWORD }}
+          LMX_CHIP: ${{ matrix.chip }}
         run: LMX_SIGN_P12="$RUNNER_TEMP/sign.p12" bash scripts/package-macos.sh
       - name: Upload to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" release/LocalMaxxer-macos-arm64.dmg release/LocalMaxxer-macos-arm64.dmg.sha256 --clobber
+        run: gh release upload "$TAG" release/LocalMaxxer-macos-${{ matrix.chip }}.dmg release/LocalMaxxer-macos-${{ matrix.chip }}.dmg.sha256 --clobber

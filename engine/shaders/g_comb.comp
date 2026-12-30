@@ -1,0 +1,47 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 128) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+
+layout(push_constant) uniform P {
+    F32 part;
+    F32 gate;
+    F32 o;
+    F32 sinks;
+    uint hd;
+    uint ns;
+    uint has_sink;
+    uint n_head;
+} p;
+
+shared float share[128];
+shared float top;
+shared float all;
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uint wide = p.hd + 2u;
+    uint base = h * p.ns * wide;
+    float sink = p.has_sink != 0u ? p.sinks.v[h % p.n_head] : -3.0e38;
+    if (lane == 0u) {
+        top = sink;
+        all = 0.0;
+        for (uint s = 0u; s < p.ns; s++) top = max(top, p.part.v[base + s * wide]);
+        if (p.has_sink != 0u) all = exp(sink - top);
+        for (uint s = 0u; s < p.ns; s++) all += exp(p.part.v[base + s * wide] - top) * p.part.v[base + s * wide + 1u];
+    }
+    barrier();
+    for (uint s = lane; s < min(p.ns, 128u); s += 128u) share[s] = exp(p.part.v[base + s * wide] - top) / all;
+    barrier();
+    for (uint d = lane; d < p.hd; d += 128u) {
+        float acc = 0.0;
+        for (uint s = 0u; s < p.ns; s++) {
+            float w = s < 128u ? share[s] : exp(p.part.v[base + s * wide] - top) / all;
+            acc += w * p.part.v[base + s * wide + 2u + d];
+        }
+        p.o.v[h * p.hd + d] = acc / (1.0 + exp(-p.gate.v[h * p.hd + d]));
+    }
+}

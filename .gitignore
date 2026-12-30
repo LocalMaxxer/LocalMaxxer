@@ -4,6 +4,7 @@ engine/target/
 release/
 *.part
 *.gguf
+!engine/assets/*.gguf
 *.log
 app/ui/js/
 engine/vendor/
