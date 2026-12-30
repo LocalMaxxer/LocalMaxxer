@@ -1605,7 +1605,7 @@ fn main() {
                     }
                 }
                 let t0 = Instant::now();
-                match desktop::act(call) {
+                match desktop::act(call, None) {
                     Ok(text) => println!("{text}\n({} ms)\n", t0.elapsed().as_millis()),
                     Err(e) => {
                         eprintln!("{e}");

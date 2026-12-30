@@ -230,7 +230,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let effort: Effort = store.load<Effort>('effort', store.load<boolean>('thinking', false) ? 'high' : 'off');
   let toolsOn = false;
   const chatTools = (): boolean => current?.tools ?? toolsOn;
-  let permMode = store.load<'bypass' | 'ask'>('permMode', 'bypass');
+  let permMode = store.load<'bypass' | 'ask'>('permMode', 'ask');
   const RESEARCH = { none: { lookups: 0, secs: 0 }, quick: { lookups: 4, secs: 0 }, balanced: { lookups: 8, secs: 0 }, deep: { lookups: 16, secs: 0 } };
   const THINK = { short: 1000, medium: 3000, long: 12000, none: 0 };
   type Research = keyof typeof RESEARCH;

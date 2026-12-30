@@ -171,7 +171,7 @@ function finishRow(row: HTMLElement, s: Step, on: ToolHandlers): HTMLElement {
       h('div', { class: 'tool-ask' },
         h('span', { class: 'ask-text' }, `Allow the AI to ${what}?`),
         h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => on.decide(s, false, false) }, 'Deny'),
-        h('button', { class: 'btn btn-sm btn-ghost', type: 'button', title: 'Allow this kind of action for the rest of this chat', onclick: () => on.decide(s, true, true) }, 'Allow for this chat'),
+        s.kind === 'pc' ? null : h('button', { class: 'btn btn-sm btn-ghost', type: 'button', title: 'Allow this kind of action for the rest of this chat', onclick: () => on.decide(s, true, true) }, 'Allow for this chat'),
         h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => on.decide(s, true, false) }, 'Allow'),
       ),
     );

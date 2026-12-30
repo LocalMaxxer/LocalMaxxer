@@ -3131,8 +3131,11 @@ fn skip_tool(id: &str, cid: &str, call: &tokenizer::ToolCall, title: &str, model
 
 fn args_json(c: &tokenizer::ToolCall) -> Json {
     let mut j = Json::obj();
-    for (k, v) in c.args.iter().filter(|(k, _)| k != "brief") {
-        j.push(k, v.as_str());
+    for (i, (k, v)) in c.args.iter().enumerate().filter(|(_, (k, _))| k != "brief") {
+        // The first of two same-named arguments counts, as in tools::arg. The app would read the last one, which nobody approved.
+        if c.args[..i].iter().all(|a| a.0 != *k) {
+            j.push(k, v.as_str());
+        }
     }
     j
 }
@@ -3140,11 +3143,18 @@ fn args_json(c: &tokenizer::ToolCall) -> Json {
 fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &tools::AgentCfg, always: &mut std::collections::HashSet<String>, rx: &std::sync::mpsc::Receiver<AgentMsg>, cancel: &AtomicBool, focus: &str) -> tools::ToolOut {
     let base = || Json::obj().set("id", id).set("call", cid).set("name", call.name.as_str()).set("kind", tools::kind(&call.name)).set("label", tools::label(&call.name)).set("args", args_json(call));
     ipc::send(&base().set("type", "tool_call"));
-    if tools::needs_approval(call, cfg) && !always.contains(&call.name) {
-        ipc::send(&base().set("type", "tool_ask").set("preview", tools::preview(call, cfg)));
+    let risk = if call.name == "computer" { crate::desktop::risk(call) } else { None };
+    let must = match &risk {
+        // One approval covers one action. It is only kept when that action could not run yet, see below.
+        Some(r) => !always.remove(r),
+        None => tools::needs_approval(call, cfg) && (tools::uploads(call) || !always.contains(&call.name)),
+    };
+    let held = (must && risk.is_some()).then(crate::desktop::hold);
+    if must {
+        ipc::send(&base().set("type", "tool_ask").set("preview", risk.clone().unwrap_or_else(|| tools::preview(call, cfg))));
         match wait_for(rx, cid, cancel) {
             Some(AgentMsg::Decision { allow: true, always: a, .. }) => {
-                if a {
+                if a && risk.is_none() {
                     always.insert(call.name.clone());
                 }
             }
@@ -3158,7 +3168,12 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
     ipc::send(&Json::obj().set("type", "tool_start").set("id", id).set("call", cid));
     let t0 = Instant::now();
     let mut seen = String::new();
-    let out = if call.name == "ask" || call.name == "ask_user" {
+    let out = if let Some(e) = held.and_then(|h| crate::desktop::back(&h, call).err()) {
+        always.extend(risk);
+        tools::ToolOut::err("Computer action not done", e)
+    } else if call.name == "computer" {
+        crate::desktop::tool(call, risk.as_deref())
+    } else if call.name == "ask" || call.name == "ask_user" {
         ipc::send(&base().set("type", "tool_question").set("question", tools::arg(call, "question").unwrap_or("")));
         match wait_for(rx, cid, cancel) {
             Some(AgentMsg::Answer { text, .. }) => tools::ToolOut { ok: true, model: format!("The user answered: {text}"), title: "You answered".into(), detail: text, path: None, added: 0, removed: 0 },
@@ -3735,7 +3750,6 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     let calm = params.effort;
     let mut stuck = 0usize;
     let mut row = (String::new(), 0usize);
-    let mut agreed = false;
     let mut query = String::new();
     let after_web = messages.iter().rposition(|m| m.role == "user").map(|u| messages[..u].iter().any(|m| m.tool_calls.iter().any(|c| tools::kind(&c.name) == "web"))).unwrap_or(false);
     let own = engine.deep.is_some() && !cfg.pc && !video_skill;
@@ -3941,20 +3955,12 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                     continue;
                 }
                 let more = cfg.pc && call.name == "computer" && turn.calls.get(k + 1).map(|c| c.name == "computer").unwrap_or(false);
-                let unasked = cfg.pc && !agreed && tools::arg(call, "confirmed").is_some();
                 let ran_for = Instant::now();
-                let joined = if more || unasked {
+                let joined = more.then(|| {
                     let mut c = call.clone();
-                    if unasked {
-                        c.args.retain(|(k, _)| k != "confirmed");
-                    }
-                    if more {
-                        c.args.push(("brief".into(), "true".into()));
-                    }
-                    Some(c)
-                } else {
-                    None
-                };
+                    c.args.push(("brief".into(), "true".into()));
+                    c
+                });
                 let call = joined.as_ref().unwrap_or(call);
                 let asked = if cfg.pc && call.name == "computer" && tools::arg(call, "action").map(|a| a.trim().eq_ignore_ascii_case("ask")).unwrap_or(false) {
                     let q = tools::arg(call, "question").or(tools::arg(call, "text")).unwrap_or("Should I go on?").to_string();
@@ -4033,9 +4039,6 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 let mut o = run_tool(&id, &cid, room, call, &cfg, &mut always, &rx, &cancel, focus.trim());
                 ran += 1;
                 let told = o.model.clone();
-                if cfg.pc && call.name == "ask" {
-                    agreed = o.ok;
-                }
                 if cfg.pc && call.name == "computer" {
                     if o.ok {
                         let looked = matches!(tools::arg(call, "action").unwrap_or("look").trim().to_lowercase().as_str(), "look" | "wait" | "move");
@@ -4044,7 +4047,9 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                             trouble.clear();
                         }
                     } else {
-                        trouble = o.model.chars().take(300).collect();
+                        // A "no" from the user is an answer, not trouble to fix by trying again.
+                        trouble = if o.model == tools::DECLINED { String::new() } else { o.model.chars().take(300).collect() };
+                        worked = worked || trouble.is_empty();
                         broke = true;
                     }
                     let this = format!("{:?}", call.args);
@@ -5182,4 +5187,49 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
         args = loose_args(rest[e + 1..].split("</function>").next().unwrap_or(""));
     }
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_script(reply: AgentMsg, always: &mut std::collections::HashSet<String>) -> tools::ToolOut {
+        let call = tokenizer::ToolCall { name: "computer".into(), args: vec![("action".into(), "open".into()), ("app".into(), "no-such-file.bat".into())] };
+        let mut cfg = tools::AgentCfg::new(std::env::temp_dir());
+        cfg.pc = true;
+        cfg.bypass = true;
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(reply).unwrap();
+        run_tool("t", "c", 8000, &call, &cfg, always, &rx, &AtomicBool::new(false), "")
+    }
+
+    #[test]
+    fn a_risky_pc_step_runs_only_after_allow() {
+        let mut always = std::collections::HashSet::from(["computer".to_string()]);
+        let deny = AgentMsg::Decision { call: "c".into(), allow: false, always: false };
+        assert_eq!(open_script(deny, &mut always).model, tools::DECLINED);
+        let answer = AgentMsg::Answer { call: "c".into(), text: "yes".into() };
+        assert_eq!(open_script(answer, &mut always).model, tools::DECLINED, "an answer to a question is not an approval");
+    }
+
+    #[test]
+    fn an_upload_always_asks_and_doubled_arguments_do_not_reach_the_app() {
+        let call = |args: &[(&str, &str)]| tokenizer::ToolCall { name: "browser".into(), args: args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
+        let mut always = std::collections::HashSet::from(["browser".to_string()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(AgentMsg::Decision { call: "c".into(), allow: false, always: false }).unwrap();
+        let cfg = tools::AgentCfg::new(std::env::temp_dir());
+        let out = run_tool("t", "c", 8000, &call(&[("action", "upload"), ("path", "a.txt")]), &cfg, &mut always, &rx, &AtomicBool::new(false), "");
+        assert_eq!(out.model, tools::DECLINED);
+        assert_eq!(args_json(&call(&[("action", "read"), ("action", "click")])).to_string(), r#"{"action":"read"}"#);
+    }
+
+    #[test]
+    #[ignore = "touches the desktop"]
+    fn an_allowed_pc_step_is_not_remembered() {
+        let mut always = std::collections::HashSet::new();
+        let out = open_script(AgentMsg::Decision { call: "c".into(), allow: true, always: true }, &mut always);
+        assert!(out.model.contains("could not open"), "{}", out.model);
+        assert!(always.is_empty());
+    }
 }

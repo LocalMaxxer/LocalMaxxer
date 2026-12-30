@@ -813,7 +813,7 @@ mod imp {
         Ok(w.1)
     }
 
-    fn program(h: isize) -> String {
+    pub fn program(h: isize) -> String {
         unsafe {
             let mut pid = 0u32;
             GetWindowThreadProcessId(h, &mut pid);
@@ -1461,6 +1461,15 @@ fn focused() -> Option<Item> {
 }
 
 fn in_terminal() -> bool {
+    #[cfg(windows)]
+    let t = {
+        let (h, title) = imp::front();
+        if ["windowsterminal", "cmd", "powershell", "pwsh", "powershell_ise", "conhost", "openconsole", "wsl", "bash", "mintty"].contains(&imp::program(h).as_str()) {
+            return true;
+        }
+        title.to_lowercase()
+    };
+    #[cfg(not(windows))]
     let t = LAST_TITLE.lock().unwrap_or_else(|e| e.into_inner()).to_lowercase();
     if cfg!(target_os = "macos") && [" - warp", " - ghostty", " - hyper"].iter().any(|w| t.ends_with(w)) {
         return true;
@@ -1649,10 +1658,10 @@ fn risky_shortcut(path: &str) -> bool {
 }
 
 fn risky_open(target: &str) -> bool {
-    let l = target.trim().trim_matches('"').to_lowercase();
+    let l = target.trim().trim_matches('"').trim_end_matches(['.', ' ']).to_lowercase();
     let base = l.rsplit(['\\', '/']).next().unwrap_or(&l).to_string();
     let stem = base.trim_end_matches(".exe");
-    if ["cmd", "powershell", "pwsh", "wt", "regedit", "bash", "wsl", "diskpart", "format", "msiexec", "control", "gpedit.msc", "services.msc", "diskmgmt.msc", "sh", "zsh", "sudo", "terminal", "gnome-terminal", "konsole", "xterm", "iterm", "kitty", "alacritty", "rm", "dd", "mkfs", "gparted", "disk utility"].contains(&stem) {
+    if ["cmd", "powershell", "pwsh", "powershell_ise", "conhost", "windowsterminal", "wt", "regedit", "bash", "wsl", "diskpart", "format", "msiexec", "control", "gpedit.msc", "services.msc", "diskmgmt.msc", "sh", "zsh", "sudo", "terminal", "gnome-terminal", "konsole", "xterm", "iterm", "kitty", "alacritty", "rm", "dd", "mkfs", "gparted", "disk utility"].contains(&stem) {
         return true;
     }
     if cfg!(target_os = "macos") && ["script editor", "automator", "warp", "ghostty", "hyper", "migration assistant", "keychain access", "directory utility"].contains(&stem.trim_end_matches(".app")) {
@@ -1685,15 +1694,142 @@ fn clean_page() -> Result<&'static str, String> {
     Err(format!("this window already holds a text of the user with {n} characters, so nothing was typed. Open a new document in it first, or ask the user"))
 }
 
-pub fn act(c: &ToolCall) -> Result<String, String> {
+fn at_point(x: i32, y: i32) -> Option<Item> {
+    let last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let area = |r: &[i32; 4]| (r[2] - r[0]) as i64 * (r[3] - r[1]) as i64;
+    last.items.iter().map(|(_, i)| i).chain(last.hidden.iter()).filter(|i| !matches!(i.role, "document" | "pane" | "group") && holds(&i.rect, x, y)).min_by_key(|i| area(&i.rect)).cloned()
+}
+
+fn holds(r: &[i32; 4], x: i32, y: i32) -> bool {
+    x >= r[0] && x < r[2] && y >= r[1] && y < r[3]
+}
+
+// LAST can be older than the screen when several steps run in one go, so ask the screen itself.
+fn focused_now() -> Option<Item> {
+    imp::observe().map(|v| v.items.into_iter().find(|i| i.focused)).unwrap_or_else(|_| focused())
+}
+
+fn risky_item(i: &Item) -> Option<&'static str> {
+    if matches!(i.role, "field" | "document") || cfg!(target_os = "macos") && i.role == "menuitem" && i.name.trim() == "Format" {
+        return None;
+    }
+    risky_name(&i.name)
+}
+
+fn risky_keys(keys: &str) -> Option<String> {
+    let has = |w: &[&str]| keys.split(['+', ',']).any(|p| w.contains(&p));
+    let deletes = has(&["delete", "del"]) || cfg!(target_os = "macos") && keys.contains("cmd+") && has(&["backspace"]);
+    if deletes && keys.contains("shift+") {
+        return Some("It can delete things for good.".into());
+    }
+    if !deletes && !has(&["enter", "return", "space"]) {
+        return None;
+    }
+    let f = focused_now();
+    if deletes {
+        return (!f.map(|i| matches!(i.role, "field" | "document")).unwrap_or(false)).then(|| "Outside a text box this can delete files or items.".into());
+    }
+    let f = f?;
+    risky_item(&f).map(|w| format!("The selected control \"{}\" looks like it could {w} something.", f.name))
+}
+
+/// What the user has to allow before this action may run, in words for them. None when it needs no approval.
+/// Nothing the model says counts as approval; only `act` with this exact text goes ahead.
+pub fn risk(c: &ToolCall) -> Option<String> {
+    let action = arg(c, "action").unwrap_or("look").trim().to_lowercase();
+    if !matches!(action.as_str(), "click" | "double_click" | "right_click" | "type" | "key" | "keys" | "hotkey" | "open") {
+        return None;
+    }
+    if action == "open" {
+        let what = arg(c, "app").or(arg(c, "text")).unwrap_or("").trim().to_string();
+        if what.is_empty() || site_of(&what).is_some() {
+            return None;
+        }
+        let shortcut = || cfg!(windows).then(|| resolve_app(&what)).filter(|t| *t != what && t.to_lowercase().ends_with(".lnk") && risky_shortcut(t));
+        return (risky_open(&what) || shortcut().is_some()).then(|| format!("Open {what}\nIt can run commands or change the system."));
+    }
+    imp::real_foreground();
+    let window = front().1;
+    let terminal = in_terminal();
+    let spot = || target(c, "id", "x", "y").ok().and_then(|((x, y), it)| it.or_else(|| at_point(x, y)));
+    match action.as_str() {
+        "type" => {
+            let text = arg(c, "text").unwrap_or("");
+            let enter = yes(c, "enter") || text.contains('\n');
+            if terminal {
+                return Some(format!("Type into the command window \"{window}\"{}:\n{text}", if enter { " and press Enter" } else { "" }));
+            }
+            let it = if arg(c, "id").is_some() { spot() } else { enter.then(focused_now).flatten() };
+            let it = it?;
+            risky_item(&it).map(|w| format!("Type \"{text}\" on \"{}\" in \"{window}\"\nThat control looks like it could {w} something.", it.name))
+        }
+        "key" | "keys" | "hotkey" => {
+            let steps = key_steps(arg(c, "keys").or(arg(c, "text")).unwrap_or("")).ok()?;
+            let keys = imp::adapt_keys(&steps.iter().map(|g| g.join("+")).collect::<Vec<_>>().join(",")).to_lowercase().replace(' ', "");
+            if matches!(keys.as_str(), "alt+f4" | "cmd+q" | "esc" | "escape") {
+                return None;
+            }
+            if terminal {
+                return Some(format!("Press {keys} in the command window \"{window}\"\nKeys there can run commands."));
+            }
+            risky_keys(&keys).map(|why| format!("Press {keys} in \"{window}\"\n{why}"))
+        }
+        _ => {
+            if terminal && (action == "right_click" || arg(c, "button") == Some("right")) {
+                return Some(format!("Right-click in the command window \"{window}\"\nThat can paste and run commands."));
+            }
+            let it = spot()?;
+            risky_item(&it).map(|w| format!("Click \"{}\" in \"{window}\"\nIt looks like it could {w} something.", it.name))
+        }
+    }
+}
+
+/// The window an approval is asked for.
+pub fn hold() -> (isize, String) {
+    imp::real_foreground();
+    front()
+}
+
+/// Asking brings LocalMaxxer to the front, so put the old window back and check that the target is still there.
+pub fn back(held: &(isize, String), c: &ToolCall) -> Result<(), String> {
+    let same = |now: &(isize, String)| if cfg!(windows) { now.0 == held.0 } else { now.1 == held.1 };
+    let t0 = Instant::now();
+    while !same(&front()) {
+        if STOP.load(Ordering::SeqCst) {
+            return Err("stopped: the user pressed Esc".into());
+        }
+        if t0.elapsed() > Duration::from_secs(3) {
+            return Err(format!("the user allowed this, but \"{}\" did not come back to the front. Focus it and repeat the same action; it is already allowed once", held.1));
+        }
+        #[cfg(windows)]
+        imp::raise(held.0);
+        #[cfg(not(windows))]
+        let _ = imp::focus(&held.1);
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_millis(250));
+    if matches!(arg(c, "action").unwrap_or("").trim().to_lowercase().as_str(), "open" | "key" | "keys" | "hotkey") {
+        return Ok(());
+    }
+    let Ok(((x, y), it)) = target(c, "id", "x", "y") else { return Ok(()) };
+    let Some(it) = it.or_else(|| at_point(x, y)) else { return Ok(()) };
+    if imp::observe()?.items.iter().any(|i| i.role == it.role && i.name == it.name && holds(&i.rect, x, y)) {
+        return Ok(());
+    }
+    Err(format!("the user allowed this, but \"{}\" is gone; menus close when another window opens. Bring it back and repeat the same action; it is already allowed once", it.name))
+}
+
+pub fn act(c: &ToolCall, approved: Option<&str>) -> Result<String, String> {
     if STOP.load(Ordering::SeqCst) {
         return Err("stopped: the user pressed Esc".into());
+    }
+    if let Some(r) = risk(c).filter(|r| approved != Some(r.as_str())) {
+        return Err(if approved.is_some() { "the screen changed after the user allowed this, so it was not done. Look again, then repeat it".into() } else { format!("this needs the user's approval: {r}") });
     }
     let action = arg(c, "action").unwrap_or("look").trim().to_lowercase();
     let fresh = if matches!(action.as_str(), "look" | "observe" | "screen" | "wait") { false } else { JUST_OPENED.swap(false, Ordering::SeqCst) };
     imp::real_foreground();
     let brief = yes(c, "brief");
-    let confirmed = yes(c, "confirmed");
     let settle = |ms: u64| std::thread::sleep(Duration::from_millis(ms));
     let before = front();
     let done = match action.as_str() {
@@ -1703,14 +1839,6 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
         }
         "click" | "double_click" | "right_click" => {
             let ((x, y), it) = target(c, "id", "x", "y")?;
-            if let Some(it) = &it {
-                let menu = cfg!(target_os = "macos") && it.role == "menuitem" && it.name.trim() == "Format";
-                if let Some(w) = risky_name(&it.name).filter(|_| !menu) {
-                    if !confirmed {
-                        return Err(format!("\"{}\" looks like it could {w} something. Ask the user first with ask, then repeat this click with confirmed=true.", it.name));
-                    }
-                }
-            }
             let button = if action == "right_click" { "right" } else { arg(c, "button").unwrap_or("left") };
             let count = if action == "double_click" { 2 } else { num(c, "count").unwrap_or(1).clamp(1, 3) as u32 };
             let pressed = button == "left" && count == 1 && it.as_ref().map(imp::press).unwrap_or(false);
@@ -1727,14 +1855,11 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
         "type" => {
             let text = arg(c, "text").unwrap_or("");
             let enter = yes(c, "enter");
-            if in_terminal() && !confirmed {
-                return Err("this is a command window, where typed text can run commands. Tell the user the exact command with ask, then repeat with confirmed=true.".into());
-            }
             #[cfg(target_os = "macos")]
             if num(c, "id").is_none() && imp::secure() {
                 return Err("that is a password field; the user types passwords themselves".into());
             }
-            let apart = if fresh && !confirmed { clean_page()? } else { "" };
+            let apart = if fresh && approved.is_none() { clean_page()? } else { "" };
             let mut placed = false;
             if num(c, "id").is_some() {
                 let ((x, y), it) = target(c, "id", "x", "y")?;
@@ -1778,28 +1903,6 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
             if ["win", "win+r", "win+s", "win+q", "win+e", "ctrl+esc", "cmd+space"].contains(&low.as_str()) {
                 return Err("shortcuts to find or start things are not needed: use action open with the name of the app, file, folder or website".into());
             }
-            if (low.contains("shift+delete") || low.contains("shift+del")) && !confirmed {
-                return Err(format!("{spec} can delete things for good. Ask the user first, then repeat with confirmed=true."));
-            }
-            let parts: Vec<String> = low.split(['+', ',']).map(str::to_string).collect();
-            if !confirmed {
-                let f = focused();
-                let in_text = f.as_ref().map(|i| matches!(i.role, "field" | "document")).unwrap_or(false);
-                if cfg!(target_os = "macos") && !in_text && low.contains("cmd+") && parts.iter().any(|p| p == "backspace") {
-                    return Err("this moves files to the Trash or empties it. Ask the user first, then repeat with confirmed=true.".into());
-                }
-                if parts.iter().any(|p| p == "delete" || p == "del") && !in_text {
-                    return Err("Delete outside a text box can delete files or items. Ask the user first, then repeat with confirmed=true.".into());
-                }
-                if parts.iter().any(|p| p == "enter" || p == "return" || p == "space") {
-                    if let Some(w) = f.as_ref().and_then(|i| if matches!(i.role, "field" | "document") { None } else { risky_name(&i.name) }) {
-                        return Err(format!("the focused control \"{}\" could {w} something. Ask the user first, then repeat with confirmed=true.", f.map(|i| i.name).unwrap_or_default()));
-                    }
-                }
-                if in_terminal() && parts.iter().any(|p| p == "enter" || p == "return") {
-                    return Err("pressing Enter in a command window runs a command. Ask the user first, then repeat with confirmed=true.".into());
-                }
-            }
             #[cfg(target_os = "linux")]
             imp::input_ready("keys")?;
             for (k, group) in spec.split(", ").enumerate() {
@@ -1809,6 +1912,9 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 }
                 if k > 0 {
                     settle(70);
+                    if risky_keys(&group.to_lowercase()).is_some() {
+                        return Err(format!("stopped before {group}: the keys before it moved to something it could delete, send or change. Send {group} on its own, so the user can allow it"));
+                    }
                 }
                 imp::chord(&vks);
             }
@@ -1850,17 +1956,11 @@ pub fn act(c: &ToolCall) -> Result<String, String> {
                 return Err("say which app, file or website to open".into());
             }
             let site = site_of(&what);
-            if site.is_none() && risky_open(&what) && !confirmed {
-                return Err(format!("opening {what} can run commands or change the system. Ask the user first, then repeat with confirmed=true."));
-            }
             let target = match &site {
                 Some(url) => url.clone(),
                 None if cfg!(windows) => resolve_app(&what),
                 None => what.clone(),
             };
-            if target != what.trim() && target.to_lowercase().ends_with(".lnk") && risky_shortcut(&target) && !confirmed {
-                return Err(format!("opening {what} can run commands or change the system. Ask the user first, then repeat with confirmed=true."));
-            }
             let had = all_windows();
             imp::open(&target).map_err(|_| format!("could not open {what}. Use the app's name as it appears in the Start menu or app list, a full file path, or a website address like example.com"))?;
             #[cfg(target_os = "linux")]
@@ -1973,7 +2073,7 @@ fn scroll_place() -> (i32, i32) {
     last.items.iter().map(|(_, i)| i).find(|i| i.role == "document" || i.role == "pane").map(|i| ((i.rect[0] + i.rect[2]) / 2, (i.rect[1] + i.rect[3]) / 2)).unwrap_or((600, 400))
 }
 
-pub fn tool(c: &ToolCall) -> ToolOut {
+pub fn tool(c: &ToolCall, approved: Option<&str>) -> ToolOut {
     let action = arg(c, "action").unwrap_or("look").to_string();
     let title = match action.as_str() {
         "click" | "double_click" | "right_click" => "Clicked".to_string(),
@@ -1987,7 +2087,7 @@ pub fn tool(c: &ToolCall) -> ToolOut {
         "wait" => "Waited".to_string(),
         _ => "Looked at the screen".to_string(),
     };
-    match act(c) {
+    match act(c, approved) {
         Ok(text) => {
             let first = text.lines().next().unwrap_or("").to_string();
             let title = if first.starts_with("Clicked ") { first.trim_end_matches('.').to_string() } else { title };
@@ -1996,5 +2096,29 @@ pub fn tool(c: &ToolCall) -> ToolOut {
             ToolOut { ok: true, model: text.clone(), title, detail: first, path: None, added: 0, removed: 0 }
         }
         Err(e) => ToolOut::err("Computer action not done", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(args: &[(&str, &str)]) -> ToolCall {
+        ToolCall { name: "computer".into(), args: args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }
+    }
+
+    #[test]
+    fn risky_steps_need_the_users_ok() {
+        let item = |name: &str, rect| Item { role: "button", name: name.into(), rect, focused: false, password: false, key: String::new() };
+        LAST.lock().unwrap().items = vec![(1, item("Delete", [0, 0, 50, 20])), (2, item("Cancel", [60, 0, 110, 20]))];
+        let delete = call(&[("action", "click"), ("id", "1"), ("confirmed", "true")]);
+        assert!(risk(&delete).is_some());
+        assert!(risk(&call(&[("action", "click"), ("x", "10"), ("y", "10")])).is_some(), "a click by position is checked too");
+        assert!(risk(&call(&[("action", "click"), ("id", "2")])).is_none());
+        assert!(risk(&call(&[("action", "open"), ("app", "no-such-file.bat")])).is_some());
+        assert!(risk(&call(&[("action", "open"), ("app", "cmd.exe.")])).is_some());
+        assert!(risk(&call(&[("action", "open"), ("app", "example.com")])).is_none());
+        assert!(act(&delete, None).unwrap_err().contains("approval"), "the model cannot confirm for the user");
+        assert!(act(&delete, Some("something else")).is_err(), "an approval only covers what the user saw");
     }
 }
