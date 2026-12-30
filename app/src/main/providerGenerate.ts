@@ -101,6 +101,8 @@ export interface EngineBridgeDeps {
   send: (msg: Record<string, unknown>) => boolean;
   listDownloaded: () => Promise<DownloadedModelLike[]> | DownloadedModelLike[];
   nextId?: () => string;
+  /** Provider context-length setting (tokens). Undefined = engine default. */
+  context?: () => number | undefined;
 }
 
 /** An error that maps directly onto an OpenAI-style error response. */
@@ -502,6 +504,7 @@ export class EngineChatBridge {
         // presence is what turns the engine's tool execution on.
         plain: true,
         ...(request.maxTokens !== undefined ? { max_tokens: request.maxTokens } : {}),
+        ...((this.deps.context?.()) !== undefined ? { context: this.deps.context?.() } : {}),
         ...(request.clientTools ? { client_tools: request.clientTools } : {}),
       };
       let sent = false;

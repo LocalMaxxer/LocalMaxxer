@@ -2021,6 +2021,22 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             renderModels();
           }, { cls: 'sel-plain', width: 240 })),
           setRow('Port', 'The port the server listens on. Changing it restarts the server.', portInput),
+          setRow('Context length', 'How much conversation app requests can send the model at once. Larger uses more memory, and the model reloads on the next request after a change.', select(
+            CTX_STEPS.map((s) => ({ value: String(s), label: `${ctxLabel(s)} context` })),
+            String(providerCfg?.context ?? 32768),
+            async (v) => {
+              const s = await window.lmx.provider({ context: Number(v) });
+              if (!s) {
+                toast('Provider server is unavailable.');
+                renderModels();
+                return;
+              }
+              providerCfg = s;
+              if (s.error) toast(s.error);
+              renderModels();
+            },
+            { cls: 'sel-plain', width: 200 },
+          )),
           setRow('Base URL', providerUrl, copyButton(() => providerUrl)),
           providerCfg?.bind === 'all' ? h('div', { class: 'set-note' }, icon('alert', 14), 'Plain HTTP over your network: anyone on the network who has an API key can use your model, and the traffic is unencrypted. Use a VPN or an HTTPS proxy before exposing it to the internet.') : null,
           setRow('API keys', 'Apps must send one of these keys to use the server. Create a key per app so you can revoke it later.', h('button', {

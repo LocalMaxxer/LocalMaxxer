@@ -54,7 +54,7 @@ export interface LmxBridge {
   copy(text: string): Promise<boolean>;
   openLink(url: string): Promise<boolean>;
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
-  provider(patch?: Partial<Pick<ProviderSettings, 'enabled' | 'bind' | 'port'>>): Promise<ProviderSettings | null>;
+  provider(patch?: Partial<Pick<ProviderSettings, 'enabled' | 'bind' | 'port' | 'context'>>): Promise<ProviderSettings | null>;
   providerKeys(req: ProviderKeysRequest): Promise<ProviderKeysResult>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean }): Promise<{ maxSpeed: boolean } | null>;
@@ -111,6 +111,7 @@ export interface ProviderSettings {
   enabled: boolean;
   bind: 'localhost' | 'all';
   port: number;
+  context: number;
   running: boolean;
   host?: string;
   boundPort?: number;

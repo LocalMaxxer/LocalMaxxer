@@ -91,6 +91,8 @@ interface Settings {
     /** Bind choice: 'localhost' (127.0.0.1) or 'all' (0.0.0.0, LAN/internet). */
     bind?: 'localhost' | 'all';
     port?: number;
+    /** Context length (tokens) for provider generations. */
+    context?: number;
   };
 }
 
@@ -135,6 +137,7 @@ const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData
 // turn on LocalMaxxer's tool execution.
 const providerBridge = new EngineChatBridge({
   send: (m) => engine?.send(m) ?? false,
+  context: () => settings.provider?.context,
   listDownloaded: async () =>
     (await downloads.list())
       .filter((s) => s.status === 'done' && !s.drafter)
@@ -837,26 +840,30 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         .find((i) => i && i.family === 'IPv4' && !i.internal);
       return lan?.address;
     };
-    const applyProviderSettings = async (): Promise<{ enabled: boolean; bind: string; port: number; running: boolean; host?: string; boundPort?: number; error?: string }> => {
+    const applyProviderSettings = async (): Promise<{ enabled: boolean; bind: string; port: number; context: number; running: boolean; host?: string; boundPort?: number; error?: string }> => {
       const bind = settings.provider?.bind === 'all' ? 'all' : 'localhost';
       const port = settings.provider?.port ?? 11434;
+      const context = settings.provider?.context ?? 32768;
       await providerServer.stop().catch(() => undefined);
-      if (!providerEnabled()) return { enabled: false, bind, port, running: false, host: providerDisplayHost(bind) };
+      if (!providerEnabled()) return { enabled: false, bind, port, context, running: false, host: providerDisplayHost(bind) };
       try {
         const addr = await providerServer.start();
-        return { enabled: true, bind, port, running: true, host: providerDisplayHost(bind) ?? addr.host, boundPort: addr.port };
+        return { enabled: true, bind, port, context, running: true, host: providerDisplayHost(bind) ?? addr.host, boundPort: addr.port };
       } catch (err) {
-        return { enabled: true, bind, port, running: false, host: providerDisplayHost(bind), error: err instanceof Error ? err.message : String(err) };
+        return { enabled: true, bind, port, context, running: false, host: providerDisplayHost(bind), error: err instanceof Error ? err.message : String(err) };
       }
     };
     ipcMain.handle('lmx:provider', async (e, patch: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
       if (patch && typeof patch === 'object') {
-        const p = patch as { enabled?: unknown; bind?: unknown; port?: unknown };
+        const p = patch as { enabled?: unknown; bind?: unknown; port?: unknown; context?: unknown };
         const cur = settings.provider ?? {};
         if (typeof p.enabled === 'boolean') cur.enabled = p.enabled;
         if (p.bind === 'localhost' || p.bind === 'all') cur.bind = p.bind;
         if (typeof p.port === 'number' && Number.isInteger(p.port) && p.port >= 1 && p.port <= 65535) cur.port = p.port;
+        if (typeof p.context === 'number' && Number.isFinite(p.context)) {
+          cur.context = Math.round(Math.min(1048576, Math.max(2048, p.context)));
+        }
         settings = { ...settings, provider: cur };
         saveSettings(settings);
         return applyProviderSettings();
@@ -867,6 +874,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         enabled: providerEnabled(),
         bind,
         port: settings.provider?.port ?? 11434,
+        context: settings.provider?.context ?? 32768,
         running: providerServer.running,
         host: providerDisplayHost(bind) ?? addr?.host,
         ...(addr ? { boundPort: addr.port } : {}),
