@@ -12,7 +12,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.main.json && tsc -p tsconfig.renderer.json",
     "typecheck": "tsc -p tsconfig.main.json --noEmit && tsc -p tsconfig.renderer.json --noEmit",
-    "test": "node --test"
+    "test": "npm run build && node --test --test-force-exit"
   },
   "devDependencies": {
     "@types/node": "24.19.2",

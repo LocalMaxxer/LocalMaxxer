@@ -1734,8 +1734,12 @@ fn writes(group: &str) -> bool {
 
 /// Whether text typed now would land in a password field. Tab and Enter can move on to one that is not focused yet.
 fn into_password(text: &str) -> bool {
+    imp::observe().map(|v| password_in(&v.items, text)).unwrap_or_else(|_| focused().is_some_and(|i| i.password))
+}
+
+fn password_in(items: &[Item], text: &str) -> bool {
     let moves = text.contains(['\t', '\n']);
-    imp::observe().map(|v| v.items.iter().any(|i| i.password && (i.focused || moves))).unwrap_or_else(|_| focused().is_some_and(|i| i.password))
+    items.iter().any(|i| i.password && (i.focused || moves))
 }
 
 fn risky_keys(keys: &str) -> Option<String> {
@@ -2179,5 +2183,13 @@ mod tests {
         assert!(!["tab", "enter", "ctrl+a", "shift+tab", "f4"].iter().any(|k| writes(k)));
         assert!(act(&delete, None).unwrap_err().contains("approval"), "the model cannot confirm for the user");
         assert!(act(&delete, Some("something else")).is_err(), "an approval only covers what the user saw");
+    }
+
+    #[test]
+    fn text_does_not_land_in_a_password_field() {
+        let field = |password, focused| Item { role: "field", name: String::new(), rect: [0, 0, 50, 20], focused, password, key: String::new() };
+        assert!(password_in(&[field(true, true)], "hello"));
+        assert!(password_in(&[field(false, true), field(true, false)], "name\tsecret"), "Tab moves on to the password field");
+        assert!(!password_in(&[field(false, true), field(true, false)], "name"));
     }
 }

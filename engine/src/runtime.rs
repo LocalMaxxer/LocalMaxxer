@@ -5193,8 +5193,9 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
 mod tests {
     use super::*;
 
-    fn open_script(reply: AgentMsg, always: &mut std::collections::HashSet<String>) -> tools::ToolOut {
-        let call = tokenizer::ToolCall { name: "computer".into(), args: vec![("action".into(), "open".into()), ("app".into(), "no-such-file.bat".into())] };
+    /// The model claims that the user agreed. Only the reply given here is the user's.
+    fn pc_step(action: &str, what: &str, reply: AgentMsg, always: &mut std::collections::HashSet<String>) -> tools::ToolOut {
+        let call = tokenizer::ToolCall { name: "computer".into(), args: [("action", action), ("app", what), ("confirmed", "true")].map(|(k, v)| (k.to_string(), v.to_string())).to_vec() };
         let mut cfg = tools::AgentCfg::new(std::env::temp_dir());
         cfg.pc = true;
         cfg.bypass = true;
@@ -5207,9 +5208,17 @@ mod tests {
     fn a_risky_pc_step_runs_only_after_allow() {
         let mut always = std::collections::HashSet::from(["computer".to_string()]);
         let deny = AgentMsg::Decision { call: "c".into(), allow: false, always: false };
-        assert_eq!(open_script(deny, &mut always).model, tools::DECLINED);
+        assert_eq!(pc_step("open", "no-such-file.bat", deny, &mut always).model, tools::DECLINED);
         let answer = AgentMsg::Answer { call: "c".into(), text: "yes".into() };
-        assert_eq!(open_script(answer, &mut always).model, tools::DECLINED, "an answer to a question is not an approval");
+        assert_eq!(pc_step("open", "no-such-file.bat", answer, &mut always).model, tools::DECLINED, "an answer to a question is not an approval");
+    }
+
+    #[test]
+    fn opening_and_closing_ask_the_user_first() {
+        for (action, what) in [("open", "no-such-app-lmx"), ("close", "no-such-window-lmx")] {
+            let deny = AgentMsg::Decision { call: "c".into(), allow: false, always: false };
+            assert_eq!(pc_step(action, what, deny, &mut Default::default()).model, tools::DECLINED, "{action} did not ask");
+        }
     }
 
     #[test]
@@ -5228,7 +5237,7 @@ mod tests {
     #[ignore = "touches the desktop"]
     fn an_allowed_pc_step_is_not_remembered() {
         let mut always = std::collections::HashSet::new();
-        let out = open_script(AgentMsg::Decision { call: "c".into(), allow: true, always: true }, &mut always);
+        let out = pc_step("open", "no-such-file.bat", AgentMsg::Decision { call: "c".into(), allow: true, always: true }, &mut always);
         assert!(out.model.contains("could not open"), "{}", out.model);
         assert!(always.is_empty());
     }
