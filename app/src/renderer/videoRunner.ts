@@ -1,4 +1,4 @@
-import { PC } from './dom.js';
+const PC = /Mac/i.test(navigator.platform) ? 'Mac' : 'PC';
 import { AudioTrack, VideoTrack, avcLevel, mux, vp9Config } from './mp4.js';
 import { KIT, KIT_ANIMALS, PROBE, takeNotes, wrapText } from './videoKit.js';
 import { mixAudio } from './videoAudio.js';
