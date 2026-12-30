@@ -14,11 +14,11 @@ const DEEP: [string, string] = ['deepseek-v4.1-flash', 'ud_iq1_s'];
 export function tiers(): Tier[] {
   const lfm = variantsOf('lfm2.5-8b-a1b').find((x) => x.status === 'done')?.variant ?? 'LiquidAI-Q4_K_M';
   return [
-    { ram: 128, title: '128 GB RAM or more', picks: [['qwen4-35b-a3b', 'q8_0'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
-    { ram: 64, title: '64 GB RAM', picks: [['qwen4-35b-a3b', 'q8_0'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
-    { ram: 32, title: '32 GB RAM', picks: [['qwen4-35b-a3b', 'ud_q5_k_m'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
-    { ram: 24, title: '24 GB RAM', picks: [['qwen4-35b-a3b', 'q4_k_m'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
-    { ram: 16, title: '16 GB RAM', picks: [['qwen4-35b-a3b', 'ud_iq2_xxs'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
+    { ram: 128, title: '128 GB RAM or more', picks: [['qwen4-35b-a3b', 'q8_0'], ['qwen4-35b-a3b-heretic', 'q8_0'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
+    { ram: 64, title: '64 GB RAM', picks: [['qwen4-35b-a3b', 'q8_0'], ['qwen4-35b-a3b-heretic', 'q8_0'], ['qwen4-35b-a3b-heretic', 'q6_k'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
+    { ram: 32, title: '32 GB RAM', picks: [['qwen4-35b-a3b', 'ud_q5_k_m'], ['qwen4-35b-a3b-heretic', 'q4_k_m'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit-q8' },
+    { ram: 24, title: '24 GB RAM', picks: [['qwen4-35b-a3b', 'q4_k_m'], ['qwen4-35b-a3b-heretic', 'iq3_xxs'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
+    { ram: 16, title: '16 GB RAM', picks: [['qwen4-35b-a3b', 'ud_iq2_xxs'], ['qwen4-35b-a3b-heretic', 'iq2_xs'], DEEP, ['lfm2.5-8b-a1b', lfm]], image: 'dit' },
     { ram: 8, title: '8 GB RAM', picks: [['lfm2.5-8b-a1b', lfm]], image: 'dit' },
   ];
 }
