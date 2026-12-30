@@ -4,9 +4,11 @@ import { UpdateInfo, checkUpdate, installUpdate, version } from './update.js';
 import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { AgentBrowser, SearchEngine } from './agentBrowser';
 import { API_PORT, ApiServer, Serving } from './apiServer';
+import { ApiKeyStore } from './apiKeys';
 import { DocResult, readDoc, writeDoc } from './docs';
 import { Downloads, VariantSpec } from './downloads';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
@@ -85,6 +87,10 @@ interface Settings {
   api?: boolean;
   apiPort?: number;
   apiModel?: Serving;
+  /** 'localhost' (127.0.0.1) or 'all' (0.0.0.0, LAN/internet — keys required). */
+  apiBind?: 'localhost' | 'all';
+  /** Context length (tokens) for provider generations. */
+  apiContext?: number;
 }
 
 function settingsFile(): string {
@@ -117,14 +123,32 @@ function defaultModelsDir(): string {
 let settings: Settings = {};
 const fullSpeed = (): boolean => settings.maxSpeed !== false;
 const apiPort = (): number => settings.apiPort ?? API_PORT;
-const isRecordPatch = (v: unknown): v is { on?: unknown; port?: unknown } => !!v && typeof v === 'object' && !Array.isArray(v);
-const api = new ApiServer((m) => engine?.send(m) ?? false, () => settings.apiModel ?? null);
+const apiBind = (): 'localhost' | 'all' => (settings.apiBind === 'all' ? 'all' : 'localhost');
+const apiLanHost = (): string | undefined =>
+  Object.values(os.networkInterfaces())
+    .flat()
+    .find((i) => i && i.family === 'IPv4' && !i.internal)?.address;
+const isRecordPatch = (v: unknown): v is { on?: unknown; port?: unknown; bind?: unknown; context?: unknown } => !!v && typeof v === 'object' && !Array.isArray(v);
+const apiKeys = new ApiKeyStore(() => path.join(app.getPath('userData'), 'api-keys.json'));
+const api = new ApiServer(
+  (m) => engine?.send(m) ?? false,
+  () => settings.apiModel ?? null,
+  {
+    keys: apiKeys,
+    context: () => settings.apiContext,
+    lanBind: () => apiBind() === 'all',
+    listModels: async () =>
+      (await downloads.list())
+        .filter((s) => s.status === 'done' && !s.drafter)
+        .map((s) => ({ model: s.model, variant: s.variant })),
+  },
+);
 let apiError: string | null = null;
 
 async function startApi(): Promise<void> {
   apiError = null;
   try {
-    await api.start(apiPort());
+    await api.start(apiPort(), apiBind() === 'all' ? '0.0.0.0' : '127.0.0.1');
   } catch (e) {
     apiError = (e as NodeJS.ErrnoException).code === 'EADDRINUSE' ? `Port ${apiPort()} is already used by another program.` : String((e as Error).message ?? e);
   }
@@ -817,18 +841,30 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return null;
       const state = () => ({
         on: api.on,
-        url: `http://127.0.0.1:${apiPort()}/v1`,
+        url: `http://${apiBind() === 'all' ? (apiLanHost() ?? '127.0.0.1') : '127.0.0.1'}:${apiPort()}/v1`,
         port: apiPort(),
+        bind: apiBind(),
+        context: settings.apiContext ?? 32768,
         error: apiError,
         model: settings.apiModel?.model ?? null,
-        context: settings.apiModel?.context ?? null,
+        modelContext: settings.apiModel?.context ?? null,
       });
-      const want = typeof patch === 'boolean' ? patch : isRecordPatch(patch) && typeof patch.on === 'boolean' ? patch.on : undefined;
-      const newPort = isRecordPatch(patch) && typeof patch.port === 'number' && Number.isInteger(patch.port) && patch.port >= 1 && patch.port <= 65535 ? patch.port : undefined;
-      if (newPort !== undefined && newPort !== apiPort()) {
-        settings = { ...settings, apiPort: newPort };
+      const rec = isRecordPatch(patch) ? patch : null;
+      const want = typeof patch === 'boolean' ? patch : rec && typeof rec.on === 'boolean' ? rec.on : undefined;
+      const newPort = rec && typeof rec.port === 'number' && Number.isInteger(rec.port) && rec.port >= 1 && rec.port <= 65535 ? rec.port : undefined;
+      const newBind = rec && (rec.bind === 'localhost' || rec.bind === 'all') ? rec.bind : undefined;
+      const newContext =
+        rec && typeof rec.context === 'number' && Number.isFinite(rec.context) ? Math.round(Math.min(1048576, Math.max(2048, rec.context))) : undefined;
+      const restart = (newPort !== undefined && newPort !== apiPort()) || (newBind !== undefined && newBind !== apiBind());
+      if (newPort !== undefined || newBind !== undefined || newContext !== undefined) {
+        settings = {
+          ...settings,
+          ...(newPort !== undefined ? { apiPort: newPort } : {}),
+          ...(newBind !== undefined ? { apiBind: newBind } : {}),
+          ...(newContext !== undefined ? { apiContext: newContext } : {}),
+        };
         saveSettings(settings);
-        if (api.on) {
+        if (restart && api.on) {
           api.stop();
           await startApi();
         }
@@ -840,6 +876,15 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         saveSettings(settings);
       }
       return state();
+    });
+
+    ipcMain.handle('lmx:providerKeys', (e, req: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return null;
+      const { action, label, id } = req as { action?: unknown; label?: unknown; id?: unknown };
+      if (action === 'list') return { keys: apiKeys.list() };
+      if (action === 'create') return { created: apiKeys.create(typeof label === 'string' ? label : '') };
+      if (action === 'revoke') return { revoked: typeof id === 'string' ? apiKeys.revoke(id) : false };
+      return null;
     });
 
     ipcMain.handle('lmx:chooseWorkspace', async (e) => {

@@ -15,7 +15,40 @@ export interface Serving {
   context?: number;
 }
 
+export interface DownloadedModel {
+  model: string;
+  variant?: string;
+}
+
+export interface ApiServerDeps {
+  /** Key verifier (apiKeys.ts). When present, every /v1 request needs a valid Bearer key. */
+  keys?: { verify(presented: string | null): unknown };
+  /** Downloaded models for /v1/models and per-request model selection. */
+  listModels?: () => Promise<DownloadedModel[]> | DownloadedModel[];
+  /** Context-length setting (tokens); undefined keeps the serving model's context. */
+  context?: () => number | undefined;
+  /** True when bound to all interfaces: Host/Origin localhost checks are replaced by key auth. */
+  lanBind?: () => boolean;
+}
+
+export interface DownloadedModel {
+  model: string;
+  variant?: string;
+}
+
+export interface ApiServerDeps {
+  /** Key verifier (ApiKeyStore.verify). When set, /v1 requires a valid key. */
+  keys?: { verify(presented: string | null): unknown };
+  /** Downloaded models for /v1/models and per-request model selection. */
+  listModels?: () => Promise<DownloadedModel[]> | DownloadedModel[];
+  /** Context-length setting (tokens); undefined = engine default. */
+  context?: () => number | undefined;
+  /** True when bound to all interfaces: relaxes Host/Origin checks (keys still required). */
+  lanBind?: () => boolean;
+}
+
 interface Chat {
+  model?: string;
   messages: Obj[];
   tools: Map<string, Obj>;
   toolText: string;
@@ -29,7 +62,11 @@ interface Chat {
 }
 
 class ApiError extends Error {
-  constructor(public readonly code: number, message: string) {
+  constructor(
+    public readonly code: number,
+    message: string,
+    public readonly errCode: string | null = null,
+  ) {
     super(message);
   }
 }
@@ -122,27 +159,40 @@ export function readChat(body: unknown): Chat {
   const format = isObj(body.response_format) ? body.response_format.type : undefined;
   if (format !== undefined && format !== 'text') throw new ApiError(400, 'response_format is not supported.');
   const choice = body.tool_choice ?? 'auto';
-  if (choice !== 'auto' && choice !== 'none') throw new ApiError(400, 'tool_choice must be "auto" or "none".');
+  // 'required' behaves as 'auto' (the model still chooses if and what to
+  // call); a named choice restricts the offered tools to that one function.
+  let namedTool: string | null = null;
+  if (isObj(choice)) {
+    const fn = isObj(choice.function) ? choice.function : choice;
+    if (choice.type === 'function' && typeof fn.name === 'string' && fn.name) namedTool = fn.name;
+    else throw new ApiError(400, 'tool_choice must be "auto", "none", "required", or a named function.');
+  } else if (choice !== 'auto' && choice !== 'none' && choice !== 'required') {
+    throw new ApiError(400, 'tool_choice must be "auto", "none", or "required".');
+  }
 
   const tools = new Map<string, Obj>();
   let toolText = '';
-  if (choice === 'auto' && Array.isArray(body.tools)) {
+  if (choice !== 'none' && Array.isArray(body.tools)) {
     for (const t of body.tools) {
       const f = isObj(t) && t.type === 'function' ? t.function : null;
       if (!isObj(f) || typeof f.name !== 'string' || !f.name) throw new ApiError(400, 'Only tools of type "function" with a name are supported.');
+      if (namedTool && f.name !== namedTool) continue;
       const { name, description, parameters } = f;
       const schema = isObj(parameters) ? parameters : { type: 'object', properties: {} };
       tools.set(name, isObj(schema.properties) ? schema.properties : {});
       toolText += `${clean(pyJson({ type: 'function', function: { name, description, parameters: schema } }))}\n`;
     }
+    if (namedTool && !tools.has(namedTool)) throw new ApiError(400, `tool_choice names unknown tool '${namedTool}'.`);
   }
 
   const effort = body.reasoning_effort ?? 'none';
   if (typeof effort !== 'string' || !Object.hasOwn(EFFORTS, effort)) throw new ApiError(400, `reasoning_effort must be one of: ${Object.keys(EFFORTS).join(', ')}.`);
   const stop = (typeof body.stop === 'string' ? [body.stop] : body.stop) ?? [];
   if (!Array.isArray(stop) || stop.some((s) => typeof s !== 'string' || !s)) throw new ApiError(400, 'stop must be a string or a list of strings.');
+  if (body.model !== undefined && body.model !== null && (typeof body.model !== 'string' || !body.model)) throw new ApiError(400, 'model must be a string.');
   const max = numberOf(body, 'max_completion_tokens', 1, Number.MAX_SAFE_INTEGER) ?? numberOf(body, 'max_tokens', 1, Number.MAX_SAFE_INTEGER);
   return {
+    model: typeof body.model === 'string' && body.model ? body.model : undefined,
     messages: messagesOf(body.messages),
     tools,
     toolText,
@@ -208,8 +258,8 @@ async function readBody(req: http.IncomingMessage): Promise<unknown> {
 // Agents shorten the conversation and try again when they get this error.
 const tooLong = (message: string): boolean => message.includes('more than the context length');
 
-function errorBody(code: number, message: string): Obj {
-  return { error: { message, type: code >= 500 ? 'server_error' : 'invalid_request_error', param: null, code: tooLong(message) ? 'context_length_exceeded' : null } };
+function errorBody(code: number, message: string, errCode?: string | null): Obj {
+  return { error: { message, type: code >= 500 ? 'server_error' : 'invalid_request_error', param: null, code: errCode ?? (tooLong(message) ? 'context_length_exceeded' : null) } };
 }
 
 function reply(res: http.ServerResponse, code: number, body: Obj): void {
@@ -228,23 +278,27 @@ export class ApiServer {
   private last: Promise<void> = Promise.resolve();
   private waiting = 0;
 
-  constructor(private readonly send: (msg: Obj) => boolean, private readonly serving: () => Serving | null) {}
+  constructor(
+    private readonly send: (msg: Obj) => boolean,
+    private readonly serving: () => Serving | null,
+    private readonly deps: ApiServerDeps = {},
+  ) {}
 
   get on(): boolean {
     return this.server !== null;
   }
 
-  async start(port: number): Promise<void> {
+  async start(port: number, host: string = HOST): Promise<void> {
     if (this.server) return;
     const server = http.createServer((req, res) => {
       this.handle(req, res).catch((e: unknown) => {
         const code = e instanceof ApiError ? e.code : 500;
-        reply(res, code, errorBody(code, e instanceof Error ? e.message : 'Something went wrong.'));
+        reply(res, code, errorBody(code, e instanceof Error ? e.message : 'Something went wrong.', e instanceof ApiError ? e.errCode : null));
       });
     });
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
-      server.listen(port, HOST, () => {
+      server.listen(port, host, () => {
         server.off('error', reject);
         resolve();
       });
@@ -270,11 +324,24 @@ export class ApiServer {
   }
 
   private async handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-    if (!localName(req.headers.host) || !localOrigin(req.headers.origin)) throw new ApiError(403, 'Only programs on this computer can use the API.');
+    const lan = this.deps.lanBind?.() === true;
+    if (!lan && (!localName(req.headers.host) || !localOrigin(req.headers.origin))) throw new ApiError(403, 'Only programs on this computer can use the API.');
     const url = req.url?.split('?')[0].replace(/\/+$/, '');
     if (req.method === 'GET' && url === '/health') return reply(res, 200, { status: 'ok' });
+    if (this.deps.keys) {
+      const auth = req.headers.authorization;
+      const presented = typeof auth === 'string' && /^Bearer\s+(.+)$/i.test(auth.trim()) ? /^Bearer\s+(.+)$/i.exec(auth.trim())![1] : null;
+      if (!presented || !this.deps.keys.verify(presented)) throw new ApiError(401, 'Unauthorized', 'invalid_api_key');
+    }
     if (req.method === 'GET' && url === '/v1/models') {
       const now = this.serving();
+      if (this.deps.listModels) {
+        const downloaded = await this.deps.listModels();
+        return reply(res, 200, {
+          object: 'list',
+          data: downloaded.map((m) => ({ id: m.model, object: 'model', created: 0, owned_by: 'localmaxxer', context_length: now && now.model === m.model ? now.context : undefined })),
+        });
+      }
       return reply(res, 200, { object: 'list', data: now ? [{ id: now.model, object: 'model', created: 0, owned_by: 'localmaxxer', context_length: now.context }] : [] });
     }
     if (req.method !== 'POST' || url !== '/v1/chat/completions') throw new ApiError(404, `There is no ${req.method} ${url || '/'} here.`);
@@ -288,10 +355,21 @@ export class ApiServer {
     return turn;
   }
 
-  private answer(chat: Chat, res: http.ServerResponse): Promise<void> {
-    if (res.destroyed) return Promise.resolve();
-    const now = this.serving();
+  private async answer(chat: Chat, res: http.ServerResponse): Promise<void> {
+    if (res.destroyed) return;
+    // Model resolution: an explicit requested model must be downloaded
+    // (and loads on demand via the engine's generate path); otherwise the
+    // last-loaded model serves, as before.
+    let now = this.serving();
+    if (chat.model && this.deps.listModels) {
+      const downloaded = await this.deps.listModels();
+      const hit = downloaded.find((m) => m.model === chat.model);
+      if (!hit) throw new ApiError(404, `The model '${chat.model}' does not exist`, 'model_not_found');
+      now = { model: hit.model, variant: hit.variant, context: this.deps.context?.() ?? now?.context };
+    }
     if (!now) throw new ApiError(503, 'No model is loaded. Pick one in LocalMaxxer first.');
+    const servingNow: Serving = { ...now, context: this.deps.context?.() ?? now.context };
+    now = servingNow;
     const id = `chatcmpl-${randomUUID()}`;
     const base = { id, created: Math.floor(Date.now() / 1000), model: now.model };
     return new Promise<void>((resolve) => {

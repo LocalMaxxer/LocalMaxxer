@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, HwReport, LocalApi, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, HwReport, LocalApi, ModelRec, Plan, ProviderKeyRecord, newId, on, request, send } from './api.js';
 import { tiers as sharedTiers, myTier, withBits, wontFit } from './tiers.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
@@ -236,6 +236,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     localApi = s;
     if (view === 'models') renderModels();
   });
+  let providerKeyList: ProviderKeyRecord[] | null = null;
+  let freshProviderKey: string | null = null;
+  let revokeArmed: string | null = null;
+  const loadProviderKeys = (): void => {
+    void window.lmx.providerKeys({ action: 'list' }).then((r) => {
+      if (r && 'keys' in r) {
+        providerKeyList = r.keys;
+        if (view === 'models') renderModels();
+      }
+    });
+  };
+  loadProviderKeys();
   void window.lmx.agentSettings().then((s) => {
     agentCfg = s;
     renderControls();
@@ -1857,6 +1869,40 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (s.error) toast(s.error);
       renderModels();
     });
+    const apiKeyLabelInput = h('input', { class: 'jb-input', type: 'text', placeholder: 'Key name (e.g. OpenCode)', maxlength: '80', 'aria-label': 'New API key name' }) as HTMLInputElement;
+    const dayOf = (iso: string): string => new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    const apiKeyRows = (providerKeyList ?? []).map((k) =>
+      setRow(
+        `${k.label} · ${k.prefix}…`,
+        `Created ${dayOf(k.createdAt)} · ${k.lastUsedAt ? `last used ${dayOf(k.lastUsedAt)}` : 'never used'}`,
+        h('button', {
+          class: `btn btn-sm ${revokeArmed === k.id ? 'btn-danger' : 'btn-ghost'}`,
+          type: 'button',
+          onclick: async () => {
+            if (revokeArmed !== k.id) {
+              revokeArmed = k.id;
+              renderModels();
+              window.setTimeout(() => {
+                if (revokeArmed === k.id) {
+                  revokeArmed = null;
+                  renderModels();
+                }
+              }, 3000);
+              return;
+            }
+            revokeArmed = null;
+            const r = await window.lmx.providerKeys({ action: 'revoke', id: k.id });
+            if (r && 'revoked' in r && r.revoked) {
+              toast(`Key “${k.label}” revoked. Apps using it can no longer connect.`);
+              loadProviderKeys();
+            } else {
+              toast('Could not revoke that key.');
+              renderModels();
+            }
+          },
+        }, revokeArmed === k.id ? 'Click again to revoke' : 'Revoke'),
+      ),
+    );
     // One settings page at a time: the nav picks a page, the content pane
     // renders only that page (no single mixed scrolling page).
     const pages = [
@@ -1944,8 +1990,69 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }, h('span', { class: 'knob' }))),
           setRow('Base URL', localApi?.url ?? `http://127.0.0.1:${localApi?.port ?? 8317}/v1`, copyButton(() => localApi?.url ?? `http://127.0.0.1:${localApi?.port ?? 8317}/v1`)),
           setRow('Port', 'The port the server listens on. Changing it restarts the server.', apiPortInput),
-          setRow('Model served', localApi?.model ? `${localApi.model}${localApi.context ? ` · ${ctxLabel(localApi.context)} context` : ''}` : 'No model loaded yet — load a model in a chat first; API requests use the last loaded model.', null),
-          h('div', { class: 'set-note' }, icon('info', 14), `This PC only: the server listens on 127.0.0.1, with no API key. Any program on this ${PC} can use your model while it is on. Endpoints: /v1/models and /v1/chat/completions, plus /health.`),
+          setRow('Available to', localApi?.bind === 'all' ? 'Any device on your network can reach the server, with an API key. Traffic is unencrypted.' : 'Only apps on this PC can reach the server.', select([
+            { value: 'localhost', label: 'This PC only' },
+            { value: 'all', label: 'All interfaces (this network)' },
+          ], localApi?.bind ?? 'localhost', async (v) => {
+            const s = await window.lmx.api({ bind: v as 'localhost' | 'all' });
+            if (!s) {
+              toast('Provider server is unavailable.');
+              renderModels();
+              return;
+            }
+            localApi = s;
+            if (s.error) toast(s.error);
+            renderModels();
+          }, { cls: 'sel-plain', width: 240 })),
+          setRow('Context length', 'How much conversation app requests can send the model at once. Larger uses more memory, and the model reloads on the next request after a change.', select(
+            CTX_STEPS.map((s) => ({ value: String(s), label: `${ctxLabel(s)} context` })),
+            String(localApi?.context ?? 32768),
+            async (v) => {
+              const s = await window.lmx.api({ context: Number(v) });
+              if (!s) {
+                toast('Provider server is unavailable.');
+                renderModels();
+                return;
+              }
+              localApi = s;
+              if (s.error) toast(s.error);
+              renderModels();
+            },
+            { cls: 'sel-plain', width: 200 },
+          )),
+          setRow('Model served', localApi?.model ? `${localApi.model}${localApi.modelContext ? ` · ${ctxLabel(localApi.modelContext)} context` : ''}` : 'No model loaded yet — load a model in a chat first; API requests use the last loaded model.', null),
+          h('div', { class: 'set-note' }, icon('info', 14), `An API key is required for every request. Create a key per app below, then give the app this base URL and the key. Endpoints: /v1/models and /v1/chat/completions, plus /health. ${localApi?.bind === 'all' ? 'Plain HTTP over your network: use a VPN or an HTTPS proxy before exposing it to the internet.' : 'By default the server listens on this PC only (127.0.0.1).'}`),
+          setRow('API keys', 'Apps must send one of these keys to use the server. Create a key per app so you can revoke it later.', h('button', {
+            class: 'btn btn-sm btn-ghost',
+            type: 'button',
+            onclick: async () => {
+              const r = await window.lmx.providerKeys({ action: 'create', label: apiKeyLabelInput.value });
+              if (r && 'created' in r) {
+                freshProviderKey = r.created.key;
+                toast('New API key created — copy it now, it is shown only once.');
+                loadProviderKeys();
+              } else {
+                toast('Could not create an API key.');
+              }
+            },
+          }, 'Create key')),
+          setRow('New key name', 'Optional label shown in this list.', apiKeyLabelInput),
+          freshProviderKey
+            ? h('div', { class: 'set-note' },
+                icon('lock', 14),
+                `New key (shown once): ${freshProviderKey} `,
+                copyButton(() => freshProviderKey ?? ''),
+                h('button', {
+                  class: 'btn btn-sm btn-ghost',
+                  type: 'button',
+                  onclick: () => {
+                    freshProviderKey = null;
+                    renderModels();
+                  },
+                }, 'Done'),
+              )
+            : null,
+          ...apiKeyRows,
         ),
       ),
       sec('privacy', 'lock', 'Privacy & security',
