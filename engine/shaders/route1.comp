@@ -5,7 +5,9 @@
 
 layout(local_size_x = 256) in;
 
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) coherent buffer Mail4 { uvec4 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) coherent buffer Mail { uint v[]; };
 
@@ -40,6 +42,7 @@ shared float red[64];
 shared uint ri[64];
 shared uint sel[16];
 shared float selw[16];
+shared uint hdr[32];
 
 void main() {
     uint tk = gl_WorkGroupID.x;
@@ -47,6 +50,15 @@ void main() {
     uint lo0 = tk * p.ne;
     uint mb = tk * p.mail_stride;
     uint tb0 = tk * p.tab_stride;
+    if ((p.h & 3u) == 0u && (mb & 3u) == 0u) {
+        F4 pm = F4(p.m);
+        Mail4 m4 = Mail4(p.mail);
+        uint mh = p.h >> 2;
+        uint mo = (mb + 128u) >> 2;
+        for (uint i = t; i < mh; i += 256u) m4.v[mo + i] = floatBitsToUint(pm.v[tk * mh + i]);
+    } else {
+        for (uint i = t; i < p.h; i += 256u) p.mail.v[mb + 128u + i] = floatBitsToUint(p.m.v[tk * p.h + i]);
+    }
     bool sigm = (p.mode & 1u) != 0u;
     float raw = t < p.ne ? p.lg.v[lo0 + t] + ((p.mode & 8u) != 0u ? p.bias.v[p.layer * p.ne + t] : 0.0) : -3.0e38;
     float sp = t < p.ne ? 1.0 / (1.0 + exp(-raw)) : 0.0;
@@ -99,8 +111,8 @@ void main() {
         }
         barrier();
     }
-    for (uint i = t; i < p.h; i += 256u) p.mail.v[mb + 128u + i] = floatBitsToUint(p.m.v[tk * p.h + i]);
     if (t == 0u) {
+        for (uint i = 0u; i < 28u; i++) hdr[i] = 0u;
         float s = 0.0;
         for (uint k = 0u; k < p.nu; k++) s += selw[k];
         uint nh = 0u;
@@ -120,7 +132,7 @@ void main() {
         for (uint k = 0u; k < p.nu; k++) {
             uint ex = sel[k];
             float w = ((p.mode & 4u) != 0u ? selw[k] : selw[k] / s) * p.scale * ((p.mode & 16u) != 0u ? p.bias.v[p.layer * p.ne + ex] : 1.0);
-            p.mail.v[mb + 18u + k] = ex;
+            hdr[18u + k] = ex;
             uint slot = p.slot_of.v[lb + ex];
             if (slot != 0xFFFFFFFFu) {
                 uint lo = p.slot_addr.v[2u * slot];
@@ -140,8 +152,8 @@ void main() {
                 p.tab.v[tb + 7u] = floatBitsToUint(w);
                 nh++;
             } else {
-                p.mail.v[mb + 2u + nm] = ex;
-                p.mail.v[mb + 10u + nm] = floatBitsToUint(w);
+                hdr[2u + nm] = ex;
+                hdr[10u + nm] = floatBitsToUint(w);
                 if (((late >> k) & 1u) != 0u) mask |= 1u << nm;
                 else now++;
                 nm++;
@@ -149,9 +161,16 @@ void main() {
         }
         p.tab.v[tb0] = nh;
         p.tab.v[tb0 + 1u] = now;
-        p.mail.v[mb + 1u] = nm;
-        p.mail.v[mb + 27u] = mask;
-        p.mail.v[mb + 26u] = nh;
+        hdr[1] = nm;
+        hdr[27] = mask;
+        hdr[26] = nh;
+        if ((mb & 3u) == 0u) {
+            Mail4 h4 = Mail4(p.mail);
+            uint hb = mb >> 2;
+            for (uint i = 0u; i < 7u; i++) h4.v[hb + i] = uvec4(hdr[4u * i], hdr[4u * i + 1u], hdr[4u * i + 2u], hdr[4u * i + 3u]);
+        } else {
+            for (uint i = 0u; i < 28u; i++) p.mail.v[mb + i] = hdr[i];
+        }
     }
     memoryBarrierBuffer();
     barrier();

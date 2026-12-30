@@ -35,7 +35,11 @@ const uint XMAX = 3072u;
 #endif
 
 shared vec4 xs[(XMAX / 32u) * 9u];
+#ifdef DS
 shared float red[256u * R * 2u];
+#else
+shared float red[8u * R * 2u];
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x;

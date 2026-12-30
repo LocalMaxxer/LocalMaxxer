@@ -1,30 +1,10 @@
 float q4k_sub_r(U32 w, uint row, uint cols, uint j, float xr[32]) {
-    uint sb = j >> 3;
     uint s = j & 7u;
-    uint base = row * ((cols >> 8) * 36u) + sb * 36u;
-    vec2 dm = unpackHalf2x16(w.v[base]);
-    uint scv;
-    uint mn;
-    if (s < 4u) {
-        scv = q4k_byte(w, base + 1u, s) & 63u;
-        mn = q4k_byte(w, base + 1u, s + 4u) & 63u;
-    } else {
-        scv = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
-        mn = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
-    }
-    uint qb = base + 4u + 8u * (s >> 1);
-    uint shift = 4u * (s & 1u);
-    float sum = 0.0;
-    float xs = 0.0;
-    [[unroll]] for (uint k = 0u; k < 8u; k++) {
-        uint q = w.v[qb + k] >> shift;
-        [[unroll]] for (uint e = 0u; e < 4u; e++) {
-            float xv = xr[4u * k + e];
-            sum += float((q >> (8u * e)) & 0xFu) * xv;
-            xs += xv;
-        }
-    }
-    return dm.x * float(scv) * sum - dm.y * float(mn) * xs;
+    uint base = row * ((cols >> 8) * 36u) + (j >> 3) * 36u;
+    float d;
+    float m;
+    q4k_dm(q4k_head(w, base), s, d, m);
+    return q4k_dot8(w, base + 4u + 8u * (s >> 1), 4u * (s & 1u), d, m, xr);
 }
 
 uint wwin(uint a, uint b, uint sh) {
@@ -103,16 +83,9 @@ float mxfp4_sub_r(U32 w, uint row, uint cols, uint j, float xr[32]) {
 float q5k_sub_r(U32 w, uint row, uint cols, uint j, float xr[32]) {
     uint s = j & 7u;
     uint base = row * ((cols >> 8) * 44u) + (j >> 3) * 44u;
-    vec2 dm = unpackHalf2x16(w.v[base]);
-    uint a;
-    uint m;
-    if (s < 4u) {
-        a = q4k_byte(w, base + 1u, s) & 63u;
-        m = q4k_byte(w, base + 1u, s + 4u) & 63u;
-    } else {
-        a = (q4k_byte(w, base + 1u, s + 4u) & 0xFu) | ((q4k_byte(w, base + 1u, s - 4u) >> 6u) << 4u);
-        m = (q4k_byte(w, base + 1u, s + 4u) >> 4u) | ((q4k_byte(w, base + 1u, s) >> 6u) << 4u);
-    }
+    float d;
+    float m;
+    q4k_dm(q4k_head(w, base), s, d, m);
     uint qb = base + 12u + 8u * (s >> 1);
     uint sh = 4u * (s & 1u);
     float sum = 0.0;
@@ -125,7 +98,7 @@ float q5k_sub_r(U32 w, uint row, uint cols, uint j, float xr[32]) {
             xs += xv;
         }
     }
-    return dm.x * float(a) * sum - dm.y * float(m) * xs;
+    return d * sum - m * xs;
 }
 
 float q6k_sub_r(U32 w, uint row, uint cols, uint j, float xr[32]) {

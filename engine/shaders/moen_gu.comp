@@ -4,7 +4,10 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 
+#ifdef DS
 layout(local_size_x = 64) in;
 
 #include "tile.glsl"
@@ -26,6 +29,7 @@ layout(push_constant) uniform P {
 shared float red[2 * 8 * 8];
 
 void main() {
+    if (gl_SubgroupSize < 8u) return;
     uint r = gl_WorkGroupID.x;
     uint tb = gl_WorkGroupID.y * 8u;
     U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
@@ -82,7 +86,6 @@ void main() {
             g += red[t * 8u + i];
             u += red[64u + t * 8u + i];
         }
-#ifdef DS
         float y;
         if (p.oai == 3u) {
             float c = min(g, 10.0);
@@ -95,8 +98,131 @@ void main() {
             y = g / (1.0 + exp(-g)) * u;
         }
         p.hh.v[(ps + t) * p.rows + r] = y;
-#else
-        p.hh.v[(ps + t) * p.rows + r] = p.oai == 1u ? oai_act(g + p.eb.v[bb + r], u + p.eb.v[bb + p.rows + r]) : p.oai == 2u ? gelu_t(g) * u : g / (1.0 + exp(-g)) * u;
-#endif
     }
 }
+#else
+layout(local_size_x = 256) in;
+
+#include "tile.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U32 tab;
+    F32 x;
+    U32 pairs;
+    F32 hh;
+    uint cols;
+    uint rows;
+    U32 grid;
+    uint kind;
+    F32 eb;
+    uint oai;
+    uint lne;
+    uint nslots;
+} p;
+
+shared vec4 xs[8u * 16u * 9u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint upg = 64u / min(gl_SubgroupSize, 64u);
+    uint unit = gl_SubgroupID;
+    uint grp = unit / upg;
+    uint lane = (unit % upg) * min(gl_SubgroupSize, 64u) + gl_SubgroupInvocationID;
+    uint rl = lane >> 5;
+    uint hb0 = lane & 31u;
+    uint jb = hb0 >> 1;
+    uint hf = hb0 & 1u;
+    uint row = gl_WorkGroupID.x * 8u + grp * 2u + rl;
+    uint xs4 = p.cols >> 2;
+    F4 x4 = F4(p.x);
+    for (uint s = gl_WorkGroupID.y; s < p.nslots; s += gl_NumWorkGroups.y) {
+        uint tb = s * 8u;
+        uint ps = p.tab.v[tb + 6u];
+        uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, 8u);
+        if (pc == 0u) continue;
+        uint ex = p.tab.v[tb + 7u] >> 16;
+        U32 gw = U32(uvec2(p.tab.v[tb], p.tab.v[tb + 1u]));
+        U32 uw = U32(uvec2(p.tab.v[tb + 2u], p.tab.v[tb + 3u]));
+        float ag[8];
+        float au[8];
+        [[unroll]] for (uint t = 0u; t < 8u; t++) {
+            ag[t] = 0.0;
+            au[t] = 0.0;
+        }
+        for (uint c0 = 0u; c0 < p.cols; c0 += 512u) {
+            uint cw = min(512u, p.cols - c0);
+            uint nb = cw >> 5;
+            uint nv = nb * 8u * pc;
+            for (uint i = tid; i < nv; i += 256u) {
+                uint per = nb * 8u;
+                uint t = i / per;
+                uint r = i - t * per;
+                uint b = r >> 3;
+                uint k = r & 7u;
+                uint col = c0 + (b << 5) + (k << 2);
+                uint xb = p.pairs.v[ps + t] * xs4 + (col >> 2);
+                xs[(t * 16u + b) * 9u + k] = x4.v[xb];
+            }
+            barrier();
+            if (row < p.rows && jb < nb) {
+                uint j = (c0 >> 5) + jb;
+                float vg[16];
+                float vu[16];
+                dec16x(gw, p.grid, p.kind, p.cols, row, j, hf, vg);
+                dec16x(uw, p.grid, p.kind, p.cols, row, j, hf, vu);
+                [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                    if (t < pc) {
+                        uint xo = (t * 16u + jb) * 9u + hf * 4u;
+                        float sg = 0.0;
+                        float su = 0.0;
+                        [[unroll]] for (uint k = 0u; k < 4u; k++) {
+                            vec4 xv = xs[xo + k];
+                            sg += vg[4u * k] * xv.x + vg[4u * k + 1u] * xv.y + vg[4u * k + 2u] * xv.z + vg[4u * k + 3u] * xv.w;
+                            su += vu[4u * k] * xv.x + vu[4u * k + 1u] * xv.y + vu[4u * k + 2u] * xv.z + vu[4u * k + 3u] * xv.w;
+                        }
+                        ag[t] += sg;
+                        au[t] += su;
+                    }
+                }
+            }
+            barrier();
+        }
+        [[unroll]] for (uint t = 0u; t < 8u; t++) {
+            if (t < pc) {
+                float g = ag[t];
+                float u = au[t];
+                g += subgroupShuffleXor(g, 1u);
+                u += subgroupShuffleXor(u, 1u);
+                g += subgroupShuffleXor(g, 2u);
+                u += subgroupShuffleXor(u, 2u);
+                g += subgroupShuffleXor(g, 4u);
+                u += subgroupShuffleXor(u, 4u);
+                g += subgroupShuffleXor(g, 8u);
+                u += subgroupShuffleXor(u, 8u);
+                g += subgroupShuffleXor(g, 16u);
+                u += subgroupShuffleXor(u, 16u);
+                ag[t] = g;
+                au[t] = u;
+            }
+        }
+        if (hb0 == 0u && row < p.rows) {
+            uint bb = (p.lne + ex) * (2u * p.rows + p.cols);
+            for (uint t = 0u; t < pc; t++) {
+                float g = ag[t];
+                float u = au[t];
+                float yv;
+                if (p.oai == 1u) {
+                    yv = oai_act(g + p.eb.v[bb + row], u + p.eb.v[bb + p.rows + row]);
+                } else if (p.oai == 2u) {
+                    yv = gelu_t(g) * u;
+                } else {
+                    yv = g / (1.0 + exp(-g)) * u;
+                }
+                p.hh.v[(ps + t) * p.rows + row] = yv;
+            }
+        }
+    }
+}
+#endif

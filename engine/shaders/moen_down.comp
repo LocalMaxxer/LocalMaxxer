@@ -2,7 +2,12 @@
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 
+#ifdef DS
 layout(local_size_x = 64) in;
 
 #include "tile.glsl"
@@ -24,6 +29,7 @@ layout(push_constant) uniform P {
 shared float red[4 * 8 * 16];
 
 void main() {
+    if (gl_SubgroupSize < 8u) return;
     uint tid = gl_LocalInvocationID.x;
     uint lr = tid >> 4;
     uint j = tid & 15u;
@@ -61,11 +67,110 @@ void main() {
         float s = 0.0;
         for (uint i = 0u; i < 16u; i++) s += red[(lr * 8u + t) * 16u + i];
         uint pi = ps + t;
-#ifdef DS
         if (p.oai == 1u) s += p.eb.v[bb + r];
         p.o.v[pi * p.rows + r] = p.pw.v[pi] * s;
-#else
-        p.o.v[pi * p.rows + r] = p.pw.v[pi] * (s + (p.oai == 1u ? p.eb.v[bb + r] : 0.0));
-#endif
     }
 }
+#else
+layout(local_size_x = 256) in;
+
+#include "tile.glsl"
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v[]; };
+
+layout(push_constant) uniform P {
+    U32 tab;
+    F32 hh;
+    F32 o;
+    F32 pw;
+    uint cols;
+    uint rows;
+    U32 grid;
+    uint kind;
+    F32 eb;
+    uint oai;
+    uint lne;
+    uint nslots;
+} p;
+
+shared vec4 xs[8u * 16u * 8u];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint upg = 64u / min(gl_SubgroupSize, 64u);
+    uint unit = gl_SubgroupID;
+    uint grp = unit / upg;
+    uint lane = (unit % upg) * min(gl_SubgroupSize, 64u) + gl_SubgroupInvocationID;
+    uint rl = lane >> 4;
+    uint jb0 = lane & 15u;
+    uint wr0 = grp * 4u;
+    uint row = gl_WorkGroupID.x * 16u + wr0 + rl;
+    uint cs = p.cols >> 2;
+    F4 h4 = F4(p.hh);
+    for (uint s = gl_WorkGroupID.y; s < p.nslots; s += gl_NumWorkGroups.y) {
+        uint tb = s * 8u;
+        uint ps = p.tab.v[tb + 6u];
+        uint pc = min(p.tab.v[tb + 7u] & 0xFFFFu, 8u);
+        if (pc == 0u) continue;
+        uint ex = p.tab.v[tb + 7u] >> 16;
+        U32 dw = U32(uvec2(p.tab.v[tb + 4u], p.tab.v[tb + 5u]));
+        float acc[8];
+        [[unroll]] for (uint t = 0u; t < 8u; t++) acc[t] = 0.0;
+        for (uint c0 = 0u; c0 < p.cols; c0 += 512u) {
+            uint cw = min(512u, p.cols - c0);
+            uint nb = cw >> 5;
+            uint nv = nb * 8u * pc;
+            for (uint i = tid; i < nv; i += 256u) {
+                uint per = nb * 8u;
+                uint t = i / per;
+                uint r = i - t * per;
+                uint b = r >> 3;
+                uint k = r & 7u;
+                vec4 xa = h4.v[(ps + t) * cs + (c0 >> 2) + (b << 3) + k];
+                xs[(t * 16u + b) * 8u + (k ^ (b & 7u))] = xa;
+            }
+            barrier();
+            if (row < p.rows && jb0 < nb) {
+                uint j = (c0 >> 5) + jb0;
+                float v[32];
+                dec32x(dw, p.grid, p.kind, p.cols, row, j, v);
+                uint sw = jb0 & 7u;
+                [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                    if (t < pc) {
+                        uint xo = (t * 16u + jb0) * 8u;
+                        float a = 0.0;
+                        [[unroll]] for (uint k = 0u; k < 8u; k++) {
+                            vec4 xv = xs[xo + (k ^ sw)];
+                            a += v[4u * k] * xv.x + v[4u * k + 1u] * xv.y + v[4u * k + 2u] * xv.z + v[4u * k + 3u] * xv.w;
+                        }
+                        acc[t] += a;
+                    }
+                }
+            }
+            barrier();
+        }
+        [[unroll]] for (uint t = 0u; t < 8u; t++) {
+            if (t < pc) {
+                float a = acc[t];
+                a += subgroupShuffleXor(a, 1u);
+                a += subgroupShuffleXor(a, 2u);
+                a += subgroupShuffleXor(a, 4u);
+                a += subgroupShuffleXor(a, 8u);
+                acc[t] = a;
+            }
+        }
+        if (jb0 == 0u && row < p.rows) {
+            uint bb = (p.lne + ex) * (2u * p.cols + p.rows) + 2u * p.cols;
+            [[unroll]] for (uint t = 0u; t < 8u; t++) {
+                if (t < pc) {
+                    float sum = acc[t];
+                    uint pi = ps + t;
+                    if (p.oai == 1u) sum += p.eb.v[bb + row];
+                    p.o.v[pi * p.rows + row] = p.pw.v[pi] * sum;
+                }
+            }
+        }
+        barrier();
+    }
+}
+#endif

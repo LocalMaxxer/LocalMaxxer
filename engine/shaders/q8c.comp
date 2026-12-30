@@ -1,0 +1,89 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer O32 { float v[]; };
+
+layout(push_constant) uniform P {
+    U4 qs;
+    F32 sc;
+    F4 x;
+    O32 y;
+    uint cols;
+    uint rows;
+    uint n_tok;
+    uint x_stride;
+    uint y_stride;
+    uint split_cols;
+    uint part_stride;
+} p;
+
+const uint NT = 8u;
+const uint LS = 9u;
+
+shared vec4 xs[NT * 8u * LS];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint q = tid & 7u;
+    uint rg = tid >> 3;
+    uint row = gl_WorkGroupID.x * 32u + rg;
+    uint sp = gl_WorkGroupID.y;
+    uint nt = min(p.n_tok, NT);
+    uint nb = p.cols >> 5;
+    uint c_begin = sp * p.split_cols;
+    uint c_end = min(p.cols, c_begin + p.split_cols);
+    uint xv = p.x_stride >> 2;
+    float acc[NT];
+    [[unroll]] for (uint t = 0u; t < NT; t++) acc[t] = 0.0;
+    uint nch = (c_end - c_begin) / 256u;
+    uint rot = nch > 1u ? (gl_WorkGroupID.x + gl_WorkGroupID.y * 3u) % nch : 0u;
+    for (uint k = 0u; k < nch; k++) {
+        uint idx = k + rot;
+        if (idx >= nch) idx -= nch;
+        uint c0 = c_begin + idx * 256u;
+        barrier();
+        for (uint i = tid; i < nt * 64u; i += 256u) {
+            uint t = i >> 6;
+            uint v = i & 63u;
+            vec4 xa = p.x.v[t * xv + (c0 >> 2) + v];
+            xs[t * 72u + (v >> 3) * LS + (v & 7u)] = xa;
+        }
+        barrier();
+        if (row < p.rows) {
+            uint base = row * (p.cols >> 4) + (c0 >> 4) + q * 2u;
+            uvec4 a = p.qs.v[base];
+            uvec4 b = p.qs.v[base + 1u];
+            float s = p.sc.v[row * nb + (c0 >> 5) + q];
+            uint ww[8] = uint[8](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w);
+            [[unroll]] for (uint j = 0u; j < 8u; j++) {
+                uint wj = ww[j];
+                float f0 = float(int(wj << 24) >> 24) * s;
+                float f1 = float(int(wj << 16) >> 24) * s;
+                float f2 = float(int(wj << 8) >> 24) * s;
+                float f3 = float(int(wj) >> 24) * s;
+                [[unroll]] for (uint t = 0u; t < NT; t++) {
+                    if (t < nt) {
+                        vec4 dx = xs[t * 72u + q * LS + j];
+                        acc[t] += f0 * dx.x + f1 * dx.y + f2 * dx.z + f3 * dx.w;
+                    }
+                }
+            }
+        }
+    }
+    uint off = gl_NumWorkGroups.y > 1u ? sp * p.part_stride : 0u;
+    [[unroll]] for (uint t = 0u; t < NT; t++) {
+        float v = subgroupClusteredAdd(acc[t], 8u);
+        if (q == t && t < nt && row < p.rows) {
+            p.y.v[off + t * p.y_stride + row] = v;
+        }
+    }
+}

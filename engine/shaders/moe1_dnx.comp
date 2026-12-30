@@ -27,12 +27,16 @@ layout(push_constant) uniform P {
     uint lne;
 } p;
 
-const uint R = 4u;
+layout(constant_id = 0) const uint R = 4u;
 const uint G = 4u;
-const uint PC = 192u;
+const uint PC = 128u;
 
 shared vec4 xs[PC * 9u];
+#ifdef DS
 shared float red[256u * R];
+#else
+shared float red[8u * R];
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x;

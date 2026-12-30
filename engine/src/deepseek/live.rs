@@ -913,6 +913,35 @@ impl Live {
             self.g.barrier();
             return;
         }
+        if self.g.sg < 8 {
+            let mut off = 0usize;
+            for token in 0..n {
+                let hs: Vec<(usize, f32)> = hits.iter().filter(|h| h.1 == token).map(|h| (h.0, h.2)).collect();
+                if hs.is_empty() {
+                    continue;
+                }
+                let mut one: Vec<u32> = Vec::with_capacity(hs.len() * 8);
+                for &(s, w) in &hs {
+                    one.extend_from_slice(&addr(s));
+                    one.extend_from_slice(&[0, w.to_bits()]);
+                }
+                self.tab.put(off, &one);
+                let ta = self.tab.a + off as u64;
+                let xt = x + (token * DIM * 4) as u64;
+                let yt = y + (token * DIM * 4) as u64;
+                let p = Push::new().addr(ta).addr(xt).addr(hh).addr(ta).u32(DIM as u32).u32(FF as u32).u32(0).addr(self.grid).u32(kg).addr(ta).u32(3).u32(0);
+                self.g.dispatch2("ds_moe1_gux", &p, groups(FF, 8), hs.len() as u32);
+                self.g.barrier();
+                let p = Push::new().addr(ta).addr(hh).addr(po).addr(ta).u32(FF as u32).u32(DIM as u32).u32(hs.len() as u32).u32(0).addr(self.grid).u32(kd).addr(ta).u32(3).u32(0);
+                self.g.dispatch("ds_moe1_dnx", &p, groups(DIM, 16));
+                self.g.barrier();
+                let p = Push::new().addr(po).addr(yt).u32(DIM as u32);
+                self.g.dispatch("ds_add", &p, groups(DIM, 256));
+                self.g.barrier();
+                off += one.len() * 4;
+            }
+            return;
+        }
         let mut by: Vec<(usize, Vec<(usize, f32)>)> = Vec::new();
         for &(s, t, w) in hits {
             match by.iter_mut().find(|b| b.0 == s && b.1.len() < 8) {
