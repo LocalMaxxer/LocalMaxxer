@@ -1045,7 +1045,15 @@ fn free_vram(g: &crate::hw::gpu::GpuInfo) -> u64 {
     if let Some(f) = free {
         ipc::log("info", format!("graphics memory: {:.2} GB may be used, {:.2} GB are free next to other programs", told as f64 / 1e9, f as f64 / 1e9));
     }
-    told.min(free.map(|f| f.max(told / 2)).unwrap_or(u64::MAX)).min(cap).saturating_sub(HELD.load(Ordering::Relaxed))
+    let shared_cap = if g.integrated && !cfg!(target_os = "macos") {
+        crate::os::memory_status().map(|s| s.avail.saturating_sub(3 << 30)).unwrap_or(u64::MAX)
+    } else {
+        u64::MAX
+    };
+    told.min(free.map(|f| f.max(told / 2)).unwrap_or(u64::MAX))
+        .min(shared_cap)
+        .min(cap)
+        .saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 fn built_in(probe: &crate::hw::HwReport, path: &Path, ids: &[u32]) -> Option<(usize, u64)> {
@@ -1266,7 +1274,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                 }
             }
             None => {
-                slow = Some("no dedicated graphics card with Vulkan was found".into());
+                slow = Some("no supported Vulkan GPU was found".into());
                 None
             }
         }
