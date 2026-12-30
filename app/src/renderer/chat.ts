@@ -680,6 +680,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let clearArmed = false;
   let clearTimer: number | undefined;
   let section = 'about';
+  let renderedSection = '';
 
   function clearAllChats() {
     if (active) return;
@@ -1845,8 +1846,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         class: `set-link ${section === id ? 'on' : ''}`, type: 'button',
         onclick: () => {
           section = id;
-          modelsView.querySelector(`#set-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-          modelsView.querySelectorAll('.set-link').forEach((x) => x.classList.toggle('on', x === document.activeElement));
+          renderModels();
         },
       }, icon(ic, 15), label)),
     );
@@ -1921,8 +1921,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       null,
       2,
     );
-    const content = h('div', { class: 'set-content' },
-      h('h2', { class: 'set-page-title' }, 'Settings'),
+    // One settings page at a time: the nav picks a page, the content pane
+    // renders only that page (no single mixed scrolling page).
+    const pages = [
       sec('about', 'info', 'Version & Updates', updateRow()),
       sec('model', 'memory', 'Model & memory',
         h('div', { class: 'card set-card' },
@@ -2134,25 +2135,22 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           setRow('Scan again', 'Re-check the hardware after an upgrade or driver update.', h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => onRescan() }, icon('refresh', 14), 'Re-scan')),
         ),
       ),
+    ];
+    const content = h('div', { class: 'set-content' },
+      h('h2', { class: 'set-page-title' }, 'Settings'),
+      pages.find((p) => p.id === `set-${section}`) ?? pages[0],
     );
     const scroller = h('div', { class: 'set-scroll' }, content);
     const prevTop = (modelsView.querySelector('.set-scroll') as HTMLElement | null)?.scrollTop ?? 0;
+    const pageChanged = renderedSection !== section;
+    renderedSection = section;
     modelsView.replaceChildren(h('div', { class: 'set-wrap' }, nav, scroller));
-    scroller.scrollTo({ top: prevTop, behavior: 'instant' });
-    scroller.addEventListener('scroll', () => {
-      let cur = SECTIONS[0][0];
-      for (const el of Array.from(scroller.querySelectorAll<HTMLElement>('.set-sec'))) if (el.offsetTop - scroller.offsetTop <= scroller.scrollTop + 80) cur = el.dataset.sec ?? cur;
-      if (cur !== section) {
-        section = cur;
-        nav.querySelectorAll<HTMLElement>('.set-link').forEach((x, i) => x.classList.toggle('on', SECTIONS[i][0] === cur));
-      }
-    });
+    scroller.scrollTo({ top: pageChanged ? 0 : prevTop, behavior: 'instant' });
   }
 
   function openSettingsAt(id: string) {
     section = id;
     showView('models');
-    requestAnimationFrame(() => modelsView.querySelector(`#set-${id}`)?.scrollIntoView({ block: 'start' }));
   }
 
   function pcItem(ic: string, title: string, sub: string) {
