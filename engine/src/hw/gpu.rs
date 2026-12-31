@@ -28,6 +28,7 @@ pub struct GpuInfo {
     pub has_compute_only_queue: bool,
     pub has_transfer_only_queue: bool,
     pub mark: Option<[u8; 8]>,
+    pub carveout_bytes: u64,
 }
 
 pub fn strange(vendor: u32) -> bool {
@@ -242,6 +243,10 @@ pub fn probe_device(vkc: &Vk, pd: vk::PhysicalDevice, index: usize) -> GpuInfo {
         mt.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE)
             && mem.memory_heaps[mt.heap_index as usize].size > (1u64 << 30)
     });
+
+    if g.integrated && !cfg!(target_os = "macos") {
+        g.carveout_bytes = crate::os::igpu_carveout_bytes(g.vendor_id, g.device_id).0;
+    }
 
     let fams = unsafe { inst.get_physical_device_queue_family_properties(pd) };
     g.has_compute_only_queue = fams.iter().any(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE) && !f.queue_flags.contains(vk::QueueFlags::GRAPHICS));

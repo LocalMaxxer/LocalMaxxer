@@ -165,8 +165,9 @@ impl Shape {
         let hot = if on_gpu >= 1.0 { (room - whole).clamp(0.0, self.expert_bytes) } else { 0.0 };
         let cold = self.expert_bytes - hot;
         let gpu_used = (gpu_body + kv * on_gpu + hot) / GIB;
+        let gpu_from_ram = (gpu_used - b.carveout_gib).max(0.0);
         let ram_free = if b.shared_memory {
-            (b.ram_total_gib - SYSTEM_GIB - held_ram - gpu_used).max(0.0) * GIB
+            (b.ram_total_gib - SYSTEM_GIB - held_ram - gpu_from_ram).max(0.0) * GIB
         } else {
             (b.ram_total_gib - SYSTEM_GIB - held_ram).max(1.0) * GIB
         };

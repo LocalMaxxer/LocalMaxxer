@@ -8,6 +8,7 @@ const GIB: f64 = 1073741824.0;
 pub struct Budget {
     pub cpu_only: bool,
     pub shared_memory: bool,
+    pub carveout_gib: f64,
     pub usable_vram_gib: f64,
     pub ram_total_gib: f64,
     pub ram_budget_gib: f64,
@@ -38,6 +39,11 @@ impl Budget {
         let usable_vram_gib = gpu.map(|g| g.usable_vram_bytes() as f64 / GIB).unwrap_or(0.0);
         let cpu_only = gpu.is_none() || usable_vram_gib < 2.5;
         let shared_memory = !cpu_only && gpu.is_some_and(|g| g.integrated) && !cfg!(target_os = "macos");
+        let carveout_gib = if shared_memory {
+            gpu.map(|g| g.carveout_bytes as f64 / GIB).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let ram_total_gib = hw.ram.total_bytes as f64 / GIB;
 
         let est_ram_bw = {
@@ -48,6 +54,7 @@ impl Budget {
         Budget {
             cpu_only,
             shared_memory,
+            carveout_gib,
             usable_vram_gib,
             ram_total_gib,
             ram_budget_gib: ram_budget(ram_total_gib),
@@ -116,7 +123,8 @@ fn deep_plan(v: &catalog::Variant, b: &Budget) -> Option<Plan> {
         return None;
     }
     let ram = if b.shared_memory {
-        (b.ram_total_gib * 0.75 - 4.5 - b.usable_vram_gib).clamp(0.0, 110.0)
+        let vram_from_ram = (b.usable_vram_gib - b.carveout_gib).max(0.0);
+        (b.ram_total_gib * 0.75 - 4.5 - vram_from_ram).clamp(0.0, 110.0)
     } else {
         (b.ram_total_gib * 0.75 - 4.5).clamp(1.5, 110.0)
     };
@@ -243,7 +251,8 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
     let residency = resident / n;
     let vram_needed = runtime + m.kv_gb_32k + body / GIB + resident * hot_each / GIB;
     let ram_budget_gib = if b.shared_memory {
-        (b.ram_budget_gib - vram_needed).max(0.0)
+        let vram_from_ram = (vram_needed - b.carveout_gib).max(0.0);
+        (b.ram_budget_gib - vram_from_ram).max(0.0)
     } else {
         b.ram_budget_gib
     };
@@ -531,6 +540,7 @@ pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> Str
     let b = Budget {
         cpu_only: vram < 2.5,
         shared_memory: false,
+        carveout_gib: 0.0,
         usable_vram_gib: vram,
         ram_total_gib: ram,
         ram_budget_gib: ram_budget(ram),
@@ -559,10 +569,11 @@ pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> Str
 mod tests {
     use super::*;
 
-    fn apu_budget(usable_vram_gib: f64, ram_total_gib: f64, shared_memory: bool) -> Budget {
+    fn apu_budget(usable_vram_gib: f64, ram_total_gib: f64, carveout_gib: f64, shared_memory: bool) -> Budget {
         Budget {
             cpu_only: false,
             shared_memory,
+            carveout_gib,
             usable_vram_gib,
             ram_total_gib,
             ram_budget_gib: ram_budget(ram_total_gib),
@@ -578,31 +589,41 @@ mod tests {
         let qwen4 = catalog::MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
         let q8 = qwen4.variants.iter().find(|v| v.id == "q8_0").unwrap();
 
-        let b_apu = apu_budget(21.3, 58.0, true);
+        let b_apu = apu_budget(21.3, 58.0, 4.0, true);
         if let Some(p) = plan_variant(qwen4, q8, &b_apu) {
+            let vram_from_ram = (p.vram_needed_gib - b_apu.carveout_gib).max(0.0);
             assert!(
-                p.vram_needed_gib + p.ram_needed_gib <= b_apu.ram_budget_gib + 0.05,
-                "combined {:.2} GiB exceeded unified RAM budget {:.2} GiB",
-                p.vram_needed_gib + p.ram_needed_gib,
+                vram_from_ram + p.ram_needed_gib <= b_apu.ram_budget_gib + 0.05,
+                "OS RAM usage {:.2} GiB exceeded budget {:.2} GiB",
+                vram_from_ram + p.ram_needed_gib,
                 b_apu.ram_budget_gib
             );
         }
 
-        // On a 32 GB APU (16 GiB usable iGPU VRAM), a 49 GB Q8_0 model must not be
-        // chosen by best_plan() and any plan must stay within the unified RAM budget.
-        let b_32g_apu = apu_budget(16.0, 30.0, true);
+        // On a 32 GB APU (16 GiB usable iGPU VRAM, 0.5 GiB carve-out), a 49 GB Q8_0 model
+        // must not be chosen by best_plan() and any plan must stay within OS RAM budget.
+        let b_32g_apu = apu_budget(16.0, 30.0, 0.5, true);
         if let Some(p) = plan_variant(qwen4, q8, &b_32g_apu) {
             assert_eq!(p.mode, "disk-assisted");
-            assert!(p.vram_needed_gib + p.ram_needed_gib <= b_32g_apu.ram_budget_gib + 0.05);
+            let vram_from_ram = (p.vram_needed_gib - b_32g_apu.carveout_gib).max(0.0);
+            assert!(vram_from_ram + p.ram_needed_gib <= b_32g_apu.ram_budget_gib + 0.05);
         }
         let best_32g = best_plan(qwen4, &b_32g_apu).expect("a smaller Qwen 4 variant should fit on 32 GB APU");
         assert_ne!(best_32g.pack_id, "q8_0");
-        assert!(best_32g.vram_needed_gib + best_32g.ram_needed_gib <= b_32g_apu.ram_budget_gib + 0.05);
+        let best_vram_from_ram = (best_32g.vram_needed_gib - b_32g_apu.carveout_gib).max(0.0);
+        assert!(best_vram_from_ram + best_32g.ram_needed_gib <= b_32g_apu.ram_budget_gib + 0.05);
 
-        // On a 64 GB APU (21.3 GiB usable VRAM), UD-Q4_K_XL (36.6 GB) fits within unified RAM.
+        // On a 64 GB APU (21.3 GiB usable VRAM, 4 GiB carve-out), UD-Q4_K_XL fits within OS RAM.
         let q4xl = qwen4.variants.iter().find(|v| v.id == "ud_q4_k_xl_35").unwrap();
         let p_q4 = plan_variant(qwen4, q4xl, &b_apu).expect("UD-Q4_K_XL should fit on 64 GB APU");
-        assert!(p_q4.vram_needed_gib + p_q4.ram_needed_gib <= b_apu.ram_budget_gib + 0.05);
+        let q4_vram_from_ram = (p_q4.vram_needed_gib - b_apu.carveout_gib).max(0.0);
+        assert!(q4_vram_from_ram + p_q4.ram_needed_gib <= b_apu.ram_budget_gib + 0.05);
+
+        // On a 128 GB Strix Halo with 96 GiB carve-out (~32 GiB OS RAM, ~74 GiB usable VRAM),
+        // Q8_0 fits all-in-vram inside the carved-out memory without penalizing OS RAM.
+        let b_strix = apu_budget(74.0, 32.0, 96.0, true);
+        let p_strix = plan_variant(qwen4, q8, &b_strix).expect("Q8_0 should fit on Strix Halo");
+        assert_eq!(p_strix.mode, "all-in-vram");
     }
 
     #[test]
@@ -611,8 +632,8 @@ mod tests {
         let q4 = nemochonk.variants.iter().find(|v| v.id == "ud_q4_k_xl").unwrap();
         let shape = crate::general::judge::Shape::listed(nemochonk, q4);
 
-        let discrete = apu_budget(24.0, 40.0, false);
-        let shared = apu_budget(24.0, 40.0, true);
+        let discrete = apu_budget(24.0, 40.0, 0.0, false);
+        let shared = apu_budget(24.0, 40.0, 0.0, true);
         let f_disc = shape.forecast(&discrete, 32768, 0.0, 0.0);
         let f_shared = shape.forecast(&shared, 32768, 0.0, 0.0);
         assert!(f_shared.off > f_disc.off, "shared-memory forecast should spill more when VRAM eats from RAM");

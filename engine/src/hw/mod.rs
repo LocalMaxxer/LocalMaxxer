@@ -30,7 +30,14 @@ impl HwReport {
     }
 
     pub fn shared_gpu(&self) -> Option<&gpu::GpuInfo> {
-        self.gpus.iter().find(|g| g.integrated || std::env::var("LMX_BUILTIN").is_ok())
+        if std::env::var("LMX_BUILTIN").is_ok() {
+            return self.primary_gpu();
+        }
+        let env = std::env::var("LMX_IGPU").ok();
+        if igpu_disabled(env.as_deref()) {
+            return None;
+        }
+        self.gpus.iter().find(|g| g.integrated)
     }
 
     pub fn to_json(&self) -> Json {
@@ -99,6 +106,13 @@ pub fn bench(hw: &HwReport, mut progress: impl FnMut(&str, f64)) -> BenchReport 
     }
     progress("done", 1.0);
     out
+}
+
+fn igpu_disabled(igpu_env: Option<&str>) -> bool {
+    matches!(
+        igpu_env.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
 }
 
 fn gpu_eligible(g: &gpu::GpuInfo, ram_total_bytes: u64, igpu_env: Option<&str>) -> bool {
