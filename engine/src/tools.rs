@@ -51,9 +51,11 @@ impl ToolOut {
         ToolOut { ok: false, model: format!("Error: {m}"), title: title.into(), detail: m, path: None, added: 0, removed: 0 }
     }
     pub fn denied(name: &str) -> ToolOut {
-        ToolOut { ok: false, model: "The user declined this action. Do not try it again; ask the user what to do instead or continue another way.".into(), title: format!("{name} was declined"), detail: String::new(), path: None, added: 0, removed: 0 }
+        ToolOut { ok: false, model: DECLINED.into(), title: format!("{name} was declined"), detail: String::new(), path: None, added: 0, removed: 0 }
     }
 }
+
+pub const DECLINED: &str = "The user declined this action. Do not try it again; ask the user what to do instead or continue another way.";
 
 const MODEL_MAX: usize = 8_000;
 const UI_MAX: usize = 40_000;
@@ -218,8 +220,8 @@ pub fn pc_schema() -> String {
     let mut s = String::new();
     s += &tool(
         "computer",
-        "Control this PC. action: open (app: an app name, a file or folder path, or a website address); close (window: part of its title; the app itself asks about unsaved work); focus (window: part of its title); click, double_click, right_click (id, or x and y); type (text, optional id to click first, enter=true presses Enter after); key (keys like ctrl+s, enter, alt+tab); scroll (amount, positive is down; optional id or x,y); drag (id or x,y to to_id or to_x,to_y); move (id or x,y); wait (ms, only while something is still loading); look (lists more controls; with text, finds controls by name). Set confirmed=true only after the user agreed with ask.",
-        &[("action", "string", ""), ("id", "string", "number or exact name of the control"), ("x", "integer", ""), ("y", "integer", ""), ("to_id", "string", ""), ("to_x", "integer", ""), ("to_y", "integer", ""), ("text", "string", ""), ("enter", "boolean", ""), ("keys", "string", ""), ("app", "string", ""), ("window", "string", ""), ("amount", "integer", ""), ("ms", "integer", ""), ("confirmed", "boolean", "")],
+        "Control this PC. action: open (app: an app name, a file or folder path, or a website address); close (window: part of its title; the app itself asks about unsaved work); focus (window: part of its title); click, double_click, right_click (id, or x and y); type (text, optional id to click first, enter=true presses Enter after); key (keys like ctrl+s, enter, alt+tab); scroll (amount, positive is down; optional id or x,y); drag (id or x,y to to_id or to_x,to_y); move (id or x,y); wait (ms, only while something is still loading); look (lists more controls; with text, finds controls by name).",
+        &[("action", "string", ""), ("id", "string", "number or exact name of the control"), ("x", "integer", ""), ("y", "integer", ""), ("to_id", "string", ""), ("to_x", "integer", ""), ("to_y", "integer", ""), ("text", "string", ""), ("enter", "boolean", ""), ("keys", "string", ""), ("app", "string", ""), ("window", "string", ""), ("amount", "integer", ""), ("ms", "integer", "")],
         &["action"],
     );
     s += &tool("ask", "Ask the user and wait for the answer.", &[("question", "string", "")], &["question"]);
@@ -242,7 +244,7 @@ How to work:
 
 Safety:
 - Only touch what the user asked for. Never delete, move, rename or overwrite anything else. Close only the app or window the user named, with close; if it asks about unsaved work, ask the user what to do.
-- Before anything that deletes, sends, posts, buys, pays, signs out, installs or changes settings, ask the user with ask, then repeat the action with confirmed=true.
+- Before anything that deletes, sends, posts, buys, pays, signs out, installs or changes settings, ask the user with ask and go on only after a clear yes. For some of these steps the app also shows the user its own Allow or Deny box and waits for it. If the user says no or declines, do not try it again or another way.
 - Never type passwords or payment details; ask the user to type them.
 - If the user presses Esc or Stop, everything stops."###;
 
@@ -664,8 +666,12 @@ fn opens_here(c: &ToolCall) -> Option<Option<PathBuf>> {
     }
 }
 
+pub fn uploads(c: &ToolCall) -> bool {
+    c.name == "browser" && arg(c, "action").map(|a| a.trim().eq_ignore_ascii_case("upload")).unwrap_or(false)
+}
+
 pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg) -> bool {
-    if c.name == "browser" && arg(c, "action").map(|a| a.trim().eq_ignore_ascii_case("upload")).unwrap_or(false) {
+    if uploads(c) {
         return true;
     }
     if cfg.bypass {
@@ -762,7 +768,7 @@ fn counts(old: &str, new: &str) -> (usize, usize) {
 
 pub fn run_local(c: &ToolCall, cfg: &AgentCfg) -> ToolOut {
     if c.name == "computer" {
-        return crate::desktop::tool(c);
+        return crate::desktop::tool(c, None);
     }
     let c = &alias(c, cfg);
     if c.name == "write_file" {

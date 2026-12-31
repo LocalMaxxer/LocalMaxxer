@@ -154,7 +154,7 @@ Inspired by ChatGPT Skydive, but local and free. Tell Qwen 4 what you want, and 
 
 **How it works.** The engine reads the window you're using as a list of buttons, fields and text. Qwen 4 picks the next step, the engine clicks or types it, and then it reads the window again. There are no screenshots and nothing is written to disk.
 
-**Safety.** Press Esc at any time to stop it. Qwen 4 asks you first before anything that deletes, sends, posts, buys, installs or opens a command window, and it never types passwords.
+**Safety.** Press Esc at any time to stop it. Qwen 4 asks you first before it opens or closes something, drags, or does anything that deletes, sends, posts, buys, installs or uses a command window, and it never types passwords.
 
 **Needs:** Qwen 4 on Windows 10/11, Linux or macOS. On a Mac, allow LocalMaxxer once under Accessibility; the app shows you where. The voice version also needs a microphone and a Whisper voice model (Settings → Voice).
 

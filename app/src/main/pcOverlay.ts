@@ -1,4 +1,4 @@
-import { BrowserWindow, WebContents, ipcMain, screen } from 'electron';
+import { BrowserWindow, WebContents, dialog, ipcMain, screen } from 'electron';
 import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 
@@ -104,6 +104,7 @@ export class PcOverlay {
   private session = '';
   private readying: { id: string; timer: NodeJS.Timeout } | null = null;
   private part: { n: number; text: Promise<string> } | null = null;
+  private asking: AbortController | null = null;
 
   constructor(private origin: string, private send: Send, private request: Request, private notify: (m: Record<string, unknown>) => void) {
     ipcMain.on('pcx:stop', (e) => {
@@ -550,8 +551,28 @@ export class PcOverlay {
     }
   }
 
+  // Speech can be misheard, so in voice mode a risky step is allowed with a real click.
+  private async askAllow(id: string, call: string, what: string): Promise<void> {
+    this.endAsk();
+    const ask = new AbortController();
+    this.asking = ask;
+    this.say('Please allow or deny this step.', 'note');
+    const box = { type: 'warning' as const, title: 'PC Maxxer', message: 'Allow the AI to do this?', detail: what.slice(0, 2000), buttons: ['Allow', 'Deny'], defaultId: 1, cancelId: 1, noLink: true, signal: ask.signal };
+    const over = this.orb && !this.orb.isDestroyed() ? this.orb : null;
+    const allow = await (over ? dialog.showMessageBox(over, box) : dialog.showMessageBox(box)).then((r) => r.response === 0, () => false);
+    if (ask.signal.aborted) return;
+    this.asking = null;
+    this.send({ type: 'tool_decision', id, call, allow, always: false });
+  }
+
+  private endAsk(): void {
+    this.asking?.abort();
+    this.asking = null;
+  }
+
   private newInstruction(): void {
     if (!this.voice || this.loading || this.readying) return;
+    this.endAsk();
     if (this.id && this.voiceRun) {
       this.send({ type: 'cancel', id: this.id });
       this.remember('interrupted by the user for a new instruction');
@@ -599,7 +620,14 @@ export class PcOverlay {
       this.update({ phase: 'question', call: String(m.call ?? ''), listenAt: Date.now() });
       if (this.voiceRun) this.say(String(m.question ?? ''), 'ask');
       else this.showHost();
+    } else if (t === 'tool_ask') {
+      if (this.voiceRun) void this.askAllow(this.id, String(m.call ?? ''), String(m.preview ?? ''));
+      else {
+        this.update({ phase: 'question', call: String(m.call ?? '') });
+        this.showHost();
+      }
     } else if (t === 'tool_result') {
+      this.endAsk();
       const detail = String(m.detail ?? '').split('\n')[0];
       const title = String(m.title ?? '');
       const win = /Active window: "([^"]*)"/.exec(String(m.model ?? ''));
@@ -642,6 +670,7 @@ export class PcOverlay {
   }
 
   close(): void {
+    this.endAsk();
     if (this.loading) {
       clearInterval(this.loading.timer);
       this.loading = null;

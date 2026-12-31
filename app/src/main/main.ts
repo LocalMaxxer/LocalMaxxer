@@ -769,7 +769,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         }
       }
       if (type === 'forecast') delete (msg as Record<string, unknown>).paths;
-      if (type === 'tool_answer') pcOverlay.answered((msg as { id?: unknown }).id);
+      if (type === 'tool_answer' || type === 'tool_decision') pcOverlay.answered((msg as { id?: unknown }).id);
       return engine?.send(msg) ?? false;
     });
 

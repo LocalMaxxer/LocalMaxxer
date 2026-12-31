@@ -230,7 +230,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let effort: Effort = store.load<Effort>('effort', store.load<boolean>('thinking', false) ? 'high' : 'off');
   let toolsOn = false;
   const chatTools = (): boolean => current?.tools ?? toolsOn;
-  let permMode = store.load<'bypass' | 'ask'>('permMode', 'bypass');
+  let permMode = store.load<'bypass' | 'ask'>('permMode', 'ask');
   const RESEARCH = { none: { lookups: 0, secs: 0 }, quick: { lookups: 4, secs: 0 }, balanced: { lookups: 8, secs: 0 }, deep: { lookups: 16, secs: 0 } };
   const THINK = { short: 1000, medium: 3000, long: 12000, none: 0 };
   type Research = keyof typeof RESEARCH;
@@ -3197,7 +3197,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function run(chat: Chat, opts: RunOpts = {}) {
     const bot = chat.jobId ? jobs.find((b) => b.id === chat.jobId) : undefined;
-    if (bot) opts = { thinking: bot.thinking, perm: 'bypass', tools: true, model: botModel(bot)?.id, ...opts };
+    if (bot) opts = { thinking: bot.thinking, perm: bot.perm, tools: true, model: botModel(bot)?.id, ...opts };
     if (bot && opts.note === undefined) {
       const own = botRun?.chat === chat;
       const baton = own && cycleRun?.baton ? cycleRun.baton : undefined;
@@ -3958,7 +3958,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (watching) current = chat;
       persist();
       void window.lmx.keepAwake(true);
-      run(chat, { thinking: j.thinking, perm: kind === 'video' ? 'bypass' : j.perm, tools: true, model: m.id });
+      run(chat, { thinking: j.thinking, perm: j.perm, tools: true, model: m.id });
       renderChatList();
       if (view === 'job') renderJobView();
     };
