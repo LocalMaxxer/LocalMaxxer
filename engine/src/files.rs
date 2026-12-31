@@ -43,8 +43,8 @@ pub fn decode(b: &[u8]) -> Option<(String, Kind)> {
     }
 }
 
-pub fn encode(s: &str, kind: Kind) -> Vec<u8> {
-    match kind {
+pub fn encode(s: &str, kind: Kind) -> Result<Vec<u8>, char> {
+    Ok(match kind {
         Kind::Utf8 => s.as_bytes().to_vec(),
         Kind::Marked => [&[0xef, 0xbb, 0xbf], s.as_bytes()].concat(),
         Kind::Wide(little) => {
@@ -54,9 +54,9 @@ pub fn encode(s: &str, kind: Kind) -> Vec<u8> {
         }
         Kind::Old => {
             let one = |c: char| -> Option<u8> { if (c as u32) < 0x80 || (0xa0..0x100).contains(&(c as u32)) { Some(c as u8) } else { HIGH.iter().position(|h| *h == c).map(|i| i as u8 + 0x80) } };
-            s.chars().map(one).collect::<Option<Vec<u8>>>().unwrap_or_else(|| s.as_bytes().to_vec())
+            s.chars().map(|c| one(c).ok_or(c)).collect::<Result<_, _>>()?
         }
-    }
+    })
 }
 
 pub fn load(p: &Path) -> Result<(String, Kind), String> {
@@ -69,7 +69,8 @@ pub fn load(p: &Path) -> Result<(String, Kind), String> {
 }
 
 pub fn save(p: &Path, s: &str, kind: Kind) -> Result<(), String> {
-    std::fs::write(p, encode(s, kind)).map_err(|e| format!("{}: {e}", p.display()))
+    let bytes = encode(s, kind).map_err(|c| format!("{}: not saved, Windows-1252 cannot represent {c:?} (U+{:04X})", p.display(), c as u32))?;
+    std::fs::write(p, bytes).map_err(|e| format!("{}: {e}", p.display()))
 }
 
 pub fn huge(p: &Path) -> bool {
@@ -611,4 +612,38 @@ pub fn odd_bracket(p: &Path, text: &str) -> Option<String> {
         i += 1;
     }
     open.pop().map(|(o, at)| format!("the {} of line {at} is never closed: {}", o as char, text.lines().nth(at - 1).unwrap_or("").trim().chars().take(160).collect::<String>()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_1252_keeps_supported_characters() {
+        assert_eq!(encode("café €", Kind::Old).unwrap(), b"caf\xe9 \x80");
+        assert_eq!(encode("café ✓", Kind::Old), Err('✓'));
+    }
+
+    #[test]
+    fn unicode_files_still_accept_check_marks() {
+        for kind in [Kind::Utf8, Kind::Marked, Kind::Wide(true), Kind::Wide(false)] {
+            let bytes = encode("café ✓", kind).unwrap();
+            assert_eq!(decode(&bytes), Some(("café ✓".into(), kind)));
+        }
+    }
+
+    #[test]
+    fn unsupported_edit_leaves_windows_1252_file_unchanged() {
+        let path = std::env::temp_dir().join(format!("lmx-encoding-{}.txt", std::process::id()));
+        let original = b"caf\xe9\r\n";
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        std::io::Write::write_all(&mut file, original).unwrap();
+        drop(file);
+        let (text, kind) = load(&path).unwrap();
+        let result = save(&path, &format!("{text}✓\r\n"), kind);
+        let saved = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(saved, original);
+        assert!(result.unwrap_err().contains("Windows-1252"));
+    }
 }
