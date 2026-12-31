@@ -59,7 +59,7 @@ interface Draft<T> {
 const SOON = 2 * 60_000;
 const K = (n: number) => (n >= 1048576 ? `${n / 1048576}M` : `${n / 1024}K`);
 const copy = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
-const botSig = (b: Bot) => JSON.stringify([b.name, b.label ?? '', b.look, b.prompt, b.skill ?? '', b.schedule, b.enabled, b.model ?? '', b.context ?? 0, b.thinking, b.folder ?? '', b.alert]);
+const botSig = (b: Bot) => JSON.stringify([b.name, b.label ?? '', b.look, b.prompt, b.skill ?? '', b.skills ?? [], b.schedule, b.enabled, b.model ?? '', b.context ?? 0, b.thinking, b.folder ?? '', b.alert]);
 const cycleSig = (c: Cycle) => JSON.stringify([c.name, c.steps, c.schedule, c.enabled]);
 
 export function createMaxxBot(deps: MaxxDeps) {
@@ -85,7 +85,7 @@ export function createMaxxBot(deps: MaxxDeps) {
     const f = factsOf(m.id);
     return [f.params, f.context ? `${ctxWord(f.context)} context` : ''].filter(Boolean).join(' · ') || m.name;
   };
-  const ready = (b: Bot) => !!b.prompt.trim() || !!b.skill;
+  const ready = (b: Bot) => !!b.prompt.trim() || !!b.skill || !!(b.skills?.length);
 
   const timed = (x: Bot | Cycle): Mood => {
     if (paused(x)) return 'sleep';
@@ -417,6 +417,8 @@ export function createMaxxBot(deps: MaxxDeps) {
       if (!s) return;
       b.skill = s.id;
       b.skillName = s.name;
+      if (!b.skills) b.skills = [];
+      if (!b.skills.includes(s.id)) b.skills.push(s.id);
       show();
     };
     const show = () => {
@@ -438,28 +440,57 @@ export function createMaxxBot(deps: MaxxDeps) {
         return;
       }
       const line = h('div', { class: 'mb-acts' });
-      box.replaceChildren(line);
+      const chipRow = h('div', { class: 'mb-skill-chips' });
+      box.replaceChildren(line, chipRow);
       void deps.skills().then((all) => {
         if (!line.isConnected && box.isConnected) return;
-        const has = b.skill ? all.find((s) => s.id === b.skill) : null;
-        if (b.skill && !has) {
+        // Clean up invalid skill references
+        if (b.skill && !all.find((s) => s.id === b.skill)) {
           b.skill = undefined;
           b.skillName = undefined;
         }
+        if (b.skills) b.skills = b.skills.filter((id) => all.find((s) => s.id === id));
+        // Migrate legacy single-skill bots into the array so the chips show them as on
+        if (b.skill && !(b.skills ?? []).includes(b.skill)) {
+          b.skills = [...(b.skills ?? []), b.skill];
+        }
+        const active = new Set(b.skills ?? []);
+        // Build chips for all skills
+        chipRow.replaceChildren(
+          ...all.map((s) => {
+            const on = active.has(s.id);
+            return h('button', {
+              class: `mb-skill-chip ${on ? 'on' : ''}`,
+              type: 'button',
+              title: s.description?.slice(0, 120) || s.name,
+              onclick: () => {
+                if (!b.skills) b.skills = [];
+                const i = b.skills.indexOf(s.id);
+                if (i >= 0) b.skills.splice(i, 1);
+                else b.skills.push(s.id);
+                // Keep b.skill in sync with first skill for editing
+                b.skill = b.skills[0] ?? undefined;
+                b.skillName = all.find((x) => x.id === b.skill)?.name;
+                show();
+              },
+            },
+              icon('book', 13),
+              h('span', null, s.name),
+              on ? icon('check', 12) : null,
+            );
+          }),
+          h('button', { class: 'mb-skill-chip mb-skill-import', type: 'button', onclick: async () => take(await deps.importSkill()) }, icon('folder', 13), h('span', null, 'Import')),
+        );
+        // Edit button for the primary skill
+        const has = b.skill ? all.find((s) => s.id === b.skill) : null;
         line.replaceChildren(
-          select([{ value: '', label: all.length ? 'No skill' : 'No skills yet' }, ...all.map((s) => ({ value: s.id, label: s.name, sub: s.description.slice(0, 90) || undefined }))], b.skill ?? '', (v) => {
-            const s = all.find((x) => x.id === v);
-            b.skill = s?.id;
-            b.skillName = s?.name;
-            show();
-          }, { icon: 'book', width: 340, disabled: !all.length }),
+          h('span', { class: 'mb-skill-label' }, icon('book', 14), 'Skills', all.length ? h('span', { class: 'mb-skill-count' }, String(all.length)) : null),
           has ? small('edit', 'Edit this skill', async () => {
             const t = await deps.skillText(has.id);
             if (t === null) deps.toast('This skill file is gone.');
             else editing = t;
             show();
           }) : h('span', { hidden: true }),
-          h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: async () => take(await deps.importSkill()) }, icon('folder', 14), 'Import'),
         );
       });
     };

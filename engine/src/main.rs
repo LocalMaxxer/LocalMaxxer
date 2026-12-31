@@ -472,6 +472,7 @@ fn handle(msg: Json, state: &Shared) {
             let effort = tokenizer::Effort::parse(msg.str_of("effort").unwrap_or("off")).unwrap_or(tokenizer::Effort::Off);
             let video = msg.bool_of("video").unwrap_or(false);
             let plain = msg.bool_of("plain").unwrap_or(false);
+            let bot = msg.bool_of("bot").unwrap_or(false);
             let engine = lock(state).model.as_ref().map(|m| Arc::clone(&m.engine));
             if let Some(engine) = engine {
                 let shared = Arc::clone(state);
@@ -488,8 +489,8 @@ fn handle(msg: Json, state: &Shared) {
                         engine
                     };
                     let t = Instant::now();
-                    let r = runtime::prime(&engine, effort, video, plain);
-                    if !plain && !runtime::has_tool_base(&engine, effort, video) {
+                    let r = runtime::prime(&engine, effort, video, plain, bot);
+                    if !plain && !runtime::has_tool_base(&engine, effort, video, bot) {
                         ipc::send(&Json::obj().set("type", "prime_stopped"));
                     }
                     match r {
@@ -1865,8 +1866,8 @@ fn main() {
                 let cfg = tools::AgentCfg::new(default_workspace());
                 let msgs = [tokenizer::ChatMessage::new("system", tools::STATIC_PROMPT), tokenizer::ChatMessage::new("system", tools::system_prompt(&cfg)), tokenizer::ChatMessage::new("user", "List the files here.")];
                 let plain = tokenizer::chat_prompt(&t, &msgs[2..], tokenizer::Effort::Off).map(|v| v.len()).unwrap_or(0);
-                let base = tokenizer::chat_prompt_full(&t, &msgs[..1], tokenizer::Effort::Off, Some(&tools::schema(false)), false).map(|v| v.len()).unwrap_or(0);
-                let full = tokenizer::chat_prompt_with(&t, &msgs, tokenizer::Effort::Off, Some(&tools::schema(false))).map(|v| v.len()).unwrap_or(0);
+                let base = tokenizer::chat_prompt_full(&t, &msgs[..1], tokenizer::Effort::Off, Some(&tools::schema(false, false)), false).map(|v| v.len()).unwrap_or(0);
+                let full = tokenizer::chat_prompt_with(&t, &msgs, tokenizer::Effort::Off, Some(&tools::schema(false, false))).map(|v| v.len()).unwrap_or(0);
                 println!("plain chat prompt: {plain} tokens · tools prompt: {full} tokens, of which {base} are cached once per model load");
             }
             _ => eprintln!("usage: lmx-engine agent-prompt <gguf>"),

@@ -58,7 +58,7 @@ const MIME: Record<string, string> = {
   '.woff2': 'font/woff2',
 };
 
-const ALLOWED = new Set(['hello', 'probe', 'bench', 'recommend', 'generate', 'cancel', 'load', 'unload', 'memory', 'forecast', 'config', 'tool_decision', 'tool_answer', 'task_stop', 'task_output', 'prime', 'transcribe', 'image', 'image_stop', 'image_status', 'image_load', 'video', 'video_stop', 'video_load']);
+const ALLOWED = new Set(['hello', 'probe', 'bench', 'recommend', 'generate', 'cancel', 'load', 'unload', 'memory', 'forecast', 'config', 'tool_decision', 'tool_answer', 'tool_output', 'task_stop', 'task_output', 'prime', 'transcribe', 'image', 'image_stop', 'image_status', 'image_load', 'video', 'video_stop', 'video_load']);
 
 protocol.registerSchemesAsPrivileged([
   { scheme: 'lmx', privileges: { standard: true, secure: true, supportFetchAPI: true, codeCache: true, stream: true } },
@@ -586,7 +586,7 @@ function startEngine(): void {
       if (hidden) return;
     }
     if (m && (m.type === 'done' || m.type === 'error') && typeof m.id === 'string') owners.delete(m.id);
-    if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
+    if (m && m.type === 'tool_exec' && m.name !== 'delegate' && m.name !== 'delegate_cycle') void (m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
     if (m && m.type === 'video_frames' && typeof m.raw === 'string') {
       void finishClip(m as unknown as Parameters<typeof finishClip>[0]);
       return;

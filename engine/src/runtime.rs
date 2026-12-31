@@ -2572,7 +2572,7 @@ fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: 
     }
     if let Some(g) = &engine.any {
         let limit = context_of(engine);
-        let names = if params.tools { general::talk::tool_names(&tools::schema(true)) } else { Vec::new() };
+        let names = if params.tools { general::talk::tool_names(&tools::schema(true, params.yields)) } else { Vec::new() };
         let p = fitted(engine, params);
         return general::talk::turn(&engine.tok, g, id, ids, &p, cancel, base_len, (least(limit, params), spare(limit, params)), &names);
     }
@@ -2924,12 +2924,12 @@ fn done_json(t: &Turn, total_n: usize, secs: f64, ttft: f64) -> Json {
 
 pub static PRIME_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn tool_base(engine: &Engine, effort: Effort, video: bool) -> Result<Vec<u32>, String> {
+fn tool_base(engine: &Engine, effort: Effort, video: bool, bot: bool) -> Result<Vec<u32>, String> {
     let mut base = vec![ChatMessage::new("system", tools::STATIC_PROMPT)];
     if video {
         base.push(ChatMessage::new("system", tools::VIDEO_SKILL));
     }
-    tokenizer::chat_prompt_full(&engine.tok, &base, effort, Some(&tools::schema(video)), false)
+    tokenizer::chat_prompt_full(&engine.tok, &base, effort, Some(&tools::schema(video, bot)), false)
 }
 
 fn plain_note(engine: &Engine, effort: Effort, plain: bool) -> String {
@@ -2949,7 +2949,7 @@ fn little(engine: &Engine) -> bool {
     engine.any.as_ref().is_some_and(|g| g.lock().unwrap_or_else(|e| e.into_inner()).tiny())
 }
 
-fn any_base(engine: &Engine, effort: Effort, video: bool, plain: bool) -> Vec<u32> {
+fn any_base(engine: &Engine, effort: Effort, video: bool, plain: bool, bot: bool) -> Vec<u32> {
     let mut fixed = Vec::new();
     if plain {
         fixed.push(ChatMessage::new("system", &plain_note(engine, effort, true)));
@@ -2962,7 +2962,7 @@ fn any_base(engine: &Engine, effort: Effort, video: bool, plain: bool) -> Vec<u3
     if video {
         fixed.push(ChatMessage::new("system", tools::VIDEO_SKILL));
     }
-    general::talk::start_of(&engine.tok, &fixed, effort, Some(&tools::schema(video)))
+    general::talk::start_of(&engine.tok, &fixed, effort, Some(&tools::schema(video, bot)))
 }
 
 fn plain_base(engine: &Engine, effort: Effort) -> Vec<u32> {
@@ -2974,7 +2974,7 @@ pub fn make_starts(engine: &Engine, out: &Path) -> Result<(), String> {
     while d.live.warm(64)? > 0 {}
     let mut list = Vec::new();
     for (effort, plain) in [(Effort::Off, false), (Effort::High, false), (Effort::Off, true), (Effort::High, true)] {
-        let ids = if plain { plain_base(engine, effort) } else { tool_base(engine, effort, false)? };
+        let ids = if plain { plain_base(engine, effort) } else { tool_base(engine, effort, false, false)? };
         d.live.reset();
         d.live.careful = true;
         let r = d.read(&ids, false, &mut |n| eprintln!("{n} of {}", ids.len()));
@@ -2985,16 +2985,16 @@ pub fn make_starts(engine: &Engine, out: &Path) -> Result<(), String> {
     deepseek::write_starts(&list, out)
 }
 
-pub fn has_tool_base(engine: &Engine, effort: Effort, video: bool) -> bool {
+pub fn has_tool_base(engine: &Engine, effort: Effort, video: bool, bot: bool) -> bool {
     let Some(d) = &engine.deep else { return true };
-    tool_base(engine, effort, video).map(|ids| d.lock().unwrap_or_else(|p| p.into_inner()).has_base(&ids)).unwrap_or(true)
+    tool_base(engine, effort, video, bot).map(|ids| d.lock().unwrap_or_else(|p| p.into_inner()).has_base(&ids)).unwrap_or(true)
 }
 
-pub fn prime(engine: &Engine, effort: Effort, video: bool, plain: bool) -> Result<bool, String> {
+pub fn prime(engine: &Engine, effort: Effort, video: bool, plain: bool, bot: bool) -> Result<bool, String> {
     let ids = match (&engine.any, plain) {
-        (Some(_), _) => any_base(engine, effort, video, plain),
+        (Some(_), _) => any_base(engine, effort, video, plain, bot),
         (None, true) => return Ok(false),
-        (None, false) => tool_base(engine, effort, video)?,
+        (None, false) => tool_base(engine, effort, video, bot)?,
     };
     if ids.is_empty() {
         return Ok(false);
@@ -3168,7 +3168,7 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
         let doc_path = if call.name == "browser" { None } else { tools::arg(call, "path").map(|p| tools::resolve(cfg, p).display().to_string()) };
         ipc::send(&base().set("type", "tool_exec").set("workspace", cfg.workspace.display().to_string()).set("resolved", doc_path.as_deref()).set("focus", focus).set("room", cfg.room.saturating_sub(400).max(2000)));
         let slow = tools::arg(call, "action").map(|a| a.trim().eq_ignore_ascii_case("download")).unwrap_or(false);
-        let limit = if call.name == "video" { 1500 } else if slow { 200 } else { 75 };
+        let limit = if call.name == "video" { 1500 } else if call.name == "delegate" { 1800 } else if slow { 200 } else { 75 };
         match wait_until(rx, cid, cancel, Some(Instant::now() + std::time::Duration::from_secs(limit))) {
             Some(AgentMsg::Output { ok, text, title, model, path, added, removed, shots, .. }) => {
                 seen = shots;
@@ -3634,7 +3634,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     open_eyes(&engine, &messages, &cancel);
     cfg.stop = Some(Arc::clone(&cancel));
     let video_skill = !cfg.pc && (cfg.video || tools::made_video(&messages));
-    let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema(video_skill) };
+    let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema(video_skill, cfg.bot) };
     let first_turn = !messages.iter().any(|m| m.role == "assistant");
     let seed = format!("{}{}", cfg.workspace.display(), messages.iter().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or(""));
     let _pc_guard = if cfg.pc { Some(PcGuard::start(&cancel)) } else { None };

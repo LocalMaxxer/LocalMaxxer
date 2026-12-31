@@ -1915,6 +1915,41 @@ body:has(.modal-back, .pal-back) .titlebar > * { pointer-events: none; }
 .mb-area.bad, .rg-stage.bad { border-color: var(--bad); }
 .mb-skill { border-radius: 11px; }
 .mb-skill.over { outline: 2px dashed var(--accent); outline-offset: 5px; }
+.mb-skill-tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.mb-skill-tag { display: inline-flex; align-items: center; padding: 4px 10px; border-radius: 6px; background: var(--panel-2); color: var(--text-2); font-size: 12px; font-weight: 500; }
+.mb-skill-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text); }
+.mb-skill-count { display: inline-flex; align-items: center; justify-content: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--panel-2); color: var(--text-2); font-size: 11px; font-weight: 600; }
+.mb-skill-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.mb-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: var(--panel-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.mb-skill-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.mb-skill-chip.on {
+  background: var(--accent-soft, rgba(255, 122, 0, 0.12));
+  border-color: var(--accent);
+  color: var(--text);
+}
+.mb-skill-chip.on svg {
+  color: var(--accent);
+}
+.mb-skill-import {
+  border-style: dashed;
+  color: var(--muted);
+}
 .mb-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
 .mb-acts.end { justify-content: flex-end; margin-top: 8px; }
 .mb-skill .sel-btn { min-width: 190px; height: 34px; }

@@ -82,7 +82,7 @@ fn tool(name: &str, desc: &str, props: &[(&str, &str, &str)], required: &[&str])
     format!("{{\"type\": \"function\", \"function\": {{\"name\": \"{name}\", \"description\": {}, \"parameters\": {{\"type\": \"object\", \"properties\": {{{}}}, \"required\": [{}]}}}}}}\n", Json::from(desc), p.join(", "), r.join(", "))
 }
 
-pub fn schema(video: bool) -> String {
+pub fn schema(video: bool, bot: bool) -> String {
     let mut s = String::new();
     s += &tool("read", "Read a file (any text or code, csv, docx, xlsx, pptx, pdf) or list a folder.", &[("path", "string", ""), ("offset", "integer", "first line"), ("limit", "integer", "")], &["path"]);
     s += &tool("write", "Create or overwrite a file. For .docx write markdown, for .xlsx write CSV.", &[("path", "string", ""), ("content", "string", "")], &["path", "content"]);
@@ -91,6 +91,10 @@ pub fn schema(video: bool) -> String {
     s += &tool("shell", "Run a shell command. background=true for long jobs; pass task to check one.", &[("command", "string", ""), ("dir", "string", ""), ("background", "boolean", ""), ("task", "string", "")], &[]);
     s += &tool("browser", "Web browser. action: search(query), open(url), newtab(url), read, find(text), click(ref), rightclick(ref), hover(ref), type(ref,text), select(ref,text), key(text), copy(ref), scroll(text=up/down), back, download(url or ref), upload(ref,path), tabs, tab(index), close(index). read lists elements with refs.", &[("action", "string", ""), ("query", "string", ""), ("url", "string", ""), ("ref", "integer", ""), ("text", "string", ""), ("path", "string", ""), ("index", "integer", "")], &["action"]);
     s += &tool("ask", "Ask the user and wait for the answer.", &[("question", "string", "")], &["question"]);
+    if !bot {
+        s += &tool("delegate", "Hand this subtask to a bot. The bot runs in its own chat with its own prompt, workspace and model, does the job and reports back here. Use it when a task fits a bot's job better than this chat, or when the user asks to give work to a bot. One delegate call at a time; wait for its result before delegating again. The user must approve the delegation.", &[("bot", "string", "name of the bot to delegate to"), ("prompt", "string", "the task, self-contained: what to do, which files, what counts as done"), ("context", "string", "optional background from this chat the bot should know")], &["bot", "prompt"]);
+        s += &tool("delegate_cycle", "Hand this task to a cycle. The cycle runs its bots one after another, each handing its result to the next, and reports the final result back here. Use it when a task needs several bots in a row, or when the user asks to run a cycle. One delegate_cycle call at a time; wait for its result before delegating again. The user must approve the delegation.", &[("cycle", "string", "name of the cycle to run"), ("prompt", "string", "the task for the cycle, self-contained: what to do, which files, what counts as done"), ("context", "string", "optional background from this chat the cycle should know")], &["cycle", "prompt"]);
+    }
     if video {
         s += &tool("video", "Make an MP4 video from an animation script (.js) you wrote with write. action: render(path) renders it and shows it to the user; play(path) shows an .mp4 again.", &[("action", "string", ""), ("path", "string", "")], &["action", "path"]);
     }
@@ -165,6 +169,8 @@ pub fn positional(name: &str, i: usize) -> Option<&'static str> {
         "shell" => &["command", "dir", "background", "task"],
         "browser" => &["action", "query", "url", "ref", "text", "path", "index"],
         "ask" => &["question"],
+        "delegate" => &["bot", "prompt", "context"],
+        "delegate_cycle" => &["cycle", "prompt", "context"],
         "video" => &["action", "path"],
         _ => &[],
     };
@@ -185,6 +191,8 @@ fn other_names(tool: &str) -> &'static [(&'static str, &'static [&'static str])]
         ],
         "find" => &[("path", &["dir", "directory", "folder"]), ("text", &["query"]), ("name", &["glob", "include"])],
         "shell" => &[("command", &["cmd"]), ("dir", &["directory", "cwd", "workdir"]), ("task", &["task_id"]), ("background", &["run_in_background"])],
+        "delegate" => &[("bot", &["agent", "worker", "name"]), ("prompt", &["task", "instruction", "message"]), ("context", &["background", "info"])],
+        "delegate_cycle" => &[("cycle", &["team", "group", "name"]), ("prompt", &["task", "instruction", "message"]), ("context", &["background", "info"])],
         _ => &[],
     }
 }
@@ -592,6 +600,8 @@ pub fn kind(name: &str) -> &'static str {
         "shell" | "run_shell_command" | "background_output" => "exec",
         "browser" | "web_search" | "web_fetch" => "web",
         "ask" | "ask_user" => "ask",
+        "delegate" => "delegate",
+        "delegate_cycle" => "delegate",
         "video" => "video",
         "computer" => "pc",
         _ => "other",
@@ -607,7 +617,7 @@ pub fn is_doc(p: &str) -> bool {
 
 pub fn is_delegated(c: &ToolCall) -> bool {
     match c.name.as_str() {
-        "browser" | "web_search" | "web_fetch" | "video" => true,
+        "browser" | "web_search" | "web_fetch" | "video" | "delegate" | "delegate_cycle" => true,
         "read" => arg(c, "path").is_some_and(|p| is_doc(p) || p.contains('*')),
         "write" => arg(c, "path").map(is_doc).unwrap_or(false),
         _ => false,
@@ -680,6 +690,8 @@ pub fn needs_approval(c: &ToolCall, cfg: &AgentCfg) -> bool {
             !inside(cfg, &p) && !cfg.skills.iter().any(|d| under(d, &p))
         }
         "edit" => true,
+        "delegate" => true,
+        "delegate_cycle" => true,
         "exec" => arg(c, "command").map(|s| !s.trim().is_empty()).unwrap_or(false),
         "web" => matches!(arg(c, "action").map(|a| a.trim().to_ascii_lowercase()).as_deref(), Some("click") | Some("type") | Some("key") | Some("select") | Some("rightclick") | Some("download")),
         _ => false,
@@ -716,6 +728,8 @@ pub fn preview(c: &ToolCall, cfg: &AgentCfg) -> String {
             let n = arg(c, "new_string").unwrap_or("");
             clip(&diff(o, n), UI_MAX)
         }
+        "delegate" => format!("Give the bot “{}” this task:\n{}", arg(c, "bot").unwrap_or("?"), clip(arg(c, "prompt").unwrap_or(""), UI_MAX)),
+        "delegate_cycle" => format!("Give the cycle “{}” this task:\n{}", arg(c, "cycle").unwrap_or("?"), clip(arg(c, "prompt").unwrap_or(""), UI_MAX)),
         _ => c.args.iter().map(|(k, v)| format!("{k}: {}", clip(v, 400))).collect::<Vec<_>>().join("\n"),
     }
 }
@@ -779,6 +793,8 @@ pub fn run_local(c: &ToolCall, cfg: &AgentCfg) -> ToolOut {
         "grep" => grep(c, cfg),
         "run_shell_command" => shell(c, cfg),
         "background_output" => need(c, "task_id").and_then(|id| watch(id.trim(), cfg)),
+        "delegate" => Err("delegation is not wired up in this build yet; the app side comes next".to_string()),
+        "delegate_cycle" => Err("cycle delegation is not wired up in this build yet; the app side comes next".to_string()),
         other => Err(format!("there is no tool called {other}")),
     };
     match r {
@@ -811,6 +827,8 @@ pub fn label(name: &str) -> &'static str {
         "shell" => "Running a command",
         "browser" => "Browsing",
         "ask" => "Question",
+        "delegate" => "Delegating to a bot",
+        "delegate_cycle" => "Delegating to a cycle",
         "video" => "Making a video",
         "computer" => "Using your PC",
         "list_directory" => "Listing a folder",
@@ -2017,4 +2035,65 @@ pub fn lookups(ask: &str, most: usize) -> usize {
     }
     let count = low.split(|c: char| !c.is_alphanumeric()).filter_map(|w| w.parse::<usize>().ok()).find(|n| (2..=10).contains(n));
     count.map(|n| n + 1).unwrap_or(2).clamp(1, most.max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegate_is_offered_to_chats_but_not_bots() {
+        let chat = schema(false, false);
+        assert!(chat.contains("\"name\": \"delegate\""), "chat schema must offer delegate");
+        assert!(chat.contains("\"bot\"") && chat.contains("\"prompt\""), "delegate needs bot and prompt");
+        let bot = schema(false, true);
+        assert!(!bot.contains("delegate"), "bot schema must not offer delegate");
+    }
+
+    #[test]
+    fn delegate_keeps_its_place_in_the_schema() {
+        // delegate must sit between ask and video so the cached prefix stays stable
+        let s = schema(true, false);
+        let ask = s.find("\"name\": \"ask\"").expect("ask");
+        let delegate = s.find("\"name\": \"delegate\"").expect("delegate");
+        let video = s.find("\"name\": \"video\"").expect("video");
+        assert!(ask < delegate && delegate < video, "order must be ask < delegate < video");
+    }
+
+    #[test]
+    fn delegate_metadata_is_wired() {
+        assert_eq!(kind("delegate"), "delegate");
+        assert_eq!(label("delegate"), "Delegating to a bot");
+        assert_eq!(positional("delegate", 0), Some("bot"));
+        assert_eq!(positional("delegate", 1), Some("prompt"));
+        assert_eq!(positional("delegate", 2), Some("context"));
+    }
+
+    #[test]
+    fn delegate_cycle_is_offered_to_chats_but_not_bots() {
+        let chat = schema(false, false);
+        assert!(chat.contains("\"name\": \"delegate_cycle\""), "chat schema must offer delegate_cycle");
+        assert!(chat.contains("\"cycle\"") && chat.contains("\"prompt\""), "delegate_cycle needs cycle and prompt");
+        let bot = schema(false, true);
+        assert!(!bot.contains("delegate_cycle"), "bot schema must not offer delegate_cycle");
+    }
+
+    #[test]
+    fn delegate_cycle_metadata_is_wired() {
+        assert_eq!(kind("delegate_cycle"), "delegate");
+        assert_eq!(label("delegate_cycle"), "Delegating to a cycle");
+        assert_eq!(positional("delegate_cycle", 0), Some("cycle"));
+        assert_eq!(positional("delegate_cycle", 1), Some("prompt"));
+        assert_eq!(positional("delegate_cycle", 2), Some("context"));
+    }
+
+    #[test]
+    fn delegate_cycle_needs_user_approval() {
+        let cfg = AgentCfg::new(std::env::temp_dir());
+        let call = crate::tokenizer::ToolCall { name: "delegate_cycle".into(), args: vec![("cycle".into(), "Code review".into()), ("prompt".into(), "review the code".into())] };
+        assert!(needs_approval(&call, &cfg), "cycle delegation must ask before running");
+        let mut bypass = AgentCfg::new(std::env::temp_dir());
+        bypass.bypass = true;
+        assert!(!needs_approval(&call, &bypass), "bypass mode skips approval");
+    }
 }

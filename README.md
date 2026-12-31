@@ -138,9 +138,11 @@ Put a few of them in a **cycle** and they work as a team: every bot hands its re
 <tr><td><b>Run on a schedule</b></td><td>Once, daily, on certain weekdays, monthly, every few hours, or right now</td></tr>
 <tr><td><b>Work in a cycle</b></td><td>As many bots as you like, one after another, with a message from each one to the next</td></tr>
 <tr><td><b>Use any model</b></td><td>Every bot has its own model: Qwen 4 for one, Mistral for another, DeepSeek for the hard one</td></tr>
+<tr><td><b>Stack skills</b></td><td>Give a bot several skills at once: mention <code>@BotName</code> in a chat to pick one, or add them all in the bot editor</td></tr>
 <tr><td><b>Remember</b></td><td>A bot knows its last report, so the next run picks up where it left off</td></tr>
 <tr><td><b>Tell you</b></td><td>As a normal notification, or across your whole screen like at the end of the clip above</td></tr>
 <tr><td><b>Ask you</b></td><td>When a bot can't go on without you, it asks one short question and waits</td></tr>
+<tr><td><b>Get delegated to</b></td><td>Chats can hand a subtask to a bot with the <code>delegate</code> tool: the bot works in its own chat and reports the result back, after you approve it</td></tr>
 </table>
 
 ## PC Maxxer: Qwen 4 Uses Your Computer

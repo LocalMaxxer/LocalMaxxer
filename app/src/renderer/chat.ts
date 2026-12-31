@@ -18,7 +18,7 @@ import { primaryGpu } from './onboarding.js';
 import { VIDEO_FORMATS, describe, nextRun, videoWish } from './jobs.js';
 import { Baton, Bot, Cycle, botNote, newBot, newCycle, questionIn, ruler, upgrade } from './bots.js';
 import { Work, createMaxxBot } from './maxxbot.js';
-import { botAvatar } from './botface.js';
+import { botAvatar, PLAIN, Look } from './botface.js';
 import { askBox } from './ask.js';
 import { ClipItem, ClipRun, VideoEngine, chosenClip, clipDone, clipKind, clipName, CLIP_HOMES, clipHome, clipParts, clipReady, clipSize, clipVariants, createClipView, engineSeg, setClipVariant, startClipDownload } from './clips.js';
 import { sizeWord, faceName, factRow, factsOf } from './facts.js';
@@ -28,6 +28,7 @@ import { askPin, confirmPanic, lockOrSetup, setupPin } from './lock.js';
 import { createCrew } from './crew.js';
 import { BrowserInfo, MediaItem, PanelTask, TaskStep, TermEntry, createPanel } from './panel.js';
 import { ImageItem, ImageMode, ImageRun, SIZES, chosenImage, createImageView, IMAGE_HOMES, imageDone, imageHome, imageKind, imageName, imageParts, imageVariants, imageReady, imageSize, mergePrompt, setImageVariant, startImageDownload, threadOf } from './images.js';
+import { mentionMenu } from './mention.js';
 import { createImport, pickModel } from './importer.js';
 import { iconPop } from './popover.js';
 import { Recorder, microphones, transcribe } from './voice.js';
@@ -295,6 +296,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let botRun: { bot: Bot; chat: Chat } | null = null;
   let asking: { chat: Chat; run: typeof cycleRun }[] = [];
   let cycleRun: { cycle: Cycle; step: number; baton?: Baton } | null = null;
+  let delegateRun: { id: string; call: string; chat: Chat } | null = null;
+  let delegateCycleRun: { id: string; call: string; cycle: Cycle; reports: { bot: string; said: string }[] } | null = null;
   let before = new Set<string>();
   const pause = { since: 0, from: 0, read: 0, total: 0, again: false };
   const crew = createCrew(
@@ -311,6 +314,118 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   );
   const answering = (): boolean => !!crew.find((s) => !!s.active);
   const busyBot = (id: string): boolean => !!crew.find((s) => s.botRun?.bot.id === id) || imageRun?.jobId === id;
+  let mentionState: { node: Node; start: number; end: number } | null = null;
+  let pickedBot: Bot | null = null;
+  let pickedCycle: Cycle | null = null;
+  const makePill = (name: string, look?: Look, isCycle?: boolean): HTMLElement => h('span', {
+    class: 'mention-pill', contenteditable: 'false', 'data-bot': name, 'data-cycle': isCycle ? '1' : undefined, 'data-tip': `${name} — click × to remove`,
+  }, isCycle ? icon('crew', 16) : botAvatar(look ?? PLAIN, 'idle', 16) as unknown as Node, h('span', null, name), h('button', {
+    class: 'pill-x', type: 'button', tabindex: -1, 'aria-label': `Remove ${name}`,
+    onclick: (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const el = pill;
+      if (!el) return;
+      const parent = el.parentNode;
+      const next = el.nextSibling;
+      parent?.removeChild(el);
+      const trail = document.createTextNode(' ');
+      if (parent) parent.insertBefore(trail, next);
+      pill = null;
+      pickedBot = null;
+      pickedCycle = null;
+      const sel = window.getSelection();
+      const r = document.createRange();
+      r.setStart(trail, 1);
+      r.collapse(true);
+      sel?.removeAllRanges();
+      sel?.addRange(r);
+      input.focus();
+    },
+  }, icon('close', 11)));
+  let pill: HTMLElement | null = null;
+  const chooseBot = (bot: Bot) => {
+    if (!mentionState) return;
+    const st = mentionState;
+    const range = document.createRange();
+    const node: Node = st.node;
+    const start = st.start;
+    const end = st.end;
+    if (node.nodeType === 3) {
+      const tail = node.textContent?.slice(end) ?? '';
+      node.textContent = node.textContent?.slice(0, start) ?? '';
+      const after = document.createTextNode(tail);
+      node.parentNode?.insertBefore(after, node.nextSibling);
+      range.setStartAfter(after);
+      range.setEndAfter(after);
+    } else {
+      range.setStart(node, start);
+      range.setEnd(node, end);
+    }
+    range.deleteContents();
+    const el = makePill(bot.name, bot.look);
+    range.insertNode(el);
+    const trail = document.createTextNode(' ');
+    el.parentNode?.insertBefore(trail, el.nextSibling);
+    range.setStart(trail, 0);
+    range.setEnd(trail, 0);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    pill = el;
+    pickedBot = bot;
+    pickedCycle = null;
+    mentionState = null;
+    mention.close();
+    input.focus();
+  };
+  const chooseCycle = (cycle: Cycle) => {
+    if (!mentionState) return;
+    const st = mentionState;
+    const range = document.createRange();
+    const node: Node = st.node;
+    const start = st.start;
+    const end = st.end;
+    if (node.nodeType === 3) {
+      const tail = node.textContent?.slice(end) ?? '';
+      node.textContent = node.textContent?.slice(0, start) ?? '';
+      const after = document.createTextNode(tail);
+      node.parentNode?.insertBefore(after, node.nextSibling);
+      range.setStartAfter(after);
+      range.setEndAfter(after);
+    } else {
+      range.setStart(node, start);
+      range.setEnd(node, end);
+    }
+    range.deleteContents();
+    const el = makePill(cycle.name, undefined, true);
+    range.insertNode(el);
+    const trail = document.createTextNode(' ');
+    el.parentNode?.insertBefore(trail, el.nextSibling);
+    range.setStart(trail, 0);
+    range.setEnd(trail, 0);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    pill = el;
+    pickedCycle = cycle;
+    pickedBot = null;
+    mentionState = null;
+    mention.close();
+    input.focus();
+  };
+  const mention = mentionMenu({
+    bots: () => jobs,
+    cycles: () => cycles,
+    pick: (bot) => chooseBot(bot),
+    pickCycle: (cycle) => chooseCycle(cycle),
+    newBot: () => {
+      mention.close();
+      mentionState = null;
+      maxx.newBot();
+    },
+    toast: (x) => toast(x),
+  });
   function face(): boolean {
     if (crew.aside() || crew.held()) return false;
     const chat = active?.chat ?? botRun?.chat;
@@ -849,7 +964,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     drawSend();
     renderMeter();
     renderAttach();
-    input.placeholder = isPcChat() ? (current?.messages.length ? 'Tell Qwen 4 what to do next' : 'Tell Qwen 4 what to do, like “open Notepad and write a shopping list”') : isVideoChat() ? (current?.messages.length ? 'Ask for changes to the video' : 'Describe your video') : botHere() ? `Message ${botHere()!.name}` : `Message ${m ? short(m).trim().split(/[\s_-]+/)[0] : 'the model'}`;
+    input.dataset.placeholder = isPcChat() ? (current?.messages.length ? 'Tell Qwen 4 what to do next' : 'Tell Qwen 4 what to do, like “open Notepad and write a shopping list”') : isVideoChat() ? (current?.messages.length ? 'Ask for changes to the video' : 'Describe your video') : botHere() ? `Message ${botHere()!.name}` : `Message ${m ? short(m).trim().split(/[\s_-]+/)[0] : 'the model'}`;
   }
 
   const canSkill = () => !isVideoChat() && !isPcChat() && !current?.jobId;
@@ -943,7 +1058,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return fresh;
     }
     const again = JSON.stringify([live.schedule, live.enabled]) !== JSON.stringify([b.schedule, b.enabled]);
-    Object.assign(live, { name: b.name, label: b.label, look: b.look, prompt: b.prompt, skill: b.skill, skillName: b.skillName, schedule: b.schedule, enabled: b.enabled, model: b.model, context: b.context, thinking: b.thinking, folder: b.folder, alert: b.alert }, again ? { since: now, count: 0 } : {});
+    Object.assign(live, { name: b.name, label: b.label, look: b.look, prompt: b.prompt, skill: b.skill, skills: b.skills, skillName: b.skillName, schedule: b.schedule, enabled: b.enabled, model: b.model, context: b.context, thinking: b.thinking, folder: b.folder, alert: b.alert }, again ? { since: now, count: 0 } : {});
     for (const c of chats) if (c.jobId === live.id) c.title = live.name;
     saveJobs();
     return live;
@@ -1531,7 +1646,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   const msgs = h('div', { class: 'msgs' });
   const transcript = h('div', { class: 'transcript' }, msgs);
-  const input = h('textarea', { class: 'composer-input', rows: 1, spellcheck: 'false' }) as HTMLTextAreaElement;
+  const input = h('div', { class: 'composer-input', contenteditable: 'true', role: 'textbox', 'aria-multiline': 'true', 'data-placeholder': '' }) as HTMLDivElement;
   const sendBtn = h('button', { class: 'send-btn', 'data-tip': 'Send (Enter)', 'aria-label': 'Send' }, icon('send', 18)) as HTMLButtonElement;
   const mics: (() => void)[] = [];
   const micBtn = dictation(() => (text) => insertText(input, text));
@@ -1600,15 +1715,36 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
   const voiceVariant = () => store.load<string>('voice', 'off');
   const renderMic = () => mics.forEach((draw) => draw());
-  function insertText(box: HTMLTextAreaElement, text: string) {
-    const s = box.selectionStart ?? box.value.length;
-    const e = box.selectionEnd ?? s;
-    const before = box.value.slice(0, s);
+  function inputText(): string {
+    return input.textContent ?? '';
+  }
+  function setInputText(text: string) {
+    input.textContent = text;
+  }
+  function insertText(box: HTMLTextAreaElement | HTMLDivElement, text: string) {
+    if (box === input) {
+      input.focus();
+      const sel = window.getSelection();
+      const atTextEnd = !sel || !sel.anchorNode || input.contains(sel.anchorNode);
+      if (!atTextEnd) {
+        const r = document.createRange();
+        r.selectNodeContents(input);
+        r.collapse(false);
+        sel?.removeAllRanges();
+        sel?.addRange(r);
+      }
+      document.execCommand('insertText', false, text);
+      return;
+    }
+    const ta = box as HTMLTextAreaElement;
+    const s = ta.selectionStart ?? ta.value.length;
+    const e = ta.selectionEnd ?? s;
+    const before = ta.value.slice(0, s);
     const sep = before && !/\s$/.test(before) ? ' ' : '';
-    box.value = `${before}${sep}${text}${box.value.slice(e)}`;
+    ta.value = `${before}${sep}${text}${ta.value.slice(e)}`;
     const pos = before.length + sep.length + text.length;
-    box.setSelectionRange(pos, pos);
-    box.focus();
+    ta.setSelectionRange(pos, pos);
+    ta.focus();
   }
   function fetchVoice(st: ReturnType<typeof variantsOf>[number] | undefined, v: string) {
     const at = st && st.total > 0 ? ` ${fmt((100 * st.done) / st.total)}%` : '';
@@ -1708,7 +1844,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     mics.push(draw);
     return btn;
   }
-  const composerBox = h('div', { class: 'composer-box' }, attachBtn, input, micBtn, sendBtn);
+  const composerBox = h('div', { class: 'composer-box' }, attachBtn, input, micBtn, sendBtn, mention.el);
   const composer = h('div', { class: 'composer' }, compactBar, attachRow, vidRow, composerBox, ctlRow);
   composer.addEventListener('dragover', (e) => {
     if (!e.dataTransfer?.types.includes('Files')) return;
@@ -3021,12 +3157,81 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   input.addEventListener('input', () => {
     const m = model();
-    if (m && haveModel() && !loadedId && !loading && !answering() && input.value.trim().length >= 2) loadModel(m.id);
+    if (m && haveModel() && !loadedId && !loading && !answering() && inputText().trim().length >= 2) loadModel(m.id);
+    if (pill && !input.contains(pill)) {
+      pill = null;
+      pickedBot = null;
+    }
+    const sel = window.getSelection();
+    let node: Node | null = sel?.anchorNode ?? null;
+    let offset = sel?.anchorOffset ?? 0;
+    if (!node || !input.contains(node)) {
+      mentionState = null;
+      mention.close();
+      return;
+    }
+    if (node.nodeType !== 3) {
+      const el = node as Element;
+      if (el.nodeType === 1) {
+        const child = el.childNodes[offset] ?? null;
+        node = child;
+        offset = 0;
+      }
+    }
+    if (!node || node.nodeType !== 3) {
+      mentionState = null;
+      mention.close();
+      return;
+    }
+    const text = node.textContent?.slice(0, offset) ?? '';
+    const at = text.lastIndexOf('@');
+    if (at !== -1 && (at === 0 || /\s/.test(text[at - 1]))) {
+      const query = text.slice(at + 1);
+      if (!/\s/.test(query)) {
+        mentionState = { node, start: at, end: offset };
+        mention.show(query);
+        return;
+      }
+    }
+    mentionState = null;
+    mention.close();
   });
   input.addEventListener('keydown', (e) => {
+    if (mention.isOpen()) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        mention.move(1);
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        mention.move(-1);
+        return;
+      }
+      if (e.key === 'Tab' || (e.key === 'Enter' && mention.hasQuery())) {
+        const picked = mention.pick();
+        if (picked) {
+          e.preventDefault();
+          if ('look' in picked) chooseBot(picked);
+          else chooseCycle(picked);
+          return;
+        }
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        mention.close();
+        mentionState = null;
+        return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void submit();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      document.execCommand('insertLineBreak');
     }
   });
   sendBtn.addEventListener('click', () => (writingHere() ? stop() : void submit()));
@@ -3052,8 +3257,19 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     sendBtn.dataset.tip = busy ? 'Stop' : 'Send (Enter)';
   }
 
+  function submitText(): string {
+    const clone = input.cloneNode(true) as HTMLDivElement;
+    clone.querySelectorAll('.mention-pill').forEach((p) => {
+      const name = p.getAttribute('data-bot') ?? '';
+      const rep = document.createTextNode(name ? `@${name} ` : ' ');
+      p.replaceWith(rep);
+    });
+    clone.querySelectorAll('br').forEach((b) => b.replaceWith(document.createTextNode('\n')));
+    return (clone.textContent ?? '').replace(/\u00a0/g, ' ');
+  }
+
   async function submit() {
-    const text = input.value.trim();
+    const text = submitText().trim();
     if (!text && !pending.length) return;
     if (attaching) {
       toast('Still reading your files…');
@@ -3117,7 +3333,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     chat.messages.push(files.length ? { role: 'user', text, files } : { role: 'user', text });
     pending = [];
     renderAttach();
-    input.value = '';
+    setInputText('');
+    pill = null;
+    pickedBot = null;
     run(chat);
   }
 
@@ -3131,7 +3349,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     pending = m.files ?? [];
     renderAttach();
     renderAll();
-    input.value = m.text;
+    setInputText(m.text);
+    pill = null;
+    pickedBot = null;
     input.focus();
   }
 
@@ -3201,8 +3421,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (bot && opts.note === undefined) {
       const own = botRun?.chat === chat;
       const baton = own && cycleRun?.baton ? cycleRun.baton : undefined;
-      void (bot.skill ? window.lmx.skillRaw(bot.skill) : Promise.resolve(null)).then(crew.mine((skill: string | null) => {
-        if (!active && (!own || botRun?.chat === chat)) run(chat, { ...opts, note: botNote(bot, skill, baton) });
+      // Collect every enabled skill id (primary + extras), without duplicates
+      const ids: string[] = [];
+      for (const id of [bot.skill, ...(bot.skills ?? [])]) {
+        if (id && !ids.includes(id)) ids.push(id);
+      }
+      void (ids.length ? window.lmx.skillTexts(ids) : Promise.resolve(null)).then(crew.mine((full) => {
+        if (!active && (!own || botRun?.chat === chat)) run(chat, { ...opts, note: botNote(bot, full, baton) });
       }));
       return;
     }
@@ -3905,9 +4130,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const x = crew.find((s) => s.botRun?.bot.id === id || s.cycleRun?.cycle.id === id);
     if (x) {
       crew.within(x, () => {
+        const stoppedCycle = cycleRun?.cycle;
         endCycle('stopped');
+        if (stoppedCycle && delegateCycleRun && delegateCycleRun.cycle === stoppedCycle) {
+          const dcr = delegateCycleRun;
+          delegateCycleRun = null;
+          const kept = dcr.reports.length ? `\n\n${dcr.reports.map((r) => `**${r.bot}:** ${r.said}`).join('\n\n')}` : '';
+          void send({ type: 'tool_output', id: dcr.id, call: dcr.call, ok: false, text: `The cycle "${dcr.cycle.name}" was stopped by the user before it finished.${kept}`.slice(0, 6000), title: `${dcr.cycle.name} stopped`, added: 0, removed: 0 });
+        }
         if (active) stop();
-        else if (botRun) jobFinished(botRun.chat, { role: 'assistant', text: '' }, 'stopped');
+        else if (botRun) {
+          // Notify the delegating chat that the delegation was stopped
+          if (delegateRun && delegateRun.chat === botRun.chat) {
+            void send({ type: 'tool_output', id: delegateRun.id, call: delegateRun.call, ok: false, text: `${botRun.bot.name} delegation was stopped by the user.`, title: `${botRun.bot.name} stopped`, added: 0, removed: 0 });
+            delegateRun = null;
+          }
+          jobFinished(botRun.chat, { role: 'assistant', text: '' }, 'stopped');
+        }
       });
     }
     maxx.render();
@@ -3981,6 +4220,110 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return true;
   }
 
+  function runDelegated(m: any): void {
+    const id = String(m.id ?? '');
+    const call = String(m.call ?? '');
+    const args = (m.args ?? {}) as { bot?: string; prompt?: string; context?: string };
+    const bot = jobs.find((b) => b.name.trim().toLowerCase() === String(args.bot ?? '').trim().toLowerCase());
+    const reply = (ok: boolean, text: string, title: string) => {
+      void send({ type: 'tool_output', id, call, ok, text, title, added: 0, removed: 0 });
+    };
+    if (!bot) {
+      const names = jobs.map((b) => b.name).filter(Boolean);
+      reply(false, names.length ? `No bot named ${args.bot}. Available bots: ${names.join(', ')}.` : 'There are no bots yet. Create one in the Bots tab first.', 'No such bot');
+      return;
+    }
+    if (!String(args.prompt ?? '').trim()) {
+      reply(false, 'The delegate call has no prompt. Say what the bot should do.', 'Missing task');
+      return;
+    }
+    // Step 3: Prevent double-delegate — block if the same chat already has a delegateRun going
+    if (delegateRun && delegateRun.chat === active?.chat) {
+      reply(false, 'This chat already has a delegation running. Wait for it to finish or press stop first.', 'Delegation already running');
+      return;
+    }
+    if (busyBot(bot.id) || imageRun || jobStarting || crew.find((s) => !!(s.active && s.active.id !== id) || !!s.botRun || !!s.cycleRun) || loading) {
+      reply(false, `${bot.name} or the AI is busy right now. Try again in a moment.`, 'Worker busy');
+      return;
+    }
+    const model = botModel(bot);
+    if (!model) {
+      reply(false, `${bot.name} has no model available. Load or download a model first.`, 'No model');
+      return;
+    }
+    const now = Date.now();
+    const context = String(args.context ?? '').trim();
+    const task = String(args.prompt ?? '').trim();
+    const ask = context ? `${task}\n\nBackground from the chat that asked:\n${context}` : task;
+    crew.fresh(() => {
+      wipeBot(bot);
+      const chat: Chat = { id: newId('c'), title: bot.name, named: true, created: now, updated: now, model: model.id, ctx: bot.context, pc: false, messages: [{ role: 'user', text: ask }], folder: bot.folder ?? draftFolder ?? undefined, jobId: bot.id, tools: true };
+      bot.lastRun = now;
+      bot.count += 1;
+      bot.runs = [];
+      saveJobs();
+      delegateRun = { id, call, chat };
+      botRun = { bot, chat };
+      // Guard against double-delegate: mark bot as running in its crew slot
+      const dr = delegateRun;
+      chats.unshift(chat);
+      persist();
+      void window.lmx.keepAwake(true);
+      run(chat, { thinking: bot.thinking, perm: bot.perm, tools: true, model: model.id });
+      renderChatList();
+      maxx.render();
+    });
+  }
+
+  function runDelegatedCycle(m: any): void {
+    const id = String(m.id ?? '');
+    const call = String(m.call ?? '');
+    const args = (m.args ?? {}) as { cycle?: string; prompt?: string; context?: string };
+    const cycle = cycles.find((c) => c.name.trim().toLowerCase() === String(args.cycle ?? '').trim().toLowerCase());
+    const reply = (ok: boolean, text: string, title: string) => {
+      void send({ type: 'tool_output', id, call, ok, text, title, added: 0, removed: 0 });
+    };
+    if (!cycle) {
+      const names = cycles.map((c) => c.name).filter(Boolean);
+      reply(false, names.length ? `No cycle named ${args.cycle}. Available cycles: ${names.join(', ')}.` : 'There are no cycles yet. Create one in the Bots tab first.', 'No such cycle');
+      return;
+    }
+    if (!String(args.prompt ?? '').trim()) {
+      reply(false, 'The delegate_cycle call has no prompt. Say what the cycle should do.', 'Missing task');
+      return;
+    }
+    if (delegateCycleRun && delegateCycleRun.id === id) {
+      reply(false, 'This chat already has a cycle delegation running. Wait for it to finish or press stop first.', 'Cycle already running');
+      return;
+    }
+    if (delegateCycleRun) {
+      const stale = delegateCycleRun;
+      delegateCycleRun = null;
+      void send({ type: 'tool_output', id: stale.id, call: stale.call, ok: false, text: `The cycle "${stale.cycle.name}" was interrupted before it reported back.`, title: `${stale.cycle.name} interrupted`, added: 0, removed: 0 });
+    }
+    if (crew.find((s) => !!(s.active && s.active.id !== id) || !!s.botRun || !!s.cycleRun) || loading || imageRun || jobStarting) {
+      reply(false, 'The AI is busy right now. Run the cycle when it is free.', 'Worker busy');
+      return;
+    }
+    const now = Date.now();
+    const context = String(args.context ?? '').trim();
+    const task = String(args.prompt ?? '').trim();
+    const ask = context ? `${task}\n\nBackground from the chat that asked:\n${context}` : task;
+    // Store the task as the first step's pass message so the first bot gets it
+    const origSteps = cycle.steps.map((s) => ({ ...s }));
+    if (cycle.steps.length) cycle.steps[0].pass = ask;
+    delegateCycleRun = { id, call, cycle, reports: [] };
+    cycle.lastRun = now;
+    cycle.count += 1;
+    store.save('cycles', cycles);
+    const ok = startCycle(cycle);
+    if (!ok) {
+      cycle.steps = origSteps;
+      delegateCycleRun = null;
+      reply(false, `The cycle "${cycle.name}" could not start. Check that it has bots and they are free.`, 'Cycle start failed');
+    }
+  }
+
   function jobFinished(chat: Chat, msg: Msg, status: 'done' | 'error' | 'stopped') {
     if (!answering()) void window.lmx.keepAwake(false);
     const open = asking.find((a) => a.chat === chat);
@@ -3997,6 +4340,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     botRun = null;
     const j = jobs.find((x) => x.id === chat.jobId);
     if (!j) {
+      if (cycleRun && delegateCycleRun && delegateCycleRun.cycle === cycleRun.cycle) {
+        const dcr = delegateCycleRun;
+        delegateCycleRun = null;
+        void send({ type: 'tool_output', id: dcr.id, call: dcr.call, ok: false, text: `The bot for the cycle "${dcr.cycle.name}" was removed while it was running, so the cycle stopped.`, title: `${dcr.cycle.name} failed`, added: 0, removed: 0 });
+      }
       endCycle('stopped');
       offload();
       return;
@@ -4009,6 +4357,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     j.lastStatus = asks ? 'ask' : status;
     if (status === 'done' && !asks && said) j.last = said.slice(0, 4000);
     saveJobs();
+    if (delegateRun && delegateRun.chat === chat) {
+      const dr = delegateRun;
+      delegateRun = null;
+      const out = status === 'done' ? (said || 'The bot finished without a final message.') : `${j.name} could not finish: ${said || status}.`;
+      void send({ type: 'tool_output', id: dr.id, call: dr.call, ok: status === 'done', text: out.slice(0, 6000), title: status === 'done' ? `${j.name} reported` : `${j.name} failed`, added: 0, removed: 0 });
+    }
     if (asks) {
       const tidy = (t: string) => t.replace(/^(\W*)QUESTION:\s*/im, '$1');
       msg.text = tidy(msg.text);
@@ -4034,10 +4388,24 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (run && next && nextBot) {
       const files = [...new Set((msg.steps ?? []).filter((s) => s.t === 'tool' && s.status === 'done' && s.kind === 'edit' && s.path).map((s) => String(s.path)))];
       cycleRun = { cycle: run.cycle, step: run.step + 1, baton: { from: j.name, message: run.cycle.steps[run.step].pass, result: said, files, earlier: run.baton ? [...(run.baton.earlier ?? []), { from: run.baton.from, result: run.baton.result, files: run.baton.files }] : [] } };
+      if (delegateCycleRun && delegateCycleRun.cycle === run.cycle) {
+        delegateCycleRun.reports.push({ bot: j.name, said });
+      }
       nextUp(nextBot, 400);
     } else {
       if (run) endCycle(status);
       offload();
+      if (delegateCycleRun && delegateCycleRun.cycle === run?.cycle) {
+        const dcr = delegateCycleRun;
+        delegateCycleRun = null;
+        const allReports = [...dcr.reports, { bot: j.name, said }];
+        const combined = allReports.map((r) => `**${r.bot}:** ${r.said}`).join('\n\n');
+        const last = allReports[allReports.length - 1];
+        const out = status === 'done'
+          ? (combined || 'The cycle finished without a final message.')
+          : `${allReports.length > 1 ? `${combined}\n\n${last.bot} could not finish: ${said || status}. Reports from the bots before that are kept above.` : `${last.bot} could not finish: ${said || status}.`}`;
+        void send({ type: 'tool_output', id: dcr.id, call: dcr.call, ok: status === 'done', text: out.slice(0, 6000), title: status === 'done' ? `${dcr.cycle.name} reported` : `${dcr.cycle.name} failed`, added: 0, removed: 0 });
+      }
       if (status !== 'stopped') tellUser(j, status === 'done' ? said || 'The job is done.' : `${run ? `The cycle "${run.cycle.name}" stopped here. ` : ''}${j.name} could not finish. ${said.replace(/^⚠\s*/, '').slice(0, 400)}`.trim());
     }
     renderChatList();
@@ -4070,13 +4438,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const video = sideMode === 'video';
     const plain = !toolsOn && !video;
     const key = `${loadedId}|${effort}|${video}|${plain}`;
-    if (!loadedId || (video && !/^qwen/i.test(loadedId)) || primedFor === key || Date.now() - lastBusy < 8000 || document.activeElement === input && input.value.trim()) return;
+    if (!loadedId || (video && !/^qwen/i.test(loadedId)) || primedFor === key || Date.now() - lastBusy < 8000 || document.activeElement === input && inputText().trim()) return;
     primedFor = key;
     send({ type: 'prime', effort, video, plain });
   }, 2000);
 
   const QUIET = 2 * 60_000;
-  const inUse = (): boolean => (!!active && !active.chat?.jobId) || Date.now() - userAt < QUIET || (view === 'chat' && !current?.jobId && !!input.value.trim());
+  const inUse = (): boolean => (!!active && !active.chat?.jobId) || Date.now() - userAt < QUIET || (view === 'chat' && !current?.jobId && !!inputText().trim());
   const liveBox = h('div', { class: 'bot-live hidden' });
   const liveText = h('button', { class: 'bot-live-text', type: 'button' }) as HTMLButtonElement;
   const liveBtn = h('button', { class: 'bot-live-btn', type: 'button' }) as HTMLButtonElement;
@@ -4736,7 +5104,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (m.type === 'tool_prep' || m.type === 'tool_call' || m.type === 'tool_ask' || m.type === 'tool_start' || m.type === 'tool_question' || m.type === 'tool_result' || m.type === 'tool_model' || m.type === 'turn_end' || m.type === 'tool_exec' || m.type === 'video_progress' || m.type === 'video_done' || m.type === 'video_open' || m.type === 'skill' || m.type === 'plan' || m.type === 'plan_ask' || m.type === 'muse') {
       if (m.type === 'tool_result') pausing(true);
       else if (m.type !== 'turn_end' && m.type !== 'tool_model' && m.type !== 'tool_exec' && m.type !== 'skill' && m.type !== 'plan' && m.type !== 'plan_ask' && m.type !== 'muse') pausing(false);
-      if (m.type !== 'tool_exec') onToolEvent(m);
+      if (m.type === 'tool_exec' && m.name === 'delegate') void runDelegated(m);
+      else if (m.type === 'tool_exec' && m.name === 'delegate_cycle') void runDelegatedCycle(m);
+      else if (m.type !== 'tool_exec') onToolEvent(m);
       return;
     }
     if (m.type === 'error') {
