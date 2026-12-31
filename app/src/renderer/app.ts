@@ -12,6 +12,7 @@ import { imageName } from './images.js';
 import { initTips } from './tips.js';
 import * as store from './store.js';
 import { applyTheme, effectiveTheme, onTheme, setThemePref } from './theme.js';
+import { nextLocale, setLocale, t } from './i18n.js';
 
 function titlebar(): HTMLElement {
   let loaded: string | null = null;
@@ -28,7 +29,7 @@ function titlebar(): HTMLElement {
   const pcReady = () => {
     const ok = hasQwen4() && picked;
     pcBtn.disabled = !ok;
-    pcBtn.dataset.tip = ok ? 'PC Maxxer (Voice): talk, and Qwen 4 uses your computer' : hasQwen4() ? 'PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.' : 'PC Maxxer needs Qwen 4. Download it in Settings.';
+    pcBtn.dataset.tip = t(ok ? 'PC Maxxer (Voice): talk, and Qwen 4 uses your computer' : hasQwen4() ? 'PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.' : 'PC Maxxer needs Qwen 4. Download it in Settings.');
   };
   window.addEventListener('lmx:picked', (e) => {
     picked = (e as CustomEvent<boolean>).detail;
@@ -49,7 +50,7 @@ function titlebar(): HTMLElement {
     pill.classList.toggle('ok', on && !offline);
     pill.classList.toggle('bad', offline);
     pill.classList.toggle('busy', busy || imaging);
-    label.textContent = offline ? 'Engine offline' : imaging ? 'Making an image…' : busy ? 'Loading…' : loaded ? `${withBits(nameOf(loaded), variant)}${more ? ` + ${more} more` : ''} loaded` : image ? `${imageName()} loaded` : 'No model loaded';
+    label.textContent = offline ? t('Engine offline') : imaging ? t('Making an image…') : busy ? t('Loading…') : loaded ? t(more ? '{name} + {n} more loaded' : '{name} loaded', { name: withBits(nameOf(loaded), variant), n: more }) : image ? t('{name} loaded', { name: imageName() }) : t('No model loaded');
   };
   on((m) => {
     if (m.type === 'hello') offline = false;
@@ -104,12 +105,25 @@ function titlebar(): HTMLElement {
   themeBtn.addEventListener('click', () => setThemePref(effectiveTheme() === 'dark' ? 'light' : 'dark'));
   onTheme(renderTheme);
   renderTheme();
+  const langBtn = h('button', { class: 'tb-btn tb-lang', type: 'button' }) as HTMLButtonElement;
+  const paintLang = () => {
+    const target = nextLocale();
+    langBtn.textContent = target === 'zh-CN' ? '中文' : 'EN';
+    const label = target === 'zh-CN' ? '切换到简体中文' : 'Switch to English';
+    langBtn.dataset.tip = label;
+    langBtn.setAttribute('aria-label', label);
+  };
+  langBtn.addEventListener('click', () => {
+    setLocale(nextLocale());
+    window.location.reload();
+  });
+  paintLang();
   render();
   void send({ type: 'hello' });
   pcBtn.append(pcIc);
   const mark = h('span', { class: 'brand-mark' }, logo(20));
   const word = h('span', { class: 'brand-name' }, 'Local', h('b', null, 'Maxxer'));
-  return h('header', { class: 'titlebar' }, h('div', { class: 'brand' }, mark, word), h('div', { class: 'tb-spacer' }), pill, pcBtn, themeBtn);
+  return h('header', { class: 'titlebar' }, h('div', { class: 'brand' }, mark, word), h('div', { class: 'tb-spacer' }), pill, pcBtn, langBtn, themeBtn);
 }
 document.documentElement.classList.add(`os-${window.lmx.platform === 'darwin' ? 'mac' : window.lmx.platform === 'win32' ? 'win' : 'linux'}`);
 

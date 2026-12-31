@@ -1,8 +1,9 @@
 import { h, icon, PC } from './dom.js';
+import { getLocale } from './i18n.js';
 import { playLaunch } from './launch.js';
 import * as store from './store.js';
 
-export const NOBODY = 'User';
+export const NOBODY = getLocale() === 'zh-CN' ? '用户' : 'User';
 const MOST = 32;
 const watching = new Set<() => void>();
 
@@ -18,7 +19,7 @@ export function onName(f: () => void): void {
 }
 
 export function withName(text: string): string {
-  return `${myName()}, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
+  return getLocale() === 'zh-CN' ? `${myName()}，${text}` : `${myName()}, ${text.charAt(0).toLowerCase()}${text.slice(1)}`;
 }
 
 export function meFace(size: number): HTMLElement {

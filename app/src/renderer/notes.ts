@@ -1,4 +1,5 @@
 import { h, icon } from './dom.js';
+import { t } from './i18n.js';
 
 export type NoteKind = 'info' | 'ok' | 'warn' | 'error';
 
@@ -17,6 +18,7 @@ export function setNotesRight(px: number): void {
 }
 
 export function notify(text: string, opts: { kind?: NoteKind; ms?: number; action?: { label: string; onClick: () => void } } = {}): void {
+  text = t(text);
   const kind = opts.kind ?? (/^(could not|failed|error|⚠)/i.test(text) ? 'error' : 'info');
   const el = h('div', { class: `note ${kind}` });
   let timer: number | undefined;

@@ -1,4 +1,5 @@
 import { h, icon, logo, PC } from './dom.js';
+import { t } from './i18n.js';
 import * as store from './store.js';
 
 export interface PinPadOpts {
@@ -20,7 +21,7 @@ export function pinPad(opts: PinPadOpts): { el: HTMLElement; destroy(): void; re
   };
   const submit = async () => {
     if (busy || pin.length < 4) {
-      if (pin.length < 4) msg.textContent = 'Use 4 to 8 digits.';
+      if (pin.length < 4) msg.textContent = t('Use 4 to 8 digits.');
       return;
     }
     busy = true;
@@ -67,10 +68,10 @@ export function pinPad(opts: PinPadOpts): { el: HTMLElement; destroy(): void; re
   return {
     el,
     destroy: () => document.removeEventListener('keydown', onKey),
-    reset: (t?: string, s?: string) => {
+    reset: (nextTitle?: string, nextSub?: string) => {
       pin = '';
-      if (t) title.textContent = t;
-      if (s !== undefined) sub.textContent = s;
+      if (nextTitle) title.textContent = t(nextTitle);
+      if (nextSub !== undefined) sub.textContent = t(nextSub);
       msg.textContent = '';
       render();
     },
@@ -82,7 +83,7 @@ export function lockScreen(root: HTMLElement, max: number, fails: number): Promi
     const left = max - fails;
     const pad = pinPad({
       title: 'LocalMaxxer is locked',
-      sub: left < max ? `${left} ${left === 1 ? 'try' : 'tries'} left before everything on this ${PC} is erased.` : 'Enter your PIN to open your chats and bots.',
+      sub: left < max ? t(left === 1 ? '{left} try left before everything on this {pc} is erased.' : '{left} tries left before everything on this {pc} is erased.', { left, pc: PC }) : 'Enter your PIN to open your chats and bots.',
       onSubmit: async (pin) => {
         const r = await window.lmx.unlock(pin);
         if (r.ok) {
@@ -95,7 +96,7 @@ export function lockScreen(root: HTMLElement, max: number, fails: number): Promi
           root.replaceChildren(h('div', { class: 'lock-screen' }, h('div', { class: 'pin' }, h('div', { class: 'pin-title' }, 'Erasing everything'), h('div', { class: 'pin-sub' }, 'Too many wrong PINs. LocalMaxxer is deleting its models, chats and caches, then it restarts fresh.'), h('span', { class: 'spinner-sm' }))));
           return null;
         }
-        return `Wrong PIN. ${r.left} ${r.left === 1 ? 'try' : 'tries'} left before everything is erased.`;
+        return t(r.left === 1 ? 'Wrong PIN. {left} try left before everything is erased.' : 'Wrong PIN. {left} tries left before everything is erased.', { left: r.left });
       },
     });
     root.replaceChildren(h('div', { class: 'lock-screen' }, h('div', { class: 'lock-logo' }, logo(44)), pad.el));
@@ -136,10 +137,10 @@ export function setupPin(onPin: (pin: string) => Promise<boolean>): Promise<bool
         if (pin !== first) {
           first = '';
           pad.reset('Choose a PIN', '4 to 8 digits. 6 or more is much harder to guess.');
-          return 'The PINs did not match. Start again.';
+          return t('The PINs did not match. Start again.');
         }
         const ok = await onPin(pin);
-        if (!ok) return 'Could not turn on the lock.';
+        if (!ok) return t('Could not turn on the lock.');
         done = true;
         m.close();
         return null;
@@ -185,7 +186,7 @@ export function confirmPanic(): Promise<boolean> {
       btn.classList.add('holding');
       timer = window.setTimeout(() => {
         done = true;
-        label.textContent = 'Erasing…';
+        label.textContent = t('Erasing…');
         btn.classList.add('fired');
         void window.lmx.panic().then(() => m.close());
       }, 2000);
@@ -202,7 +203,7 @@ export function confirmPanic(): Promise<boolean> {
       h('div', { class: 'modal-body panic-body' },
         h('div', { class: 'panic-ic' }, icon('alert', 22)),
         h('div', { class: 'pin-title' }, 'Erase everything?'),
-        h('div', { class: 'panic-text' }, `This deletes all downloaded models, every chat and job, the agent browser profile with its logins, your settings and all caches from this ${PC}. LocalMaxxer then restarts like new. Files made by AI models in your folders stay. This cannot be undone.`),
+        h('div', { class: 'panic-text' }, t('This deletes all downloaded models, every chat and job, the agent browser profile with its logins, your settings and all caches from this {pc}. LocalMaxxer then restarts like new. Files made by AI models in your folders stay. This cannot be undone.', { pc: PC })),
         btn,
       ),
       () => {

@@ -1,5 +1,6 @@
 import { Bench, HwReport, ModelRec, Plan, request } from './api.js';
 import { clear, fmt, h, icon, logo, sleep, PC } from './dom.js';
+import { t } from './i18n.js';
 import { downloadPanel, variantsOf } from './downloads.js';
 import { setupPin } from './lock.js';
 import { imageKind, imageSize, startImageDownload } from './images.js';
@@ -51,7 +52,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
         h('div', { class: 'feature-row' },
           feature('gpu', mac ? 'Built for your Mac' : 'Built for 8GB GPUs', 'Smart loading runs big models on everyday hardware.'),
           feature('gauge', 'Tuned to your hardware', 'A quick speed test finds the best setup for you.'),
-          feature('layers', 'Private & offline', `Models run on your ${PC}, and your chats stay there.`),
+          feature('layers', 'Private & offline', t('Models run on your {pc}, and your chats stay there.', { pc: PC })),
         ),
         h('div', { class: 'actions' },
           h('button', { class: 'btn btn-primary btn-lg', onclick: () => show('name') }, 'Get started', icon('arrowRight', 18)),
@@ -65,7 +66,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
     const input = nameInput(go);
     body.append(
       h('div', { class: 'panel-head me-ask' }, meFace(72), h('h2', null, 'Choose a display name'), input,
-        h('p', { class: 'sub me-default' }, h('span', { class: 'me-info', role: 'img', 'data-tip': nameNote, 'aria-label': nameNote }, icon('info', 16)), `Default will say “${NOBODY}” if not selected`)),
+        h('p', { class: 'sub me-default' }, h('span', { class: 'me-info', role: 'img', 'data-tip': nameNote, 'aria-label': nameNote }, icon('info', 16)), t('Default will say “{name}” if not selected', { name: NOBODY }))),
       h('div', { class: 'actions' },
         h('button', { class: 'btn btn-ghost', type: 'button', onclick: () => show('welcome') }, 'Back'),
         h('button', { class: 'btn btn-primary', type: 'button', onclick: go }, 'Continue', icon('arrowRight', 16))),
@@ -98,7 +99,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
     const bar = h('div', { class: 'progress-fill' });
     const status = h('div', { class: 'scan-status' }, 'Reading your hardware…');
     body.append(
-      h('div', { class: 'panel-head' }, h('h2', null, `Getting to know your ${PC}`), h('p', { class: 'sub' }, 'A few seconds of quick measurements. Nothing leaves your computer.')),
+      h('div', { class: 'panel-head' }, h('h2', null, t('Getting to know your {pc}', { pc: PC })), h('p', { class: 'sub' }, 'A few seconds of quick measurements. Nothing leaves your computer.')),
       h('div', { class: 'card scan-card' }, list, h('div', { class: 'progress' }, bar), status),
     );
 
@@ -120,11 +121,11 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
         plan = demoPlan(p.plan);
         const c = hw.cpu;
         await sleep(180);
-        set('cpu', `${c.brand.replace(/\(R\)|\(TM\)|CPU|@.*$/g, '').replace(/\s+/g, ' ').trim()} · ${c.physical_cores} cores`);
+        set('cpu', `${c.brand.replace(/\(R\)|\(TM\)|CPU|@.*$/g, '').replace(/\s+/g, ' ').trim()} · ${t('{n} cores', { n: c.physical_cores })}`);
         progress(0.18);
         await sleep(160);
         const r = hw.ram;
-        set('ram', `${fmt(r.installed_gb ?? r.total_gb)} GB ${r.type !== 'unknown' ? r.type : ''}${r.speed_mts ? `-${r.speed_mts}` : ''}${r.sticks ? ` · ${r.sticks} stick${r.sticks > 1 ? 's' : ''}` : ''}`);
+        set('ram', `${fmt(r.installed_gb ?? r.total_gb)} GB ${r.type !== 'unknown' ? r.type : ''}${r.speed_mts ? `-${r.speed_mts}` : ''}${r.sticks ? ` · ${t(r.sticks > 1 ? '{n} sticks' : '{n} stick', { n: r.sticks })}` : ''}`);
         progress(0.26);
         await sleep(160);
         const g = primaryGpu(hw);
@@ -132,7 +133,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
         else set('gpu', hw.gpu_error ?? 'No GPU found — CPU mode', false);
         progress(0.32);
 
-        status.textContent = 'Measuring memory and GPU bandwidth…';
+        status.textContent = t('Measuring memory and GPU bandwidth…');
         ['rambw', 'vrambw', 'pcie'].forEach(active);
         const b = await request<{ bench: Bench; plan: Plan }>({ type: 'bench' }, ['bench_result'], (m) => {
           if (m.type === 'bench_progress') progress(0.32 + 0.6 * (m.progress ?? 0));
@@ -151,14 +152,14 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
           set('pcie', 'Skipped', false);
         }
         progress(1);
-        status.textContent = 'Done.';
+        status.textContent = t('Done.');
         store.save('hw', hw);
         store.save('bench', bench);
         store.save('plan', plan);
         await sleep(650);
         show('pc');
       } catch (e) {
-        status.textContent = `Scan failed: ${(e as Error).message}`;
+        status.textContent = t('Scan failed: {error}', { error: (e as Error).message });
         status.classList.add('error');
         body.append(h('div', { class: 'actions' }, h('button', { class: 'btn btn-ghost', onclick: () => show('scan') }, icon('refresh', 16), 'Try again')));
       }
@@ -168,21 +169,21 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
   function pc() {
     if (!hw || !plan) return show('scan');
     const g = primaryGpu(hw);
-    const t = plan.tier;
+    const tier = plan.tier;
     const blurb: Record<string, string> = {
-      '8gb': `This is exactly the kind of ${PC} LocalMaxxer is built for.`,
-      '6gb': 'A smaller GPU works fine: the always-on part of the model lives on it, experts stream from RAM.',
-      '4gb': 'A 4GB card still helps: LocalMaxxer keeps the core of the model on it and runs experts from RAM.',
-      cpu: 'No supported GPU found — LocalMaxxer will run models on your CPU. Expect slower, but usable, speeds.',
-      '12gb': 'Plenty of VRAM: more experts fit on the GPU, so you get extra speed and higher-quality packs.',
-      '16gb+': 'Lots of VRAM: most of the model can live on the GPU. Expect top speeds.',
+      '8gb': t('This is exactly the kind of {pc} LocalMaxxer is built for.', { pc: PC }),
+      '6gb': t('A smaller GPU works fine: the always-on part of the model lives on it, experts stream from RAM.'),
+      '4gb': t('A 4GB card still helps: LocalMaxxer keeps the core of the model on it and runs experts from RAM.'),
+      cpu: t('No supported GPU found — LocalMaxxer will run models on your CPU. Expect slower, but usable, speeds.'),
+      '12gb': t('Plenty of VRAM: more experts fit on the GPU, so you get extra speed and higher-quality packs.'),
+      '16gb+': t('Lots of VRAM: most of the model can live on the GPU. Expect top speeds.'),
     };
     const b = plan.budget;
     body.append(
       h('div', { class: 'panel-head' },
-        h('div', { class: `tier-badge ${t.primary_target ? 'target' : ''}` }, icon(t.gpu_class === 'cpu' ? 'cpu' : 'gpu', 16), t.headline, t.primary_target ? h('span', { class: 'tier-tag' }, 'Main target') : null),
-        h('h2', null, `Your ${PC}`),
-        h('p', { class: 'sub' }, mac && g ? 'Your Mac shares its memory between the processor and the graphics, so LocalMaxxer keeps as much of the model as it can right on the GPU.' : blurb[t.gpu_class] ?? ''),
+        h('div', { class: `tier-badge ${tier.primary_target ? 'target' : ''}` }, icon(tier.gpu_class === 'cpu' ? 'cpu' : 'gpu', 16), tier.headline, tier.primary_target ? h('span', { class: 'tier-tag' }, 'Main target') : null),
+        h('h2', null, t('Your {pc}', { pc: PC })),
+        h('p', { class: 'sub' }, mac && g ? t('Your Mac shares its memory between the processor and the graphics, so LocalMaxxer keeps as much of the model as it can right on the GPU.') : blurb[tier.gpu_class] ?? ''),
       ),
       h('div', { class: 'hw-grid' },
         hwCard('cpu', 'Processor', hw.cpu.brand.replace(/\(R\)|\(TM\)|CPU|@.*$/g, '').replace(/\s+/g, ' ').trim(), [
@@ -207,7 +208,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
         h('div', { class: 'how-title' }, icon('gauge', 16), 'How LocalMaxxer will use it'),
         h('ul', null,
           g ? h('li', null, h('b', null, 'GPU: '), `${g.backend} · ${gpuKernelName(g.kernel_path)}`) : h('li', null, h('b', null, 'GPU: '), 'not used'),
-          h('li', null, h('b', null, 'CPU: '), `${kernelName(hw.cpu.kernel_path)} expert kernels on ${hw.cpu.perf_cores} performance cores`),
+          h('li', null, h('b', null, 'CPU: '), t('{kernel} expert kernels on {cores} performance cores', { kernel: kernelName(hw.cpu.kernel_path), cores: hw.cpu.perf_cores })),
           g ? h('li', null, h('b', null, mac ? 'Graphics memory: ' : 'VRAM: '), `always-on layers + a cache of the most-used experts, re-shaped for each conversation`) : null,
           h('li', null, h('b', null, 'RAM: '), `the rest of the experts, computed in place by your CPU`),
         ),
@@ -279,16 +280,16 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
       return h('button', { class: `onb-pick onb-img ${on ? 'on' : ''}`, type: 'button', onclick: () => { imgPick = on ? null : v; render(); } },
         h('span', { class: 'onb-pick-main' },
           h('span', { class: 'onb-pick-name' }, info.name, h('span', { class: 'tier-ver' }, info.bits)),
-          h('span', { class: 'onb-pick-sub' }, `Optional · ${fmt(imageSize(v) / 1e9, 1)} GB download · makes pictures from your words`),
+          h('span', { class: 'onb-pick-sub' }, t('Optional · {gb} GB download · makes pictures from your words', { gb: fmt(imageSize(v) / 1e9, 1) })),
         ),
         h('span', { class: `onb-box ${on ? 'on' : ''}` }, on ? icon('check', 13) : null),
       );
     };
     const render = () => {
-      list.replaceChildren(...tiers().map((t) => {
-        return h('div', { class: `onb-tier ${t.ram === mine ? 'mine' : ''}` },
-          h('div', { class: 'onb-tier-head' }, t.title, t.ram === mine ? h('span', { class: 'badge accent' }, `This ${PC}`) : null),
-          ...t.picks.filter(([, vid]) => vid).map(([id, vid]) => {
+      list.replaceChildren(...tiers().map((tier) => {
+        return h('div', { class: `onb-tier ${tier.ram === mine ? 'mine' : ''}` },
+          h('div', { class: 'onb-tier-head' }, tier.title, tier.ram === mine ? h('span', { class: 'badge accent' }, t('This {pc}', { pc: PC })) : null),
+          ...tier.picks.filter(([, vid]) => vid).map(([id, vid]) => {
             const l = label(id, vid);
             const on = !!pick && pick[0] === id && pick[1] === vid;
             return h('button', {
@@ -299,18 +300,18 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
                 render();
               },
             },
-              h('span', { class: 'onb-pick-main' }, h('span', { class: 'onb-pick-name' }, l.name, h('span', { class: 'tier-ver' }, l.ver)), h('span', { class: 'onb-pick-sub' }, `${fmt(l.gb, 1)} GB download${fromDrive(id, vid, ram) ? ' · partly from the SSD, slower' : ''}`)),
+              h('span', { class: 'onb-pick-main' }, h('span', { class: 'onb-pick-name' }, l.name, h('span', { class: 'tier-ver' }, l.ver)), h('span', { class: 'onb-pick-sub' }, `${t('{gb} GB download', { gb: fmt(l.gb, 1) })}${fromDrive(id, vid, ram) ? t(' · partly from the SSD, slower') : ''}`)),
               on ? h('span', { class: 'om-check' }, icon('check', 15)) : null,
             );
           }),
-          imageRow(t.image),
+          imageRow(tier.image),
         );
       }));
     };
     render();
     requestAnimationFrame(() => list.querySelector('.onb-tier.mine')?.scrollIntoView({ block: 'start' }));
     body.append(
-      h('div', { class: 'panel-head' }, h('h2', null, 'Choose a model'), h('p', { class: 'sub' }, `We picked the best fit for ${fmt(ram)} GB of RAM. You can add or switch models any time in Settings.`)),
+      h('div', { class: 'panel-head' }, h('h2', null, 'Choose a model'), h('p', { class: 'sub' }, t('We picked the best fit for {ram} GB of RAM. You can add or switch models any time in Settings.', { ram: fmt(ram) }))),
       list,
       h('div', { class: 'actions' },
         h('button', { class: 'btn btn-ghost', onclick: () => show('theme') }, 'Back'),
@@ -329,9 +330,9 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
 
   function lock() {
     const on = store.vaultOn();
-    const status = h('div', { class: 'lock-status' }, on ? `App lock is on. Your chats and bots are encrypted on this ${PC}.` : '');
+    const status = h('div', { class: 'lock-status' }, on ? t('App lock is on. Your chats and bots are encrypted on this {pc}.', { pc: PC }) : '');
     body.append(
-      h('div', { class: 'panel-head' }, h('div', { class: 'lock-hero' }, icon('lock', 28)), h('h2', null, 'Lock it with a PIN'), h('p', { class: 'sub' }, `Optional. With a PIN, your chats and bots are encrypted on this ${PC} (AES-256), and LocalMaxxer asks for the PIN when it starts. Three wrong PINs erase everything.`)),
+      h('div', { class: 'panel-head' }, h('div', { class: 'lock-hero' }, icon('lock', 28)), h('h2', null, 'Lock it with a PIN'), h('p', { class: 'sub' }, t('Optional. With a PIN, your chats and bots are encrypted on this {pc} (AES-256), and LocalMaxxer asks for the PIN when it starts. Three wrong PINs erase everything.', { pc: PC }))),
       h('div', { class: 'card lock-points' },
         h('div', null, icon('shield', 16), 'Encrypted chats and bots, decrypted only in memory'),
         h('div', null, icon('lock', 16), 'Lock instantly from the sidebar'),
@@ -405,7 +406,7 @@ export function runOnboarding(root: HTMLElement, startAt: Step, onDone: (r: Onbo
       h('div', { class: 'hero ready' },
         h('div', { class: 'hero-logo' }, logo(56)),
         h('h1', { class: 'hero-title' }, 'Welcome to LocalMaxxer'),
-        h('p', { class: 'lead' }, !m ? 'Pick a model any time in Settings.' : have ? `${m.name} is downloaded and ready. Say hi.` : `Your model is ${m.name}${st ? ` (${st.label})` : ''}. It downloads once, stays on this ${PC} and is checked for integrity before use.`),
+        h('p', { class: 'lead' }, !m ? t('Pick a model any time in Settings.') : have ? t('{name} is downloaded and ready. Say hi.', { name: m.name }) : t('Your model is {name}{label}. It downloads once, stays on this {pc} and is checked for integrity before use.', { name: m.name, label: st ? ` (${st.label})` : '', pc: PC })),
         m && st ? h('div', { class: 'card dl-card' }, downloadPanel(m.id, { variant: st.variant })) : null,
         m && !have ? h('p', { class: 'sub' }, 'You can open LocalMaxxer while it downloads. Chat starts as soon as it finishes.') : null,
         h('div', { class: 'actions' }, h('button', { class: 'btn btn-primary btn-lg', onclick: () => hw && plan && onDone({ hw, bench, plan, modelId }) }, 'Open LocalMaxxer', icon('arrowRight', 18))),
@@ -426,4 +427,3 @@ function kernelName(k: string): string {
 function gpuKernelName(k: string): string {
   return ({ 'coopmat+int8dot': 'matrix cores + int8 dot product', int8dot: 'int8 dot-product kernels (no matrix cores)', 'fp16/fp32': 'FP16 kernels' } as Record<string, string>)[k] ?? k;
 }
-

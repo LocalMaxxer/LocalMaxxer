@@ -1,6 +1,7 @@
 import { UpdateInfo } from './api.js';
 import { h, icon } from './dom.js';
 import { pixelCells } from './empty.js';
+import { t } from './i18n.js';
 
 interface Bit {
   sx: number;
@@ -202,12 +203,12 @@ export function showNewVersion(u: UpdateInfo): Promise<boolean> {
       e.stopPropagation();
       close(false);
     };
-    const page = h('div', { class: 'nv', role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': `New update available, version ${text}` },
+    const page = h('div', { class: 'nv', role: 'dialog', tabindex: '-1', 'aria-modal': 'true', 'aria-label': t('New update available, version {version}', { version: text }) },
       canvas,
       h('div', { class: 'nv-in' },
         h('div', { class: 'nv-title' }, 'New update available'),
         num,
-        h('div', { class: 'nv-from' }, `You have ${u.current}`),
+        h('div', { class: 'nv-from' }, t('You have {current}', { current: u.current })),
         h('div', { class: 'nv-btns' },
           h('button', { class: 'btn btn-primary btn-lg', type: 'button', onclick: () => close(true) }, icon('download', 16), 'Update'),
           h('button', { class: 'btn btn-ghost btn-lg', type: 'button', onclick: () => close(false) }, 'Continue'))));
