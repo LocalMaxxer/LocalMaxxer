@@ -1,4 +1,4 @@
-import { AgentSettings, Bench, DlState, HwReport, ModelRec, Plan, newId, on, request, send } from './api.js';
+import { AgentSettings, Bench, DlState, HwReport, LocalApi, ModelRec, Plan, ProviderKeyRecord, newId, on, request, send } from './api.js';
 import { HubPick, bitsOf, fromDrive, hubId, inTurbo, tiers as sharedTiers, myTier, withBits } from './tiers.js';
 import { makerMark } from './maker.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
@@ -266,6 +266,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.perf().then((p) => {
     maxSpeed = p?.maxSpeed !== false;
   });
+  let localApi: LocalApi | null = null;
+  void window.lmx.api().then((s) => {
+    localApi = s;
+    if (view === 'models') renderModels();
+  });
+  let providerKeyList: ProviderKeyRecord[] | null = null;
+  let freshProviderKey: string | null = null;
+  let revokeArmed: string | null = null;
+  const loadProviderKeys = (): void => {
+    void window.lmx.providerKeys({ action: 'list' }).then((r) => {
+      if (r && 'keys' in r) {
+        providerKeyList = r.keys;
+        if (view === 'models') renderModels();
+      }
+    });
+  };
+  loadProviderKeys();
   let speedWait: number | undefined;
   const setSpeed = async () => {
     window.clearInterval(speedWait);
@@ -858,6 +875,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let clearArmed = false;
   let clearTimer: number | undefined;
   let section = 'you';
+  let renderedSection = '';
 
   function clearAllChats() {
     if (answering()) return;
@@ -2126,6 +2144,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['model', 'memory', 'Model & memory'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
+    ['provider', 'globe', 'Provider server'],
     ['privacy', 'lock', 'Privacy & security'],
     ['look', 'palette', 'Appearance'],
     ['chats', 'chat', 'Chats'],
@@ -2364,8 +2383,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             class: `set-link ${section === id ? 'on' : ''}`, type: 'button',
             onclick: () => {
               section = id;
-              modelsView.querySelector(`#set-${id}`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-              modelsView.querySelectorAll('.set-link').forEach((x) => x.classList.toggle('on', x === document.activeElement));
+              renderModels();
             },
           }, icon(ic, 15), label))),
     );
@@ -2408,8 +2426,62 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         ...(modelTab === 'turbo' ? [kinds(), ...tiers()] : modelTab === 'installed' ? installed() : modelTab === 'import' ? [importer] : [explore.el]),
       );
     };
-    const content = page === 'models' ? models() : h('div', { class: 'set-content' },
-      h('h2', { class: 'set-page-title' }, 'Settings'),
+    const apiPortInput = h('input', { class: 'jb-input jb-num', type: 'number', min: '1', max: '65535', step: '1', value: String(localApi?.port ?? 8317), title: 'Provider server port (1 to 65535)', 'aria-label': 'Provider server port' }) as HTMLInputElement;
+    apiPortInput.addEventListener('change', async () => {
+      const n = Math.round(Number(apiPortInput.value));
+      if (!Number.isFinite(n) || n < 1 || n > 65535) {
+        apiPortInput.value = String(localApi?.port ?? 8317);
+        toast('Port must be a whole number between 1 and 65535.');
+        return;
+      }
+      if (n === localApi?.port) return;
+      const s = await window.lmx.api({ port: n });
+      if (!s) {
+        toast('Provider server is unavailable.');
+        renderModels();
+        return;
+      }
+      localApi = s;
+      if (s.error) toast(s.error);
+      renderModels();
+    });
+    const apiKeyLabelInput = h('input', { class: 'jb-input', type: 'text', placeholder: 'Key name (e.g. OpenCode)', maxlength: '80', 'aria-label': 'New API key name' }) as HTMLInputElement;
+    const dayOf = (iso: string): string => new Date(iso).toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
+    const apiKeyRows = (providerKeyList ?? []).map((k) =>
+      setRow(
+        `${k.label} · ${k.prefix}…`,
+        `Created ${dayOf(k.createdAt)} · ${k.lastUsedAt ? `last used ${dayOf(k.lastUsedAt)}` : 'never used'}`,
+        h('button', {
+          class: `btn btn-sm ${revokeArmed === k.id ? 'btn-danger' : 'btn-ghost'}`,
+          type: 'button',
+          onclick: async () => {
+            if (revokeArmed !== k.id) {
+              revokeArmed = k.id;
+              renderModels();
+              window.setTimeout(() => {
+                if (revokeArmed === k.id) {
+                  revokeArmed = null;
+                  renderModels();
+                }
+              }, 3000);
+              return;
+            }
+            revokeArmed = null;
+            const r = await window.lmx.providerKeys({ action: 'revoke', id: k.id });
+            if (r && 'revoked' in r && r.revoked) {
+              toast(`Key “${k.label}” revoked. Apps using it can no longer connect.`);
+              loadProviderKeys();
+            } else {
+              toast('Could not revoke that key.');
+              renderModels();
+            }
+          },
+        }, revokeArmed === k.id ? 'Click again to revoke' : 'Revoke'),
+      ),
+    );
+    // One settings page at a time: the nav picks a page, the content pane
+    // renders only that page (no single mixed scrolling page).
+    const pages = [
       sec('you', 'user', 'Your name',
         h('div', { class: 'card set-card' }, nameRow()),
       ),
@@ -2481,6 +2553,87 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           ], thinkLimit(), (v) => store.save('thinkLimit', v), { cls: 'sel-plain', width: 290 })),
         ),
       ),
+      sec('provider', 'globe', 'Provider server',
+        h('div', { class: 'card set-card' },
+          setRow(localApi?.on ? 'Server running' : 'Provider server off', localApi?.on ? `Listening at ${localApi.url}. Coding agents and other programs on this ${PC} can use the model you loaded last.` : localApi?.error ?? `Let coding agents and other programs on this ${PC} use your model through an OpenAI-compatible address.`, h('button', {
+            class: `switch ${localApi?.on ? 'on' : ''}`, role: 'switch', 'aria-checked': String(!!localApi?.on), type: 'button', 'aria-label': 'Provider server',
+            onclick: async () => {
+              localApi = await window.lmx.api({ on: !localApi?.on });
+              if (!localApi) {
+                toast('Provider server is unavailable.');
+                return;
+              }
+              if (localApi.error) toast(localApi.error);
+              renderModels();
+            },
+          }, h('span', { class: 'knob' }))),
+          setRow('Base URL', localApi?.url ?? `http://127.0.0.1:${localApi?.port ?? 8317}/v1`, copyButton(() => localApi?.url ?? `http://127.0.0.1:${localApi?.port ?? 8317}/v1`)),
+          setRow('Port', 'The port the server listens on. Changing it restarts the server.', apiPortInput),
+          setRow('Available to', localApi?.bind === 'all' ? 'Any device on your network can reach the server, with an API key. Traffic is unencrypted.' : 'Only apps on this PC can reach the server.', select([
+            { value: 'localhost', label: 'This PC only' },
+            { value: 'all', label: 'All interfaces (this network)' },
+          ], localApi?.bind ?? 'localhost', async (v) => {
+            const s = await window.lmx.api({ bind: v as 'localhost' | 'all' });
+            if (!s) {
+              toast('Provider server is unavailable.');
+              renderModels();
+              return;
+            }
+            localApi = s;
+            if (s.error) toast(s.error);
+            renderModels();
+          }, { cls: 'sel-plain', width: 240 })),
+          setRow('Context length', 'How much conversation app requests can send the model at once. Larger uses more memory, and the model reloads on the next request after a change.', select(
+            CTX_STEPS.map((s) => ({ value: String(s), label: `${ctxLabel(s)} context` })),
+            String(localApi?.context ?? 32768),
+            async (v) => {
+              const s = await window.lmx.api({ context: Number(v) });
+              if (!s) {
+                toast('Provider server is unavailable.');
+                renderModels();
+                return;
+              }
+              localApi = s;
+              if (s.error) toast(s.error);
+              renderModels();
+            },
+            { cls: 'sel-plain', width: 200 },
+          )),
+          setRow('Model served', localApi?.model ? `${localApi.model}${localApi.modelContext ? ` · ${ctxLabel(localApi.modelContext)} context` : ''}` : 'No model loaded yet — load a model in a chat first; API requests use the last loaded model.', null),
+          h('div', { class: 'set-note' }, icon('info', 14), `An API key is required for every request. Create a key per app below, then give the app this base URL and the key. Endpoints: /v1/models and /v1/chat/completions, plus /health. ${localApi?.bind === 'all' ? 'Plain HTTP over your network: use a VPN or an HTTPS proxy before exposing it to the internet.' : 'By default the server listens on this PC only (127.0.0.1).'}`),
+          setRow('API keys', 'Apps must send one of these keys to use the server. Create a key per app so you can revoke it later.', h('button', {
+            class: 'btn btn-sm btn-ghost',
+            type: 'button',
+            onclick: async () => {
+              const r = await window.lmx.providerKeys({ action: 'create', label: apiKeyLabelInput.value });
+              if (r && 'created' in r) {
+                freshProviderKey = r.created.key;
+                toast('New API key created — copy it now, it is shown only once.');
+                loadProviderKeys();
+              } else {
+                toast('Could not create an API key.');
+              }
+            },
+          }, 'Create key')),
+          setRow('New key name', 'Optional label shown in this list.', apiKeyLabelInput),
+          freshProviderKey
+            ? h('div', { class: 'set-note' },
+                icon('lock', 14),
+                `New key (shown once): ${freshProviderKey} `,
+                copyButton(() => freshProviderKey ?? ''),
+                h('button', {
+                  class: 'btn btn-sm btn-ghost',
+                  type: 'button',
+                  onclick: () => {
+                    freshProviderKey = null;
+                    renderModels();
+                  },
+                }, 'Done'),
+              )
+            : null,
+          ...apiKeyRows,
+        ),
+      ),
       sec('privacy', 'lock', 'Privacy & security',
         h('div', { class: 'card set-card' },
           setRow('App lock', store.vaultOn() ? 'On. LocalMaxxer asks for your PIN when it opens. Chats and bots are stored encrypted (AES-256, key made from your PIN with scrypt). Three wrong PINs erase everything.' : 'Ask for a PIN when LocalMaxxer opens and keep chats and jobs encrypted on disk. Three wrong PINs erase everything.', h('button', {
@@ -2542,25 +2695,26 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           setRow('Scan again', 'Re-check the hardware after an upgrade or driver update.', h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => onRescan() }, icon('refresh', 14), 'Re-scan')),
         ),
       ),
-    );
+    ];
+    const content =
+      page === 'models'
+        ? models()
+        : h('div', { class: 'set-content' },
+            h('h2', { class: 'set-page-title' }, 'Settings'),
+            pages.find((p) => p.id === `set-${section}`) ?? pages[0],
+          );
     const scroller = h('div', { class: 'set-scroll' }, content);
     const prevTop = (modelsView.querySelector('.set-scroll') as HTMLElement | null)?.scrollTop ?? 0;
+    const pageChanged = page !== 'models' && renderedSection !== section;
+    if (page !== 'models') renderedSection = section;
     modelsView.replaceChildren(h('div', { class: 'set-wrap' }, nav, scroller));
-    scroller.scrollTo({ top: prevTop, behavior: 'instant' });
+    scroller.scrollTo({ top: pageChanged ? 0 : prevTop, behavior: 'instant' });
     renderNav();
     if (page === 'models') {
       markTab();
       if (modelTab === 'all' || modelTab === 'search') explore.show();
       return;
     }
-    scroller.addEventListener('scroll', () => {
-      let cur = SECTIONS[0][0];
-      for (const el of Array.from(scroller.querySelectorAll<HTMLElement>('.set-sec'))) if (el.offsetTop - scroller.offsetTop <= scroller.scrollTop + 80) cur = el.dataset.sec ?? cur;
-      if (cur !== section) {
-        section = cur;
-        nav.querySelectorAll<HTMLElement>('.set-link').forEach((x, i) => x.classList.toggle('on', SECTIONS[i][0] === cur));
-      }
-    });
   }
 
   let wipeArmed = false;
@@ -2595,7 +2749,6 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     page = 'app';
     section = id;
     showView('models');
-    requestAnimationFrame(() => modelsView.querySelector(`#set-${id}`)?.scrollIntoView({ block: 'start' }));
   }
 
   function pcItem(ic: string, title: string, sub: string) {

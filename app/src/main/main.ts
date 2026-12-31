@@ -4,8 +4,11 @@ import { UpdateInfo, checkUpdate, installUpdate, version } from './update.js';
 import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { AgentBrowser, SearchEngine, agentSessions, isEngine, onThisPc } from './agentBrowser';
+import { API_PORT, ApiServer, Serving } from './apiServer';
+import { ApiKeyStore } from './apiKeys';
 import { DocResult, readDoc, writeDoc } from './docs';
 import { type Framed, framed } from './pictures';
 import { Downloads, VariantSpec } from './downloads';
@@ -89,6 +92,13 @@ interface Settings {
   agentSearch?: SearchEngine;
   agentWorkspace?: string;
   maxSpeed?: boolean;
+  api?: boolean;
+  apiPort?: number;
+  apiModel?: Serving;
+  /** 'localhost' (127.0.0.1) or 'all' (0.0.0.0, LAN/internet — keys required). */
+  apiBind?: 'localhost' | 'all';
+  /** Context length (tokens) for provider generations. */
+  apiContext?: number;
 }
 
 function settingsFile(): string {
@@ -120,6 +130,50 @@ function defaultModelsDir(): string {
 
 let settings: Settings = {};
 const fullSpeed = (): boolean => settings.maxSpeed !== false;
+const apiPort = (): number => settings.apiPort ?? API_PORT;
+const apiBind = (): 'localhost' | 'all' => (settings.apiBind === 'all' ? 'all' : 'localhost');
+const apiLanHost = (): string | undefined =>
+  Object.values(os.networkInterfaces())
+    .flat()
+    .find((i) => i && i.family === 'IPv4' && !i.internal)?.address;
+const isRecordPatch = (v: unknown): v is { on?: unknown; port?: unknown; bind?: unknown; context?: unknown } => !!v && typeof v === 'object' && !Array.isArray(v);
+const apiKeys = new ApiKeyStore(() => path.join(app.getPath('userData'), 'api-keys.json'));
+const api = new ApiServer(
+  (m) => engine?.send(m) ?? false,
+  () => settings.apiModel ?? null,
+  {
+    keys: apiKeys,
+    context: () => settings.apiContext,
+    lanBind: () => apiBind() === 'all',
+    listModels: async () =>
+      (await downloads.list())
+        .filter((s) => s.status === 'done' && !s.drafter)
+        .map((s) => ({ model: s.model, variant: s.variant })),
+  },
+);
+let apiError: string | null = null;
+
+async function startApi(): Promise<void> {
+  apiError = null;
+  try {
+    await api.start(apiPort(), apiBind() === 'all' ? '0.0.0.0' : '127.0.0.1');
+  } catch (e) {
+    apiError = (e as NodeJS.ErrnoException).code === 'EADDRINUSE' ? `Port ${apiPort()} is already used by another program.` : String((e as Error).message ?? e);
+  }
+}
+
+// The API answers with the model that was loaded last, so it still works after a restart or an idle unload.
+function rememberModel(m: Record<string, unknown>): void {
+  if (m.loaded !== true || typeof m.model !== 'string') return;
+  const now: Serving = {
+    model: m.model,
+    variant: typeof m.variant === 'string' ? m.variant : undefined,
+    context: typeof m.context === 'number' ? m.context : undefined,
+  };
+  if (JSON.stringify(now) === JSON.stringify(settings.apiModel)) return;
+  settings = { ...settings, apiModel: now };
+  saveSettings(settings);
+}
 const modelsDir = (): string => settings.modelsDir ?? defaultModelsDir();
 const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData'), 'catalog.json'), {
   home: () => path.join(app.getPath('userData'), 'downloader'),
@@ -561,6 +615,7 @@ function startEngine(): void {
   engine = new EngineProcess(enginePath(), { LMX_MODELS: modelsDir(), LMX_HOST: path.basename(process.execPath), LMX_HOST_PID: String(process.pid), ...keepsChats(), ...(fullSpeed() ? { LMX_ALLCORES: '1' } : { LMX_NOPIPE: '1' }) });
   engine.on('message', (m) => {
     if (m && typeof m === 'object') pcOverlay.engineMessage(m);
+    if (m && m.type === 'model_state') rememberModel(m);
     if (m && typeof m.id === 'string' && ttsWait.has(m.id)) {
       const w = ttsWait.get(m.id);
       if (m.type === 'tts_done') {
@@ -601,6 +656,7 @@ function startEngine(): void {
       void downloads.repair(model);
       return;
     }
+    if (m && typeof m === 'object' && api.engineMessage(m)) return;
     toUI(m);
   });
   const logFile = path.join(app.getPath('userData'), 'engine.log');
@@ -618,6 +674,7 @@ function startEngine(): void {
   });
   engine.on('status', (s: { running: boolean; error: string | null }) => {
     engineStatus = s;
+    if (!s.running) api.engineStopped();
     if (!s.running && pcOverlay.running()) pcOverlay.close();
     toUI({ type: 'engine_status', ...s });
   });
@@ -998,12 +1055,63 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
           const old = engine;
           engine = null;
           old?.removeAllListeners();
+          api.engineStopped();
           old?.stop();
           clearTimeout(speedStart);
           speedStart = setTimeout(startEngine, 900);
         }
       }
       return { maxSpeed: fullSpeed() };
+    });
+
+    ipcMain.handle('lmx:api', async (e, patch: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url)) return null;
+      const state = () => ({
+        on: api.on,
+        url: `http://${apiBind() === 'all' ? (apiLanHost() ?? '127.0.0.1') : '127.0.0.1'}:${apiPort()}/v1`,
+        port: apiPort(),
+        bind: apiBind(),
+        context: settings.apiContext ?? 32768,
+        error: apiError,
+        model: settings.apiModel?.model ?? null,
+        modelContext: settings.apiModel?.context ?? null,
+      });
+      const rec = isRecordPatch(patch) ? patch : null;
+      const want = typeof patch === 'boolean' ? patch : rec && typeof rec.on === 'boolean' ? rec.on : undefined;
+      const newPort = rec && typeof rec.port === 'number' && Number.isInteger(rec.port) && rec.port >= 1 && rec.port <= 65535 ? rec.port : undefined;
+      const newBind = rec && (rec.bind === 'localhost' || rec.bind === 'all') ? rec.bind : undefined;
+      const newContext =
+        rec && typeof rec.context === 'number' && Number.isFinite(rec.context) ? Math.round(Math.min(1048576, Math.max(2048, rec.context))) : undefined;
+      const restart = (newPort !== undefined && newPort !== apiPort()) || (newBind !== undefined && newBind !== apiBind());
+      if (newPort !== undefined || newBind !== undefined || newContext !== undefined) {
+        settings = {
+          ...settings,
+          ...(newPort !== undefined ? { apiPort: newPort } : {}),
+          ...(newBind !== undefined ? { apiBind: newBind } : {}),
+          ...(newContext !== undefined ? { apiContext: newContext } : {}),
+        };
+        saveSettings(settings);
+        if (restart && api.on) {
+          api.stop();
+          await startApi();
+        }
+      }
+      if (want !== undefined) {
+        if (want) await startApi();
+        else api.stop();
+        settings = { ...settings, api: api.on };
+        saveSettings(settings);
+      }
+      return state();
+    });
+
+    ipcMain.handle('lmx:providerKeys', (e, req: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !req || typeof req !== 'object') return null;
+      const { action, label, id } = req as { action?: unknown; label?: unknown; id?: unknown };
+      if (action === 'list') return { keys: apiKeys.list() };
+      if (action === 'create') return { created: apiKeys.create(typeof label === 'string' ? label : '') };
+      if (action === 'revoke') return { revoked: typeof id === 'string' ? apiKeys.revoke(id) : false };
+      return null;
     });
 
     ipcMain.handle('lmx:chooseWorkspace', async (e) => {
@@ -1330,6 +1438,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       const old = engine;
       engine = null;
       old?.removeAllListeners();
+      api.engineStopped();
       old?.stop();
       setTimeout(startEngine, 900);
       return { dir: modelsDir(), error: null };
@@ -1347,6 +1456,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     startEngine();
+    if (settings.api) void startApi();
     createWindow();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
@@ -1385,6 +1495,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
   app.on('before-quit', () => {
     closeBrowsers();
+    api.stop();
     engine?.stop();
   });
   app.on('will-quit', () => engine?.killNow());
