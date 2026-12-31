@@ -198,11 +198,11 @@ function greeting(): string {
 
 function groupLabel(ts: number): string {
   const startOfToday = new Date().setHours(0, 0, 0, 0);
-  if (ts >= startOfToday) return 'Today';
-  if (ts >= startOfToday - DAY) return 'Yesterday';
-  if (ts >= startOfToday - 7 * DAY) return 'Previous 7 days';
-  if (ts >= startOfToday - 30 * DAY) return 'Previous 30 days';
-  return new Date(ts).toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+  if (ts >= startOfToday) return t('Today');
+  if (ts >= startOfToday - DAY) return t('Yesterday');
+  if (ts >= startOfToday - 7 * DAY) return t('Previous 7 days');
+  if (ts >= startOfToday - 30 * DAY) return t('Previous 30 days');
+  return new Date(ts).toLocaleDateString(getLocale(), { month: 'long', year: 'numeric' });
 }
 
 function iconBtn(name: string, title: string, onclick: () => void, extra = ''): HTMLButtonElement {

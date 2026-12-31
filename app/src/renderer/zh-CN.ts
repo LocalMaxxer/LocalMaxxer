@@ -754,5 +754,12 @@ export const ZH_CN: Record<string, string> = {
   "Skill": "技能",
   "Think": "思考",
   "Today": "今天",
+  "Yesterday": "昨天",
+  "Previous 7 days": "过去 7 天",
+  "Previous 30 days": "过去 30 天",
+  "Actions": "操作",
+  "Bot": "机器人",
+  "Bot chats": "机器人聊天",
+  "Videos": "视频",
   "This deletes all downloaded models, every chat and job, the agent browser profile with its logins, your settings and all caches from this {pc}. LocalMaxxer then restarts like new. Files made by AI models in your folders stay. This cannot be undone.": "这会删除此 {pc} 上所有已下载的模型、全部聊天和任务、带登录信息的智能体浏览器配置、设置与所有缓存，然后像全新安装一样重启 LocalMaxxer。AI 模型在你的文件夹中生成的文件会保留。此操作无法撤销。"
 };
