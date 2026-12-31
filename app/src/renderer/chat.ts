@@ -125,6 +125,7 @@ interface Chat {
   summaryUpTo?: number;
   summaryKeep?: EngineMsg[];
   summaryAsk?: string;
+  recompact?: boolean;
   allow?: string[];
   folder?: string;
   jobId?: string;
@@ -3146,7 +3147,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function unfold(chat: Chat) {
     if (!chat.summary || chat.messages.length >= (chat.summaryUpTo ?? 0)) return;
     chat.summary = chat.summaryUpTo = chat.summaryKeep = chat.summaryAsk = undefined;
-    chat.ctxUsed = TOOL_ROOM + Math.round(charsOf(historyFor(chat)) * 0.3);
+    chat.recompact = true;
+    chat.ctxUsed = Math.min(chat.ctxUsed ?? Infinity, TOOL_ROOM + Math.round(charsOf(historyFor(chat)) * 0.3));
   }
 
   function historyFor(chat: Chat, upTo = chat.messages.length): EngineMsg[] {
@@ -3223,7 +3225,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       void prefetch(refs).then(crew.mine(() => run(chat, opts)));
       return;
     }
-    if (!opts.hops && crowded(chat, m) && compact(chat, 'answer', opts)) return;
+    if (!opts.hops && (chat.recompact || crowded(chat, m))) {
+      chat.recompact = false;
+      if (compact(chat, 'answer', opts)) return;
+    }
     const usePc = pcRun(chat, m);
     const useTools = usePc || ((opts.tools ?? chat.tools ?? toolsOn) && m.tools !== false);
     chat.model = chat.model ?? m.id;
@@ -4233,6 +4238,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     chat.summaryUpTo = f.upTo;
     chat.summaryKeep = f.keep;
     chat.summaryAsk = f.ask || undefined;
+    chat.recompact = false;
     if (chat.messages[f.upTo - 1]) chat.messages[f.upTo - 1].cutoff = false;
     chat.ctxUsed = TOOL_ROOM + Math.round(charsOf(historyFor(chat)) * f.rate);
     persist();
