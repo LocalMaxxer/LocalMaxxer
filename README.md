@@ -515,7 +515,7 @@ Already have a coding agent you like? Turn on **Settings > Tools > Local API** a
 <tr><td><b>Base URL</b></td><td><code>http://127.0.0.1:8317/v1</code></td></tr>
 <tr><td><b>API key</b></td><td>Not needed. If your agent insists on one, type anything</td></tr>
 <tr><td><b>Model</b></td><td>The one you loaded last in LocalMaxxer, with the same context length</td></tr>
-<tr><td><b>Works with</b></td><td>Every chat model in the app except DeepSeek. Qwen 4 is the best at using tools</td></tr>
+<tr><td><b>Works with</b></td><td>Qwen 4, the model it was tested with. The other chat models should work too, except DeepSeek, which is not supported</td></tr>
 <tr><td><b>Supported</b></td><td>Streaming, tool calls, <code>reasoning_effort</code> (thinking is off without it), <code>temperature</code>, <code>top_p</code>, <code>max_tokens</code> and <code>stop</code></td></tr>
 </table>
 
