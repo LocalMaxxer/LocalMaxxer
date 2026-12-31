@@ -315,7 +315,8 @@ pub fn context_max(m: &ModelSpec, p: Option<&Plan>, b: &Budget) -> u32 {
     }
     let per_token = m.kv_kb_per_token * 1024.0;
     if general(m) {
-        let room = if b.cpu_only { (b.ram_total_gib - 5.0).max(1.0) * 0.4 } else { b.usable_vram_gib.max(1.0) * 0.45 } * GIB;
+        let on_cpu = b.cpu_only || p.is_some_and(|p| p.mode == "cpu-only" || p.vram_needed_gib <= 0.0);
+        let room = if on_cpu { (b.ram_total_gib - 5.0).max(1.0) * 0.4 } else { b.usable_vram_gib.max(1.0) * 0.45 } * GIB;
         return crate::general::judge::STEPS.iter().copied().filter(|s| *s <= m.max_context as usize && *s as f64 * per_token <= room).max().unwrap_or(4096) as u32;
     }
     let room = match p {
@@ -627,15 +628,27 @@ mod tests {
     }
 
     #[test]
-    fn shared_memory_general_forecast_accounts_for_gpu_pool() {
+    fn shared_memory_general_forecast_matches_builtin_fit_check() {
+        // Large general model (53.4 GB) does not fit in built_in() on a 21.3 GiB iGPU,
+        // so forecast must fall back to CPU-only rather than planning partial GPU offload.
         let nemochonk = catalog::MODELS.iter().find(|m| m.id == "nemochonk-nano-95b").unwrap();
         let q4 = nemochonk.variants.iter().find(|v| v.id == "ud_q4_k_xl").unwrap();
         let shape = crate::general::judge::Shape::listed(nemochonk, q4);
 
-        let discrete = apu_budget(24.0, 40.0, 0.0, false);
-        let shared = apu_budget(24.0, 40.0, 0.0, true);
-        let f_disc = shape.forecast(&discrete, 32768, 0.0, 0.0);
-        let f_shared = shape.forecast(&shared, 32768, 0.0, 0.0);
-        assert!(f_shared.off > f_disc.off, "shared-memory forecast should spill more when VRAM eats from RAM");
+        let b_860m = apu_budget(21.3, 58.0, 4.0, true);
+        let f_large = shape.forecast(&b_860m, 32768, 0.0, 0.0);
+        assert_eq!(f_large.vram, 0.0, "oversized general model on iGPU must not assume partial GPU offload");
+        assert!(matches!(f_large.place, "ram" | "disk"));
+        let best_nemo = best_plan(nemochonk, &b_860m).expect("Mistral 5 Nano should have a CPU-only plan");
+        assert_eq!(best_nemo.pack_id, "ud_iq2_xxs");
+        assert_eq!(best_nemo.mode, "cpu-only");
+
+        // Smaller general model (15.7 GB) fits completely in built_in() on a 21.3 GiB iGPU.
+        let glimmer = catalog::MODELS.iter().find(|m| m.id == "muse-glimmer-1.5-30b").unwrap();
+        let gq4 = glimmer.variants.iter().find(|v| v.id == "ud_q4_k_xl").unwrap();
+        let gshape = crate::general::judge::Shape::listed(glimmer, gq4);
+        let f_small = gshape.forecast(&b_860m, 32768, 0.0, 0.0);
+        assert_eq!(f_small.place, "gpu");
+        assert!(f_small.vram > 0.0);
     }
 }

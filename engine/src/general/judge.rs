@@ -154,11 +154,16 @@ impl Shape {
         0.12 + self.widest * 6.0 * 128.0 * 4.0 / GIB + vocab_gib
     }
 
+    fn fits_shared_gpu(&self, vram_gib: f64) -> bool {
+        self.bytes * 1.125 + (700.0 * 1024.0 * 1024.0) <= vram_gib * GIB
+    }
+
     pub fn forecast(&self, b: &Budget, ctx: usize, held_vram: f64, held_ram: f64) -> Forecast {
         let vram = (b.usable_vram_gib - held_vram).max(0.0);
         let kv = self.kv_per_token * ctx as f64;
         let body: f64 = self.body.iter().sum();
-        let room = if b.cpu_only { 0.0 } else { (vram - SPARE - self.scratch(0.01)).max(0.0) * GIB };
+        let use_gpu = !b.cpu_only && (!b.shared_memory || self.fits_shared_gpu(vram));
+        let room = if !use_gpu { 0.0 } else { (vram - SPARE - self.scratch(0.01)).max(0.0) * GIB };
         let whole = self.head + body + kv;
         let on_gpu = if room <= self.head { 0.0 } else { ((room - self.head) / (body + kv).max(1.0)).min(1.0) };
         let gpu_body = if on_gpu > 0.0 { self.head + body * on_gpu } else { 0.0 };
@@ -192,7 +197,8 @@ impl Shape {
 
     pub fn most_context(&self, b: &Budget, held: f64) -> usize {
         let most = self.context.max(2048);
-        let room = if b.cpu_only { (b.ram_total_gib - SYSTEM_GIB).max(1.0) * 0.4 } else { (b.usable_vram_gib - held).max(1.0) * 0.45 } * GIB;
+        let use_gpu = !b.cpu_only && (!b.shared_memory || self.fits_shared_gpu((b.usable_vram_gib - held).max(0.0)));
+        let room = if !use_gpu { (b.ram_total_gib - SYSTEM_GIB).max(1.0) * 0.4 } else { (b.usable_vram_gib - held).max(1.0) * 0.45 } * GIB;
         let fits = STEPS.iter().copied().filter(|s| *s <= most && self.kv_per_token * *s as f64 <= room).max().unwrap_or(4096);
         fits.min(most)
     }
