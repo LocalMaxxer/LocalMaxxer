@@ -179,13 +179,15 @@ struct Ignore(Vec<(PathBuf, String, bool)>);
 
 impl Ignore {
     fn at(root: &Path) -> Ignore {
-        let mut list = Vec::new();
+        let mut dirs = Vec::new();
         for d in root.ancestors().take(8) {
-            Ignore::learn(&mut list, d);
+            dirs.push(d);
             if d.join(".git").exists() {
                 break;
             }
         }
+        let mut list = Vec::new();
+        dirs.iter().rev().for_each(|d| Ignore::learn(&mut list, d));
         Ignore(list)
     }
 
