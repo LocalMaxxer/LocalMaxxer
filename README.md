@@ -506,6 +506,21 @@ It marks the model that fits best, and you can switch any time.
 
 Every reply shows its live speed and time to first token, and a context ring shows how much of the model's memory you've used.
 
+## Use Your Own Agent With It
+
+Already have a coding agent you like? Turn on **Settings > Tools > Local API** and point it at LocalMaxxer. Anything that speaks the OpenAI chat API works, with its own prompt and its own tools.
+
+<table>
+<tr><th width="200" align="left">Setting</th><th width="690" align="left">Value</th></tr>
+<tr><td><b>Base URL</b></td><td><code>http://127.0.0.1:8317/v1</code></td></tr>
+<tr><td><b>API key</b></td><td>Not needed. If your agent insists on one, type anything</td></tr>
+<tr><td><b>Model</b></td><td>The one you loaded last in LocalMaxxer, with the same context length</td></tr>
+<tr><td><b>Works with</b></td><td>Qwen 4, the model it was tested with. The other chat models should work too, except DeepSeek, which is not supported</td></tr>
+<tr><td><b>Supported</b></td><td>Streaming, tool calls, <code>reasoning_effort</code> (thinking is off without it), <code>temperature</code>, <code>top_p</code>, <code>max_tokens</code> and <code>stop</code></td></tr>
+</table>
+
+Pick a context of 32K or more before you start: agents send long prompts. The API is off until you turn it on, only programs on your own computer can reach it, and it runs as long as LocalMaxxer is open. To use another port, close LocalMaxxer and set `"apiPort"` in its `settings.json`.
+
 ## See What It Built, Instantly
 
 <p align="center"><img src="assets/screens/preview.png" width="100%" alt="Qwencraft, the Minecraft-style game Qwen 4 built, open next to the chat"></p>
@@ -595,6 +610,9 @@ No. Chats, files and bots stay on your computer. LocalMaxxer only goes online in
 
 ### How Much Context Can I Use?
 From 4K up to 1M tokens, as far as your memory allows. On an 8 GB GPU, Qwen 4 holds its pace at 256K tokens.
+
+### Can I Use LocalMaxxer With OpenCode Or Another Agent?
+Yes. Turn on the Local API and give your agent the address `http://127.0.0.1:8317/v1`. [How it works](#use-your-own-agent-with-it).
 
 ### Can I Use LocalMaxxer On A Gaming Laptop?
 Yes. Gaming laptops with an 8 GB GPU, like the RTX 4060 Laptop, are exactly what LocalMaxxer is built for. Plug in for the best speed.

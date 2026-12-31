@@ -115,6 +115,7 @@ export interface LmxBridge {
   agentSettings(patch?: Partial<AgentSettings>): Promise<AgentSettings | null>;
   chooseWorkspace(): Promise<string | null>;
   perf(patch?: { maxSpeed?: boolean; later?: boolean }): Promise<{ maxSpeed: boolean } | null>;
+  api(on?: boolean): Promise<LocalApi | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
   hubSearch(q: string): Promise<{ hits?: HubHit[]; error?: string } | null>;
@@ -167,6 +168,12 @@ export interface LmxBridge {
   blobPut(id: string, data: string): Promise<boolean>;
   blobGet(id: string): Promise<string | null>;
   blobDrop(ids: string[]): Promise<boolean>;
+}
+
+export interface LocalApi {
+  on: boolean;
+  url: string;
+  error: string | null;
 }
 
 export interface AgentSettings {

@@ -561,12 +561,13 @@ struct Say<'a> {
     call_len: usize,
     name: Option<String>,
     more: String,
+    api: bool,
 }
 
 impl Say<'_> {
     fn flush(&mut self, done: bool) {
         if self.n > 0 || done {
-            if !self.think {
+            if !self.think && !self.api {
                 crate::plan::heard(&self.text);
             }
             let mut j = Json::obj().set("type", "tokens").set("id", self.id).set("text", std::mem::take(&mut self.text)).set("count", self.n).set("think", self.think);
@@ -627,10 +628,10 @@ pub fn turn(tok: &Tokenizer, gen: &Mutex<General>, id: &str, ids: &[u32], params
     let mut at = reused;
     let mut going = true;
     if base_len > at && base_len < hold {
-        let saved = g.open_begin(&ids[..base_len]);
+        let saved = params.api.is_none() && g.open_begin(&ids[..base_len]);
         going = saved || feed_all(&mut g, &ids[at..base_len], Some(id), ids.len(), &stop)?;
         if going {
-            if !saved {
+            if !saved && params.api.is_none() {
                 g.write_begin();
             }
             g.mark(0)?;
@@ -651,7 +652,7 @@ pub fn turn(tok: &Tokenizer, gen: &Mutex<General>, id: &str, ids: &[u32], params
     let first = Instant::now();
     let shown = tok.decode(&ids[ids.len().saturating_sub(40)..]);
     let mut read = Reader::new(&any.template.text, &shown, params.tools || params.no_tools);
-    let mut say = Say { id, text: String::new(), n: 0, think: read.thinking(), last: Instant::now(), any: false, call_n: 0, call_len: 0, name: None, more: String::new() };
+    let mut say = Say { id, text: String::new(), n: 0, think: read.thinking(), last: Instant::now(), any: false, call_n: 0, call_len: 0, name: None, more: String::new(), api: params.api.is_some() };
     let mut dec = StreamDecoder::default();
     let (mut text, mut thoughts, mut found) = (String::new(), String::new(), Vec::<ToolCall>::new());
     let (mut n, mut think_n, mut cancelled, mut full, mut ended) = (0usize, 0usize, !going, false, false);
@@ -722,7 +723,9 @@ pub fn turn(tok: &Tokenizer, gen: &Mutex<General>, id: &str, ids: &[u32], params
             }
         }
         if ended {
-            events.extend(read.push("", true));
+            // Cut off by the token limit, a call is only half there. An API client would run it as if it were whole.
+            let cut = params.api.is_some() && !whole;
+            events.extend(read.push("", true).into_iter().filter(|e| !cut || !matches!(e, Ev::Calls(_))));
         }
         calm.set(read.calling());
         for e in events {
@@ -805,7 +808,7 @@ pub fn turn(tok: &Tokenizer, gen: &Mutex<General>, id: &str, ids: &[u32], params
         if ended || fed.is_empty() {
             break;
         }
-        if crate::plan::full() {
+        if params.api.is_none() && crate::plan::full() {
             break;
         }
         if stop() {
