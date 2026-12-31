@@ -650,5 +650,13 @@ mod tests {
         let f_small = gshape.forecast(&b_860m, 32768, 0.0, 0.0);
         assert_eq!(f_small.place, "gpu");
         assert!(f_small.vram > 0.0);
+
+        // Tuned models (e.g. Qwen 4 UD-Q4_K_XL, 36.6 GB) bypass built_in() and split across iGPU + RAM.
+        let qwen4 = catalog::MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
+        let q4xl = qwen4.variants.iter().find(|v| v.id == "ud_q4_k_xl_35").unwrap();
+        let qshape = crate::general::judge::Shape::listed(qwen4, q4xl);
+        let f_qwen4 = qshape.forecast(&b_860m, 32768, 0.0, 0.0);
+        assert_eq!(f_qwen4.place, "both");
+        assert!(f_qwen4.vram > 0.0);
     }
 }
