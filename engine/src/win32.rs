@@ -278,6 +278,17 @@ pub fn installed_memory() -> Option<u64> {
     None
 }
 
+pub fn igpu_carveout_bytes(_vendor_id: u32, _device_id: u32) -> (u64, u64) {
+    let installed: u64 = memory_modules().iter().map(|m| m.size_mb << 20).sum();
+    let total = memory_status().map(|s| s.total).unwrap_or(0);
+    let carve = installed.saturating_sub(total);
+    if installed > 0 && carve >= (1u64 << 30) {
+        (carve, carve)
+    } else {
+        (0, 0)
+    }
+}
+
 pub fn memory_status() -> Option<MemStatus> {
     let mut m = MEMORYSTATUSEX {
         dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,

@@ -628,3 +628,42 @@ pub fn lock_file(path: &std::path::Path) -> Option<std::fs::File> {
 pub fn card_memory_taken(_card: [u8; 8]) -> Option<u64> {
     None
 }
+
+#[cfg(target_os = "linux")]
+pub fn igpu_carveout_bytes(vendor_id: u32, device_id: u32) -> (u64, u64) {
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return (0, 0);
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let dev = e.path().join("device");
+        let hex = |f: &str| {
+            std::fs::read_to_string(dev.join(f))
+                .ok()
+                .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+        };
+        if hex("vendor") == Some(vendor_id) && hex("device") == Some(device_id) {
+            let total = std::fs::read_to_string(dev.join("mem_info_vram_total"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            if total > 0 {
+                let used = std::fs::read_to_string(dev.join("mem_info_vram_used"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                return (total, total.saturating_sub(used));
+            }
+        }
+    }
+    (0, 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn igpu_carveout_bytes(_vendor_id: u32, _device_id: u32) -> (u64, u64) {
+    (0, 0)
+}

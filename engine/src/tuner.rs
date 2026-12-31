@@ -7,6 +7,8 @@ const GIB: f64 = 1073741824.0;
 #[derive(Clone, Debug)]
 pub struct Budget {
     pub cpu_only: bool,
+    pub shared_memory: bool,
+    pub carveout_gib: f64,
     pub usable_vram_gib: f64,
     pub ram_total_gib: f64,
     pub ram_budget_gib: f64,
@@ -36,6 +38,12 @@ impl Budget {
         let gpu = hw.compute_gpu();
         let usable_vram_gib = gpu.map(|g| g.usable_vram_bytes() as f64 / GIB).unwrap_or(0.0);
         let cpu_only = gpu.is_none() || usable_vram_gib < 2.5;
+        let shared_memory = !cpu_only && gpu.is_some_and(|g| g.integrated) && !cfg!(target_os = "macos");
+        let carveout_gib = if shared_memory {
+            gpu.map(|g| g.carveout_bytes as f64 / GIB).unwrap_or(0.0)
+        } else {
+            0.0
+        };
         let ram_total_gib = hw.ram.total_bytes as f64 / GIB;
 
         let est_ram_bw = {
@@ -45,6 +53,8 @@ impl Budget {
         let gb = bench.and_then(|b| b.gpu.as_ref());
         Budget {
             cpu_only,
+            shared_memory,
+            carveout_gib,
             usable_vram_gib,
             ram_total_gib,
             ram_budget_gib: ram_budget(ram_total_gib),
@@ -112,7 +122,12 @@ fn deep_plan(v: &catalog::Variant, b: &Budget) -> Option<Plan> {
     if b.cpu_only || !crate::deepseek::fits(vram) || b.ram_total_gib < 13.0 {
         return None;
     }
-    let ram = (b.ram_total_gib * 0.75 - 4.5).clamp(1.5, 110.0);
+    let ram = if b.shared_memory {
+        let vram_from_ram = (b.usable_vram_gib - b.carveout_gib).max(0.0);
+        (b.ram_total_gib * 0.75 - 4.5 - vram_from_ram).clamp(0.0, 110.0)
+    } else {
+        (b.ram_total_gib * 0.75 - 4.5).clamp(1.5, 110.0)
+    };
     let cache = (b.usable_vram_gib - 5.9).max(0.0);
     let share = ((ram + cache) / 107.0).min(1.0);
     let high = DEEP_TOK_S.iter().rev().find(|t| ram + cache >= t.0).map(|t| t.1).unwrap_or(DEEP_TOK_S[0].1);
@@ -234,7 +249,14 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
     }
     let resident = ((cache_gib * GIB) / hot_each).floor().min(n);
     let residency = resident / n;
-    let ram_slots = ((b.ram_budget_gib * GIB - embed).max(0.0) / cold_each).min(n);
+    let vram_needed = runtime + m.kv_gb_32k + body / GIB + resident * hot_each / GIB;
+    let ram_budget_gib = if b.shared_memory {
+        let vram_from_ram = (vram_needed - b.carveout_gib).max(0.0);
+        (b.ram_budget_gib - vram_from_ram).max(0.0)
+    } else {
+        b.ram_budget_gib
+    };
+    let ram_slots = ((ram_budget_gib * GIB - embed).max(0.0) / cold_each).min(n);
     let dynamic = ram_slots >= n;
     let ram_reach = if dynamic { 1.0 } else { ((resident + ram_slots) / n).min(1.0) };
     let h_gpu = hit_rate(residency, dynamic);
@@ -274,7 +296,7 @@ fn estimate(m: &ModelSpec, hot_bpw: f64, cold_bpw: f64, body_bpw: f64, download_
         residency,
         hit_rate: h_gpu,
         ram_needed_gib: ram_needed,
-        vram_needed_gib: runtime + m.kv_gb_32k + body / GIB + resident * hot_each / GIB,
+        vram_needed_gib: vram_needed,
         download_gb,
         tok_s_low: ceil * 0.75,
         tok_s_high: ceil,
@@ -293,7 +315,8 @@ pub fn context_max(m: &ModelSpec, p: Option<&Plan>, b: &Budget) -> u32 {
     }
     let per_token = m.kv_kb_per_token * 1024.0;
     if general(m) {
-        let room = if b.cpu_only { (b.ram_total_gib - 5.0).max(1.0) * 0.4 } else { b.usable_vram_gib.max(1.0) * 0.45 } * GIB;
+        let on_cpu = b.cpu_only || p.is_some_and(|p| p.mode == "cpu-only" || p.vram_needed_gib <= 0.0);
+        let room = if on_cpu { (b.ram_total_gib - 5.0).max(1.0) * 0.4 } else { b.usable_vram_gib.max(1.0) * 0.45 } * GIB;
         return crate::general::judge::STEPS.iter().copied().filter(|s| *s <= m.max_context as usize && *s as f64 * per_token <= room).max().unwrap_or(4096) as u32;
     }
     let room = match p {
@@ -355,9 +378,11 @@ pub fn tier(hw: &HwReport, b: &Budget) -> Tier {
         "16gb+"
     };
     let ram = (hw.ram.installed_bytes as f64 / GIB).round();
+    let integrated = hw.compute_gpu().map(|g| g.integrated).unwrap_or(false);
     let headline = match gpu_class {
         _ if cfg!(target_os = "macos") => format!("{} · {ram:.0}GB unified memory", hw.cpu.brand),
         "cpu" => format!("CPU-only PC · {ram:.0}GB RAM"),
+        c if integrated => format!("{} iGPU · {ram:.0}GB RAM", c.to_uppercase()),
         c => format!("{} GPU · {ram:.0}GB RAM", c.to_uppercase()),
     };
     Tier { gpu_class, headline, primary_target: gpu_class == "8gb" }
@@ -368,7 +393,8 @@ fn warnings(hw: &HwReport, b: &Budget) -> Vec<Json> {
     let mut add = |level: &str, title: &str, text: String| {
         w.push(Json::obj().set("level", level).set("title", title).set("text", text));
     };
-    if b.measured && !b.cpu_only && b.pcie_gbs < 9.0 {
+    let integrated = hw.compute_gpu().map(|g| g.integrated).unwrap_or(false);
+    if b.measured && !b.cpu_only && !integrated && b.pcie_gbs < 9.0 {
         add(
             "info",
             "Narrow GPU link",
@@ -514,6 +540,8 @@ pub fn recommend(hw: &HwReport, bench: Option<&BenchReport>) -> Json {
 pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> String {
     let b = Budget {
         cpu_only: vram < 2.5,
+        shared_memory: false,
+        carveout_gib: 0.0,
         usable_vram_gib: vram,
         ram_total_gib: ram,
         ram_budget_gib: ram_budget(ram),
@@ -536,4 +564,99 @@ pub fn simulate(vram: f64, ram: f64, gpu_bw: f64, ram_bw: f64, pcie: f64) -> Str
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apu_budget(usable_vram_gib: f64, ram_total_gib: f64, carveout_gib: f64, shared_memory: bool) -> Budget {
+        Budget {
+            cpu_only: false,
+            shared_memory,
+            carveout_gib,
+            usable_vram_gib,
+            ram_total_gib,
+            ram_budget_gib: ram_budget(ram_total_gib),
+            gpu_bw_gbs: 70.0,
+            ram_bw_gbs: 55.0,
+            pcie_gbs: 12.0,
+            measured: true,
+        }
+    }
+
+    #[test]
+    fn shared_memory_does_not_double_count_vram_and_ram() {
+        let qwen4 = catalog::MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
+        let q8 = qwen4.variants.iter().find(|v| v.id == "q8_0").unwrap();
+
+        let b_apu = apu_budget(21.3, 58.0, 4.0, true);
+        if let Some(p) = plan_variant(qwen4, q8, &b_apu) {
+            let vram_from_ram = (p.vram_needed_gib - b_apu.carveout_gib).max(0.0);
+            assert!(
+                vram_from_ram + p.ram_needed_gib <= b_apu.ram_budget_gib + 0.05,
+                "OS RAM usage {:.2} GiB exceeded budget {:.2} GiB",
+                vram_from_ram + p.ram_needed_gib,
+                b_apu.ram_budget_gib
+            );
+        }
+
+        // On a 32 GB APU (16 GiB usable iGPU VRAM, 0.5 GiB carve-out), a 49 GB Q8_0 model
+        // must not be chosen by best_plan() and any plan must stay within OS RAM budget.
+        let b_32g_apu = apu_budget(16.0, 30.0, 0.5, true);
+        if let Some(p) = plan_variant(qwen4, q8, &b_32g_apu) {
+            assert_eq!(p.mode, "disk-assisted");
+            let vram_from_ram = (p.vram_needed_gib - b_32g_apu.carveout_gib).max(0.0);
+            assert!(vram_from_ram + p.ram_needed_gib <= b_32g_apu.ram_budget_gib + 0.05);
+        }
+        let best_32g = best_plan(qwen4, &b_32g_apu).expect("a smaller Qwen 4 variant should fit on 32 GB APU");
+        assert_ne!(best_32g.pack_id, "q8_0");
+        let best_vram_from_ram = (best_32g.vram_needed_gib - b_32g_apu.carveout_gib).max(0.0);
+        assert!(best_vram_from_ram + best_32g.ram_needed_gib <= b_32g_apu.ram_budget_gib + 0.05);
+
+        // On a 64 GB APU (21.3 GiB usable VRAM, 4 GiB carve-out), UD-Q4_K_XL fits within OS RAM.
+        let q4xl = qwen4.variants.iter().find(|v| v.id == "ud_q4_k_xl_35").unwrap();
+        let p_q4 = plan_variant(qwen4, q4xl, &b_apu).expect("UD-Q4_K_XL should fit on 64 GB APU");
+        let q4_vram_from_ram = (p_q4.vram_needed_gib - b_apu.carveout_gib).max(0.0);
+        assert!(q4_vram_from_ram + p_q4.ram_needed_gib <= b_apu.ram_budget_gib + 0.05);
+
+        // On a 128 GB Strix Halo with 96 GiB carve-out (~32 GiB OS RAM, ~74 GiB usable VRAM),
+        // Q8_0 fits all-in-vram inside the carved-out memory without penalizing OS RAM.
+        let b_strix = apu_budget(74.0, 32.0, 96.0, true);
+        let p_strix = plan_variant(qwen4, q8, &b_strix).expect("Q8_0 should fit on Strix Halo");
+        assert_eq!(p_strix.mode, "all-in-vram");
+    }
+
+    #[test]
+    fn shared_memory_general_forecast_matches_builtin_fit_check() {
+        // Large general model (53.4 GB) does not fit in built_in() on a 21.3 GiB iGPU,
+        // so forecast must fall back to CPU-only rather than planning partial GPU offload.
+        let nemochonk = catalog::MODELS.iter().find(|m| m.id == "nemochonk-nano-95b").unwrap();
+        let q4 = nemochonk.variants.iter().find(|v| v.id == "ud_q4_k_xl").unwrap();
+        let shape = crate::general::judge::Shape::listed(nemochonk, q4);
+
+        let b_860m = apu_budget(21.3, 58.0, 4.0, true);
+        let f_large = shape.forecast(&b_860m, 32768, 0.0, 0.0);
+        assert_eq!(f_large.vram, 0.0, "oversized general model on iGPU must not assume partial GPU offload");
+        assert!(matches!(f_large.place, "ram" | "disk"));
+        let best_nemo = best_plan(nemochonk, &b_860m).expect("Mistral 5 Nano should have a CPU-only plan");
+        assert_eq!(best_nemo.pack_id, "ud_iq2_xxs");
+        assert_eq!(best_nemo.mode, "cpu-only");
+
+        // Smaller general model (15.7 GB) fits completely in built_in() on a 21.3 GiB iGPU.
+        let glimmer = catalog::MODELS.iter().find(|m| m.id == "muse-glimmer-1.5-30b").unwrap();
+        let gq4 = glimmer.variants.iter().find(|v| v.id == "ud_q4_k_xl").unwrap();
+        let gshape = crate::general::judge::Shape::listed(glimmer, gq4);
+        let f_small = gshape.forecast(&b_860m, 32768, 0.0, 0.0);
+        assert_eq!(f_small.place, "gpu");
+        assert!(f_small.vram > 0.0);
+
+        // Tuned models (e.g. Qwen 4 UD-Q4_K_XL, 36.6 GB) bypass built_in() and split across iGPU + RAM.
+        let qwen4 = catalog::MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
+        let q4xl = qwen4.variants.iter().find(|v| v.id == "ud_q4_k_xl_35").unwrap();
+        let qshape = crate::general::judge::Shape::listed(qwen4, q4xl);
+        let f_qwen4 = qshape.forecast(&b_860m, 32768, 0.0, 0.0);
+        assert_eq!(f_qwen4.place, "both");
+        assert!(f_qwen4.vram > 0.0);
+    }
 }

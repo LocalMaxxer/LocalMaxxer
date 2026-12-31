@@ -1038,6 +1038,10 @@ fn borrow_usage(id: &str, to: &Path) {
 
 pub static HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+fn shared_vram_cap(avail_bytes: u64, carveout_free_bytes: u64) -> u64 {
+    avail_bytes.saturating_sub(3 << 30).saturating_add(carveout_free_bytes)
+}
+
 fn free_vram(g: &crate::hw::gpu::GpuInfo) -> u64 {
     let cap = std::env::var("LMX_CARD_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20).unwrap_or(u64::MAX);
     let told = g.usable_vram_bytes();
@@ -1045,12 +1049,27 @@ fn free_vram(g: &crate::hw::gpu::GpuInfo) -> u64 {
     if let Some(f) = free {
         ipc::log("info", format!("graphics memory: {:.2} GB may be used, {:.2} GB are free next to other programs", told as f64 / 1e9, f as f64 / 1e9));
     }
-    told.min(free.map(|f| f.max(told / 2)).unwrap_or(u64::MAX)).min(cap).saturating_sub(HELD.load(Ordering::Relaxed))
+    let shared_cap = if g.integrated && !cfg!(target_os = "macos") {
+        let (total_carve, free_carve) = crate::os::igpu_carveout_bytes(g.vendor_id, g.device_id);
+        let own = crate::hw::gpu::process_vram_usage(g.index).unwrap_or(0);
+        let carveout_free = free_carve.saturating_add(own).min(total_carve);
+        crate::os::memory_status().map(|s| shared_vram_cap(s.avail, carveout_free)).unwrap_or(u64::MAX)
+    } else {
+        u64::MAX
+    };
+    told.min(free.map(|f| f.max(told / 2)).unwrap_or(u64::MAX))
+        .min(shared_cap)
+        .min(cap)
+        .saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 fn built_in(probe: &crate::hw::HwReport, path: &Path, ids: &[u32]) -> Option<(usize, u64)> {
     let g = probe.shared_gpu()?;
-    let room = free_vram(g).min(crate::os::memory_status()?.avail.saturating_sub(3 << 30));
+    let room = if g.integrated && !cfg!(target_os = "macos") {
+        free_vram(g)
+    } else {
+        free_vram(g).min(crate::os::memory_status()?.avail.saturating_sub(3 << 30))
+    };
     let size: u64 = gguf::Model::open(path).ok()?.shards.iter().map(|s| s.file_len).sum();
     if size + size / 8 + (700 << 20) > room {
         return None;
@@ -1111,12 +1130,17 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
             a.home = path.display().to_string();
         }
         let proof = tok.encode_all(PROOF);
-        let card = if std::env::var("LMX_CPU").is_ok() { None } else { probe.compute_gpu().map(|g| (g.index, free_vram(g))).or_else(|| built_in(&probe, &path, &proof)) };
+        let direct_gpu = probe.compute_gpu().filter(|g| g.discrete || cfg!(all(target_os = "macos", target_arch = "aarch64")));
+        let card = if std::env::var("LMX_CPU").is_ok() {
+            None
+        } else {
+            direct_gpu.map(|g| (g.index, free_vram(g))).or_else(|| built_in(&probe, &path, &proof))
+        };
         let keep = crate::eyes::find(&path).map(|f| crate::sight::wants(&f)).unwrap_or(0);
         let keep = if card.is_some_and(|c| c.1 > 8 * keep) { keep } else { 0 };
         crate::eyes::reserve(card.map(|c| c.0), keep);
         let card = card.map(|(i, v)| (i, v - keep));
-        let strange = card.is_some() && probe.compute_gpu().is_some_and(|g| crate::hw::gpu::strange(g.vendor_id));
+        let strange = card.is_some() && direct_gpu.is_some_and(|g| crate::hw::gpu::strange(g.vendor_id));
         let draft = draft_file(id).or_else(|| drafter_dir(id)).filter(|_| turbo).and_then(|p| {
             let many = head.str("general.architecture").and_then(|a| head.u64(&format!("{a}.expert_count"))).unwrap_or(0) > 0;
             let need = crate::general::draft::cost(&p, general::batch_for(many, card.map(|c| c.1)));
@@ -1266,7 +1290,7 @@ pub fn load(id: &str, threads: usize, context: usize, prefer: Option<&str>, turb
                 }
             }
             None => {
-                slow = Some("no dedicated graphics card with Vulkan was found".into());
+                slow = Some("no supported Vulkan GPU was found".into());
                 None
             }
         }
@@ -5182,4 +5206,26 @@ pub fn parse_call(s: &str) -> Option<tokenizer::ToolCall> {
         args = loose_args(rest[e + 1..].split("</function>").next().unwrap_or(""));
     }
     (!name.is_empty()).then_some(tokenizer::ToolCall { name, args })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn shared_vram_cap_includes_bios_carveout() {
+        // 128 GB Strix Halo with 96 GiB carve-out (~28 GiB OS avail, ~74 GiB RADV budget):
+        // cap must not clamp below the 74 GiB RADV budget.
+        let strix_cap = shared_vram_cap(28 * GIB, 94 * GIB);
+        assert!(strix_cap >= 74 * GIB, "strix cap was {} GiB", strix_cap / GIB);
+
+        // 64 GB APU with 4 GiB carve-out under heavy RAM pressure (10 GiB avail, 3.5 GiB free carve-out):
+        assert_eq!(shared_vram_cap(10 * GIB, 3 * GIB), 10 * GIB);
+
+        // Zero carve-out with low OS available RAM: leaves 3 GiB for the OS.
+        assert_eq!(shared_vram_cap(12 * GIB, 0), 9 * GIB);
+        assert_eq!(shared_vram_cap(2 * GIB, 0), 0);
+    }
 }
