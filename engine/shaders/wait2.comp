@@ -29,7 +29,7 @@ void main() {
     uint i = 0u;
     if (total != 0u) {
         for (; i < lim; i++) {
-            if (p.mail.v[64] == p.seq) break;
+            if (p.mail.v[0] == p.seq) break;
         }
     }
     if (p.land != 0u) {

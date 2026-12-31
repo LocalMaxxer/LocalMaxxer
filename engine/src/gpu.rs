@@ -17,6 +17,7 @@ enum Mem {
     Upload,
     Readback,
     Mailbox,
+    Flag,
     Post,
 }
 
@@ -496,6 +497,13 @@ impl Gpu {
             let ti = match kind {
                 Mem::Device => find_type(&self.mem, req.memory_type_bits, vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_VISIBLE),
                 Mem::Upload => find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL),
+                Mem::Flag => {
+                    let near = coherent | vk::MemoryPropertyFlags::DEVICE_LOCAL;
+                    if !self.has_type(req.memory_type_bits, near) {
+                        return Err("the processor cannot write into the graphics memory".into());
+                    }
+                    find_type(&self.mem, req.memory_type_bits, near, vk::MemoryPropertyFlags::HOST_CACHED)
+                }
                 Mem::Mailbox if std::env::var("LMX_MAIL").is_ok_and(|v| v == "slow") => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_CACHED),
                 Mem::Mailbox | Mem::Post if !self.coherent_amd && self.has_type(req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED) => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL),
                 Mem::Mailbox | Mem::Post => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
@@ -715,6 +723,15 @@ impl Gpu {
             }
         }
         let b = self.alloc_raw(size.max(256), Mem::Mailbox)?;
+        let out = (b.addr, b.buf, b.ptr);
+        self.owned.push(b);
+        Ok(out)
+    }
+
+    /// A small buffer in the card's own memory that the processor can write into. The card polls it
+    /// without going over the bus, so it can never keep looking at an old copy of system memory.
+    pub fn flag_buffer(&mut self, size: u64) -> Result<(u64, vk::Buffer, *mut u8), String> {
+        let b = self.alloc_raw(size.max(256), Mem::Flag)?;
         let out = (b.addr, b.buf, b.ptr);
         self.owned.push(b);
         Ok(out)
