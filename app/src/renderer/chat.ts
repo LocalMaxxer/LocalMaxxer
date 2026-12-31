@@ -40,6 +40,7 @@ import { ThemePref, setThemePref, themePref } from './theme.js';
 import * as store from './store.js';
 import { SkillUse, createSkills } from './skills.js';
 import { COMPACT_ASK, GO_ON, GO_ON_TOOLS, WRAP_UP, charsOf, lastPart, plainNotes, sound, summaryNote, digest, budget, type Pace } from './compact.js';
+import { getLocale, LANGUAGES, setLocale, t, type Locale } from './i18n.js';
 
 interface Stats {
   tokens: number;
@@ -192,7 +193,7 @@ const GREETINGS: [number, number, string[]][] = [
 function greeting(): string {
   const hr = new Date().getHours();
   const set = GREETINGS.find(([a, b]) => hr >= a && hr < b)?.[2] ?? ['Ready for some local maxxing?'];
-  return set[Math.floor(Math.random() * set.length)];
+  return t(set[Math.floor(Math.random() * set.length)]);
 }
 
 function groupLabel(ts: number): string {
@@ -205,7 +206,8 @@ function groupLabel(ts: number): string {
 }
 
 function iconBtn(name: string, title: string, onclick: () => void, extra = ''): HTMLButtonElement {
-  return h('button', { class: `icon-btn ${extra}`, type: 'button', 'data-tip': title, 'aria-label': title, onclick }, icon(name, 17)) as HTMLButtonElement;
+  const tip = t(title);
+  return h('button', { class: `icon-btn ${extra}`, type: 'button', 'data-tip': tip, 'aria-label': tip, onclick }, icon(name, 17)) as HTMLButtonElement;
 }
 
 const ctxLabel = (n: number) => (n >= 1048576 ? `${n / 1048576}M` : `${n / 1024}K`);
@@ -687,7 +689,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       h('span', { class: `chip-dot ${state}` }), h('span', { class: 'chip-text' }, m ? withBits(short(m), on ? loadedVariant ?? variantOf(m.id) : variantOf(m.id)) : short(m)), icon('chevron', 13));
     const tooSmall = (s: number) => isVideoChat() && s < VIDEO_MIN_CTX;
     const ctxSel = select(
-      ctxSteps().map((s) => ({ value: String(s), label: `${ctxLabel(s)} context`, disabled: s > ctxMax() || tooSmall(s), sub: s > ctxMax() ? `Does not fit in this ${PC}’s memory` : tooSmall(s) ? 'Too small for videos: the video guide and script need about 20K' : undefined })),
+      ctxSteps().map((s) => ({ value: String(s), label: t('{ctx} context', { ctx: ctxLabel(s) }), disabled: s > ctxMax() || tooSmall(s), sub: s > ctxMax() ? t('Does not fit in this {pc}’s memory', { pc: PC }) : tooSmall(s) ? t('Too small for videos: the video guide and script need about 20K') : undefined })),
       String(contextLen()),
       (v) => {
         const n = Number(v);
@@ -702,7 +704,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         store.save('context', n);
         if (loadedId && loadedCtx !== n && !answering()) {
           loadModel(loadedId);
-          toast(`Reloading with ${ctxLabel(n)} context…`);
+          toast(t('Reloading with {ctx} context…', { ctx: ctxLabel(n) }));
         }
         renderMeter();
       },
@@ -713,7 +715,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const wsName = ws.split(/[\\/]/).filter(Boolean).pop() ?? ws;
     const canTools = m?.tools !== false;
     const tOn = chatTools() && canTools;
-    const toolsPop = !canTools ? h('button', { class: 'ctl-icon', type: 'button', disabled: true, 'data-tip': `Tools: ${short(m)} can only chat for now` }, icon('wrench', 16)) : iconPop({
+    const toolsPop = !canTools ? h('button', { class: 'ctl-icon', type: 'button', disabled: true, 'data-tip': t('Tools: {model} can only chat for now', { model: short(m) }) }, icon('wrench', 16)) : iconPop({
       icon: 'wrench', tip: tOn ? 'Tools: on' : 'Tools: off', on: tOn, off: !tOn, width: 310,
       sections: () => [{
         title: 'Tools in this chat',
@@ -737,7 +739,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         })
       : null;
     const EFFORTS: [Effort, string, string][] = [['high', 'On', 'Thinks step by step first. Slower, smarter.'], ['off', 'Off', 'Answers right away.']];
-    const thinkPop = m?.thinks === false ? h('button', { class: 'ctl-icon off', type: 'button', disabled: true, 'data-tip': `Thinking: ${short(m)} always answers right away` }, icon('brain', 16)) : iconPop({
+    const thinkPop = m?.thinks === false ? h('button', { class: 'ctl-icon off', type: 'button', disabled: true, 'data-tip': t('Thinking: {model} always answers right away', { model: short(m) }) }, icon('brain', 16)) : iconPop({
       icon: 'brain', tip: thinks ? 'Thinking: on' : 'Thinking: off', on: thinks, off: !thinks,
       sections: () => [{ title: 'Thinking', items: EFFORTS.map(([v, label, sub]) => ({ label, sub, checked: !thinks === (v === 'off'), onClick: () => { const bot = botHere(); if (bot) { bot.thinking = v !== 'off'; saveJobs(); renderControls(); return; } effort = v; store.save('effort', v); store.save('thinking', v !== 'off'); renderControls(); } })) }],
     });
@@ -849,7 +851,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     drawSend();
     renderMeter();
     renderAttach();
-    input.placeholder = isPcChat() ? (current?.messages.length ? 'Tell Qwen 4 what to do next' : 'Tell Qwen 4 what to do, like “open Notepad and write a shopping list”') : isVideoChat() ? (current?.messages.length ? 'Ask for changes to the video' : 'Describe your video') : botHere() ? `Message ${botHere()!.name}` : `Message ${m ? short(m).trim().split(/[\s_-]+/)[0] : 'the model'}`;
+    input.placeholder = isPcChat()
+      ? t(current?.messages.length ? 'Tell Qwen 4 what to do next' : 'Tell Qwen 4 what to do, like “open Notepad and write a shopping list”')
+      : isVideoChat()
+        ? t(current?.messages.length ? 'Ask for changes to the video' : 'Describe your video')
+        : t('Message {name}', { name: botHere()?.name ?? (m ? short(m).trim().split(/[\s_-]+/)[0] : 'the model') });
   }
 
   const canSkill = () => !isVideoChat() && !isPcChat() && !current?.jobId;
@@ -882,7 +888,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const sideNewBtn = h('button', { class: 'btn btn-primary side-new', 'data-tip': 'New chat', onclick: () => (sideMode === 'jobs' ? (showView('job'), maxx.newBot()) : sideMode === 'video' ? newVideo() : sideMode === 'image' ? newImage() : newChat()) }, icon('plus', 16), sideNewLabel);
   const sideTabs = h('div', { class: 'side-tabs four', role: 'tablist' });
   function renderSideTabs() {
-    const label = sideMode === 'jobs' ? 'New bot' : sideMode === 'video' ? 'New video' : sideMode === 'image' ? 'New image' : 'New chat';
+    const label = t(sideMode === 'jobs' ? 'New bot' : sideMode === 'video' ? 'New video' : sideMode === 'image' ? 'New image' : 'New chat');
     sideNewLabel.textContent = label;
     sideNewBtn.dataset.tip = label;
     const KINDS: [SideMode, string, string, string][] = [['chats', 'chat', 'Chat', 'Talk, write code, use tools'], ['image', 'image', 'Image', 'Make pictures from words'], ['video', 'film', 'Video', 'Make videos from words']];
@@ -1132,7 +1138,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           h('span', { class: 'job-text' }, h('span', { class: 'job-name' }, clipRun.prompt), h('span', { class: 'job-sub' }, 'Making…')))));
     }
     if (!list.length && !clips.length && !clipRun) {
-      chatList.append(emptyCard('video', 'No videos yet', `Describe one and it is saved as an MP4 on your ${PC}.`));
+      chatList.append(emptyCard('video', 'No videos yet', t('Describe one and it is saved as an MP4 on your {pc}.', { pc: PC })));
     }
     const isClip = (x: Chat | ClipItem): x is ClipItem => 'prompt' in x;
     const both: (Chat | ClipItem)[] = [...list, ...clips].sort((a, b) => (isClip(b) ? b.created : b.updated) - (isClip(a) ? a.created : a.updated));
@@ -1315,7 +1321,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       );
     }
     if (!images.length && !imageRun) {
-      chatList.append(emptyCard('image', 'No images yet', `Describe one and it is made on your ${PC}.`));
+      chatList.append(emptyCard('image', 'No images yet', t('Describe one and it is made on your {pc}.', { pc: PC })));
     }
     const pins = store.load<Record<string, number>>('pinnedImages', {});
     listGroups([...threads.entries()], ([tid]) => pins[tid] ?? 0, ([, list]) => list[0].created, ([tid, list]) => {
@@ -1415,7 +1421,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     if (!list.length) {
-      chatList.append(emptyCard('search', `No chats match “${query.trim()}”`));
+      chatList.append(emptyCard('search', t('No chats match “{query}”', { query: query.trim() })));
       return;
     }
     listGroups(list, (c) => c.pinned ?? 0, (c) => c.updated, (c) => {
@@ -1613,7 +1619,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function fetchVoice(st: ReturnType<typeof variantsOf>[number] | undefined, v: string) {
     const at = st && st.total > 0 ? ` ${fmt((100 * st.done) / st.total)}%` : '';
     if (!st || ['missing', 'paused', 'error'].includes(st.status)) void window.lmx.download('start', 'whisper', v);
-    toast(st?.status === 'error' ? `The voice model download stopped: ${st.error ?? 'unknown reason'}. Trying again.` : !st || st.status === 'missing' ? 'Downloading the voice model. Voice typing works when it is done.' : st.status === 'paused' ? 'Resuming the voice model download.' : `The voice model is still downloading.${at}`);
+    toast(st?.status === 'error' ? t('The voice model download stopped: {error}. Trying again.', { error: st.error ?? 'unknown reason' }) : !st || st.status === 'missing' ? 'Downloading the voice model. Voice typing works when it is done.' : st.status === 'paused' ? 'Resuming the voice model download.' : t('The voice model is still downloading.{at}', { at }));
   }
   function dictation(begin: () => (text: string) => void): HTMLButtonElement {
     const btn = h('button', { class: 'mic-btn', type: 'button', 'data-tip': 'Talk instead of typing', 'aria-label': 'Voice typing' }, icon('mic', 18)) as HTMLButtonElement;
@@ -1629,13 +1635,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         const s = Math.floor((Date.now() - rec.started) / 1000);
         const lvl = Math.min(1, rec.level() * 9);
         btn.replaceChildren(h('span', { class: 'mic-dot', style: { transform: `scale(${(1 + lvl * 0.9).toFixed(2)})` } }), h('span', { class: 'mic-time' }, `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`));
-        btn.dataset.tip = 'Stop and turn speech into text (Esc cancels)';
+        btn.dataset.tip = t('Stop and turn speech into text (Esc cancels)');
       } else if (transcribing) {
         btn.replaceChildren(h('span', { class: 'spinner-sm' }));
-        btn.dataset.tip = 'Turning speech into text…';
+        btn.dataset.tip = t('Turning speech into text…');
       } else {
         btn.replaceChildren(icon('mic', 18));
-        btn.dataset.tip = voiceVariant() === 'off' ? 'Voice typing: pick a voice model in Settings' : 'Talk instead of typing';
+        btn.dataset.tip = t(voiceVariant() === 'off' ? 'Voice typing: pick a voice model in Settings' : 'Talk instead of typing');
       }
       if (turned) fitVideo();
     };
@@ -1661,7 +1667,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }
           put(text);
         } catch (err) {
-          toast(`Voice typing failed: ${err instanceof Error ? err.message : String(err)}`);
+          toast(t('Voice typing failed: {error}', { error: err instanceof Error ? err.message : String(err) }));
         } finally {
           transcribing = false;
           draw();
@@ -1692,7 +1698,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         draw();
       } catch (err) {
         const name = err instanceof DOMException ? err.name : '';
-        toast(name === 'NotFoundError' ? `No microphone was found on this ${PC}. Plug one in to use voice typing.` : name === 'NotAllowedError' ? window.lmx.platform === 'win32' ? 'The microphone is blocked. Allow desktop apps to use it in Windows Settings → Privacy → Microphone.' : window.lmx.platform === 'darwin' ? 'The microphone is blocked. Allow LocalMaxxer in System Settings → Privacy & Security → Microphone.' : 'The microphone is blocked. Allow it in your sound settings.' : 'LocalMaxxer could not start the microphone.');
+        toast(name === 'NotFoundError' ? t('No microphone was found on this {pc}. Plug one in to use voice typing.', { pc: PC }) : name === 'NotAllowedError' ? window.lmx.platform === 'win32' ? 'The microphone is blocked. Allow desktop apps to use it in Windows Settings → Privacy → Microphone.' : window.lmx.platform === 'darwin' ? 'The microphone is blocked. Allow LocalMaxxer in System Settings → Privacy & Security → Microphone.' : 'The microphone is blocked. Allow it in your sound settings.' : 'LocalMaxxer could not start the microphone.');
       }
     };
     btn.addEventListener('mousedown', (e) => e.preventDefault());
@@ -1835,7 +1841,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (empty && current?.jobId) {
       const b = jobs.find((x) => x.id === current!.jobId);
       heroMark.replaceChildren(b ? botAvatar(b.look, maxx.mood(b.id), 76) : logo(48));
-      greetEl.textContent = b ? `Hi, I am ${b.name}` : withName(hello);
+      greetEl.textContent = b ? t('Hi, I am {name}', { name: b.name }) : withName(hello);
       heroSub.replaceChildren(h('p', { class: 'sub' }, b && ruler(b, cycles) ? `I work in the cycle “${ruler(b, cycles)!.name}”. Take me out of it to run me alone.` : b?.prompt.trim() || b?.skill ? 'Press Run or ask me something.' : 'I need a job first.'));
       if (composer.parentElement !== chatView) chatView.append(composer);
       return;
@@ -1846,17 +1852,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       const vid = isVideoChat();
       const here = !!m && (haveModel() || variantsOf(m.id).some((v) => v.status === 'done'));
       const ready = !m || here || store.load<string | null>('offerOff', null) === m.id;
-      greetEl.textContent = vid ? 'What video should we make?' : withName(hello);
+      greetEl.textContent = vid ? t('What video should we make?') : withName(hello);
       chatView.classList.toggle('video-mode', vid);
       heroSub.replaceChildren(
         vid && ready
-          ? h('div', { class: 'vid-start' }, h('p', { class: 'sub' }, m && here ? `${short(m)} running privately on your ${PC}` : 'Pick a model to start'), engineSeg('qwen', setVideoEngine))
+          ? h('div', { class: 'vid-start' }, h('p', { class: 'sub' }, m && here ? t('{model} running privately on your {pc}', { model: short(m), pc: PC }) : t('Pick a model to start')), engineSeg('qwen', setVideoEngine))
           : ready
-          ? h('p', { class: 'sub' }, m && here ? `${short(m)} running privately on your ${PC}` : 'Pick a model to start')
+          ? h('p', { class: 'sub' }, m && here ? t('{model} running privately on your {pc}', { model: short(m), pc: PC }) : t('Pick a model to start'))
           : h('div', { class: 'card dl-card' },
               iconBtn('close', 'Close', () => { store.save('offerOff', m.id); renderAll(); }, 'sm dl-close'),
-              h('div', { class: 'dl-title' }, `Download ${m.name} to ${isVideoChat() ? 'make videos' : 'start chatting'}`),
-              h('div', { class: 'dl-sub' }, `It is saved on this ${PC} and checked for integrity before it is used.`),
+              h('div', { class: 'dl-title' }, t(isVideoChat() ? 'Download {name} to make videos' : 'Download {name} to start chatting', { name: m.name })),
+              h('div', { class: 'dl-sub' }, t('It is saved on this {pc} and checked for integrity before it is used.', { pc: PC })),
               downloadPanel(m.id, { prefer: m.plan?.pack }),
             ),
       );
@@ -2130,7 +2136,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['look', 'palette', 'Appearance'],
     ['chats', 'chat', 'Chats'],
     ['storage', 'folder', 'Storage'],
-    ['pc', 'cpu', `This ${PC}`],
+    ['pc', 'cpu', t('This {pc}', { pc: PC })],
   ];
 
   function memBar(label: string, usedMb: number | null, totalGb: number | null, note: string): HTMLElement {
@@ -2416,13 +2422,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       sec('about', 'info', 'Version & Updates', updateRow()),
       sec('model', 'memory', 'Model & memory',
         h('div', { class: 'card set-card' },
-          setRow(lm ? `${lm.name} is loaded` : loading ? 'Loading…' : 'No model loaded', lm ? `${vlabel(lm.id)} · ${ctxLabel(loadedCtx)} context${inTurbo(lm.id) && turboOf(lm.id) ? ' · Turbo on' : ''}` : 'Loads automatically when you send a message.', loadSw),
+          setRow(lm ? t('{name} is loaded', { name: lm.name }) : loading ? 'Loading…' : 'No model loaded', lm ? `${vlabel(lm.id)} · ${t('{ctx} context', { ctx: ctxLabel(loadedCtx) })}${inTurbo(lm.id) && turboOf(lm.id) ? t(' · Turbo on') : ''}` : 'Loads automatically when you send a message.', loadSw),
           h('div', { class: 'mem-grid' },
             memBar('RAM', mem.ram_mb, ctx.hw.ram.total_gb, 'Model files and working memory used by the engine'),
             memBar('Graphics memory', mem.vram_mb, g ? g.vram_gb : null, gpuOff ? `Not used: ${gpuOff}` : 'Model layers and the expert cache on the GPU'),
           ),
-          setRow('Maximum speed', maxSpeed ? `On, for every model. Turn it off if your ${PC} gets too loud or hot.` : 'Off: quieter and cooler, but slower, most of all with long prompts.', h('button', {
-            class: `switch ${maxSpeed ? 'on' : ''}`, role: 'switch', 'aria-checked': String(maxSpeed), type: 'button', 'data-tip': `Turn ${maxSpeed ? 'off' : 'on'}. ${lm ? `${short(lm)} is offloaded and loads again.` : 'The engine restarts.'}`,
+          setRow('Maximum speed', maxSpeed ? t('On, for every model. Turn it off if your {pc} gets too loud or hot.', { pc: PC }) : 'Off: quieter and cooler, but slower, most of all with long prompts.', h('button', {
+            class: `switch ${maxSpeed ? 'on' : ''}`, role: 'switch', 'aria-checked': String(maxSpeed), type: 'button', 'data-tip': maxSpeed
+              ? t('Turn off. {detail}', { detail: lm ? t('{name} is offloaded and loads again.', { name: short(lm) }) : t('The engine restarts.') })
+              : t('Turn on. {detail}', { detail: lm ? t('{name} is offloaded and loads again.', { name: short(lm) }) : t('The engine restarts.') }),
             onclick: () => void setSpeed(),
           }, h('span', { class: 'knob' }))),
           setRow('Turn the model off when idle', 'Frees all its memory after a quiet period. It reloads on your next message.',
@@ -2434,7 +2442,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
-          setRow('Voice typing', `Talk instead of typing: the mic button in the chat box turns your speech into text, fully on this ${PC}.`, select([
+          setRow('Voice typing', t('Talk instead of typing: the mic button in the chat box turns your speech into text, fully on this {pc}.', { pc: PC }), select([
             { value: 'off', label: 'Off' },
             { value: 'base', label: 'Whisper Base', sub: '148 MB · fastest, good for clear speech' },
             { value: 'small', label: 'Whisper Small', sub: '488 MB · more accurate, still quick' },
@@ -2451,7 +2459,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             [['auto', 'Auto-detect'], ['en', 'English'], ['es', 'Spanish'], ['de', 'German'], ['fr', 'French'], ['it', 'Italian'], ['pt', 'Portuguese'], ['nl', 'Dutch'], ['pl', 'Polish'], ['ru', 'Russian'], ['uk', 'Ukrainian'], ['sr', 'Serbian'], ['hr', 'Croatian'], ['tr', 'Turkish'], ['ar', 'Arabic'], ['hi', 'Hindi'], ['zh', 'Chinese'], ['ja', 'Japanese'], ['ko', 'Korean']].map(([value, label]) => ({ value, label })),
             store.load<string>('voiceLang', 'auto'), (v) => store.save('voiceLang', v), { cls: 'sel-plain', width: 220 })),
           voiceSettings(),
-          h('div', { class: 'set-note' }, icon('info', 14), `Press the mic in the chat box to talk, and press it again to stop. Speech is turned into text on this ${PC} and never leaves it.`),
+          h('div', { class: 'set-note' }, icon('info', 14), t('Press the mic in the chat box to talk, and press it again to stop. Speech is turned into text on this {pc} and never leaves it.', { pc: PC })),
         ),
       ),
       sec('agent', 'agent', 'Tools',
@@ -2460,7 +2468,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             class: `switch ${toolsOn ? 'on' : ''}`, role: 'switch', 'aria-checked': String(toolsOn), type: 'button',
             onclick: () => { toolsOn = !toolsOn; renderControls(); renderModels(); },
           }, h('span', { class: 'knob' }))),
-          setRow('Search engine', `Used when the AI searches the web. Searches go from this ${PC} straight to that site. If one does not answer, the next one is used.`, select([
+          setRow('Search engine', t('Used when the AI searches the web. Searches go from this {pc} straight to that site. If one does not answer, the next one is used.', { pc: PC }), select([
             { value: 'mixed', label: 'Mixed', sub: 'Takes turns between all four' },
             { value: 'google', label: 'Google' },
             { value: 'duckduckgo', label: 'DuckDuckGo' },
@@ -2504,7 +2512,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
                     return null;
                   }
                   if (r.unsaved) return 'Your chats could not be saved without the lock. Free some space, then try again.';
-                  return r.wipe ? 'Too many wrong PINs. Erasing everything…' : `Wrong PIN. ${r.left} ${r.left === 1 ? 'try' : 'tries'} left before everything is erased.`;
+                  return r.wipe ? t('Too many wrong PINs. Erasing everything…') : t(r.left === 1 ? 'Wrong PIN. {left} try left before everything is erased.' : 'Wrong PIN. {left} tries left before everything is erased.', { left: r.left });
                 });
                 if (ok) toast('App lock is off.');
               }
@@ -2514,17 +2522,21 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           store.vaultOn() ? setRow('Lock now', 'Closes your chats until the PIN is entered again.', h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => { store.flushNow(); window.setTimeout(() => void window.lmx.lockNow(), 450); } }, icon('lock', 14), 'Lock')) : null,
         ),
         h('div', { class: 'card set-card danger-card' },
-          setRow('Panic: erase everything', `Deletes every downloaded model, all chats and bots, the agent browser profile, settings and caches from this ${PC}, then restarts LocalMaxxer like new. Files made by AI models in your folders stay.`, h('button', { class: 'btn btn-sm btn-danger', type: 'button', disabled: answering(), onclick: () => void confirmPanic() }, icon('alert', 14), 'Erase everything')),
+          setRow('Panic: erase everything', t('Deletes every downloaded model, all chats and bots, the agent browser profile, settings and caches from this {pc}, then restarts LocalMaxxer like new. Files made by AI models in your folders stay.', { pc: PC }), h('button', { class: 'btn btn-sm btn-danger', type: 'button', disabled: answering(), onclick: () => void confirmPanic() }, icon('alert', 14), 'Erase everything')),
         ),
       ),
       sec('look', 'palette', 'Appearance',
         h('div', { class: 'card set-card' },
           setRow('Theme', null, select([{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }], themePref() === 'light' ? 'light' : 'dark', (v) => setThemePref(v as ThemePref), { cls: 'sel-plain' })),
+          setRow('Display language', 'Choose the language of the interface. LocalMaxxer reloads when you change it.', select(LANGUAGES, getLocale(), (v) => {
+            setLocale(v as Locale);
+            window.location.reload();
+          }, { cls: 'sel-plain', width: 220 })),
         ),
       ),
       sec('chats', 'chats', 'Chats',
         h('div', { class: 'card set-card' },
-          setRow(chats.length ? `${chats.length} chat${chats.length === 1 ? '' : 's'} saved on this ${PC}` : 'No saved chats', 'Chats never leave this computer.', clearBtn),
+          setRow(chats.length ? t(chats.length === 1 ? '{count} chat saved on this {pc}' : '{count} chats saved on this {pc}', { count: chats.length, pc: PC }) : 'No saved chats', 'Chats never leave this computer.', clearBtn),
         ),
       ),
       sec('storage', 'folder', 'Storage',
@@ -2642,12 +2654,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       notes.classList.toggle('hidden', !news);
       notes.textContent = news ? upd!.notes : '';
       side.replaceChildren(...(
-        stage === 'load' ? [state('', total ? `${fmt(pct)}% · ${mb(done)} of ${mb(total)} MB` : 'Downloading')]
+        stage === 'load' ? [state('', total ? t('{percent}% · {done} of {total} MB', { percent: fmt(pct), done: mb(done), total: mb(total) }) : 'Downloading')]
         : stage === 'install' ? [state('new', 'Installing. LocalMaxxer restarts by itself.')]
         : stage === 'check' ? [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: true }, h('span', { class: 'spinner-xs' }), 'Checking')]
         : error ? [state('bad', error), h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void (upd?.newer && upd.installable ? install() : check()) }, icon('refresh', 14), 'Try again')]
-        : upd?.newer && upd.asset && upd.installable ? [state('new', `Version ${upd.latest} is here`), h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => void install() }, icon('download', 14), `Update · ${mb(upd.asset.size)} MB`)]
-        : upd?.newer ? [state('new', `Version ${upd.latest} is here. ${window.lmx.platform === 'darwin' ? 'Download it and drag it to Applications to get it.' : 'Run the installer again to get it.'}`), again()]
+        : upd?.newer && upd.asset && upd.installable ? [state('new', t('Version {version} is here', { version: upd.latest ?? '' })), h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => void install() }, icon('download', 14), t('Update · {size} MB', { size: mb(upd.asset.size) }))]
+        : upd?.newer ? [state('new', t(window.lmx.platform === 'darwin' ? 'Version {version} is here. Download it and drag it to Applications to get it.' : 'Version {version} is here. Run the installer again to get it.', { version: upd.latest ?? '' })), again()]
         : upd ? [state('ok', icon('check', 14) as unknown as Node, 'Up to date'), again()]
         : [h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void check() }, icon('refresh', 14), 'Check for updates')]
       ));
@@ -2908,7 +2920,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     if (!(await microphones()).length) {
-      toast(`No microphone was found on this ${PC}. Plug one in to use PC Maxxer (Voice).`);
+      toast(t('No microphone was found on this {pc}. Plug one in to use PC Maxxer (Voice).', { pc: PC }));
       return;
     }
     if (answering() || imageRun) {
@@ -3049,7 +3061,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (sendBtn.classList.contains('busy') === busy) return;
     sendBtn.replaceChildren(icon(busy ? 'stop' : 'send', 18));
     sendBtn.classList.toggle('busy', busy);
-    sendBtn.dataset.tip = busy ? 'Stop' : 'Send (Enter)';
+    sendBtn.dataset.tip = t(busy ? 'Stop' : 'Send (Enter)');
   }
 
   async function submit() {
@@ -3070,7 +3082,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     const m = model();
     if (!m || !haveModel()) {
-      toast(`Download ${short(m)} first — open Models to get it.`);
+      toast(t('Download {name} first — open Models to get it.', { name: short(m) }));
       return;
     }
     if (isPcChat()) {
@@ -3086,7 +3098,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       }
     }
     if (isVideoChat() && m.tools === false) {
-      toast(`${short(m)} cannot make videos. Switch to Qwen 4 in the model picker.`);
+      toast(t('{model} cannot make videos. Switch to Qwen 4 in the model picker.', { model: short(m) }));
       return;
     }
     if (isVideoChat() && !current) {
@@ -3103,7 +3115,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (eyes && eyes.status !== 'done') {
         const on = running(eyes);
         if (!on) void window.lmx.download('start', eyes.model, eyes.variant);
-        toast(on ? `Vision is still downloading: ${Math.floor((100 * eyes.done) / Math.max(1, eyes.total))}%` : `Vision is downloading first (${sizeWord(eyes.total)}). Send your picture again when it is done.`);
+        toast(on ? t('Vision is still downloading: {percent}%', { percent: Math.floor((100 * eyes.done) / Math.max(1, eyes.total)) }) : t('Vision is downloading first ({size}). Send your picture again when it is done.', { size: sizeWord(eyes.total) }));
         return;
       }
     }
@@ -4267,13 +4279,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ring.setAttribute('class', 'ring');
     ring.innerHTML = `<circle cx="9" cy="9" r="${r}" class="ring-bg"/><circle cx="9" cy="9" r="${r}" class="ring-fg" stroke-dasharray="${(frac * circ).toFixed(2)} ${circ.toFixed(2)}" transform="rotate(-90 9 9)"/>`;
     const k = (n: number) => (n >= 1000 ? `${fmt(n / 1000, n >= 100000 ? 0 : 1)}K` : String(n));
-    const label = current?.summary && !current.ctxUsed ? 'compacted' : used ? `${k(used)} / ${ctxLabel(total)}` : `0 / ${ctxLabel(total)}`;
+    const label = current?.summary && !current.ctxUsed ? t('compacted') : used ? `${k(used)} / ${ctxLabel(total)}` : `0 / ${ctxLabel(total)}`;
     ctxRing.replaceChildren(ring, h('span', null, label));
     ctxRing.classList.toggle('warn', frac >= 0.8);
     ctxRing.classList.toggle('full', frac >= 0.95);
     ctxRing.title = current?.messages.length
-      ? `${fmt(used)} of ${fmt(total)} tokens of context used (${fmt(frac * 100)}%)`
-      : 'How much of the context this chat uses';
+      ? t('{used} of {total} tokens of context used ({percent}%)', { used: fmt(used), total: fmt(total), percent: fmt(frac * 100) })
+      : t('How much of the context this chat uses');
     (ctxRing as HTMLButtonElement).disabled = false;
   }
   const ctxMenu = h('div', { class: 'ipop-menu ctx-pop hidden' });
@@ -4327,9 +4339,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       h('div', { class: 'ctx-pop-top' },
         h('div', { class: 'cx-ring-wrap sm' }, big, h('div', { class: 'cx-ring-mid' }, h('div', { class: 'cx-pct' }, `${fmt(frac * 100)}%`), h('div', { class: 'cx-pct-sub' }, 'used'))),
         h('div', { class: 'ctx-pop-text' },
-          h('div', { class: 'ctx-pop-big' }, `${fmt(used)} / ${fmt(total)} tokens`),
-          h('div', { class: 'ctx-pop-sub' }, `${fmt(Math.max(0, total - used))} tokens left in this chat`),
-          last ? h('div', { class: 'ctx-pop-sub' }, `Last reply reused ${fmt((100 * (last.prefilled_tokens ?? 0)) / Math.max(1, last.prompt_tokens))}% from cache`) : null,
+          h('div', { class: 'ctx-pop-big' }, t('{used} / {total} tokens', { used: fmt(used), total: fmt(total) })),
+          h('div', { class: 'ctx-pop-sub' }, t('{count} tokens left in this chat', { count: fmt(Math.max(0, total - used)) })),
+          last ? h('div', { class: 'ctx-pop-sub' }, t('Last reply reused {percent}% from cache', { percent: fmt((100 * (last.prefilled_tokens ?? 0)) / Math.max(1, last.prompt_tokens)) })) : null,
         ),
       ),
       ...(split ? [split] : []),
@@ -4363,12 +4375,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     compactBar.classList.remove('hidden');
     if (compacting) {
-      compactBar.replaceChildren(h('span', { class: 'spinner-sm' }), h('span', null, `Compacting this chat… ${active!.tokens ? `${fmt(active!.tokens)} tokens` : active!.fold?.read ? `reading ${active!.fold.read}%` : ''}`));
+      compactBar.replaceChildren(h('span', { class: 'spinner-sm' }), h('span', null, t('Compacting this chat… {detail}', { detail: active!.tokens ? t('{count} tokens', { count: fmt(active!.tokens) }) : active!.fold?.read ? t('reading {percent}%', { percent: active!.fold.read }) : '' })));
       return;
     }
     compactBar.replaceChildren(
       icon(cut ? 'alert' : 'info', 15),
-      h('span', { class: 'compact-text' }, cut ? 'The context is full, so the last reply was cut off. Compact the chat to keep going.' : `This chat uses ${fmt((100 * used) / contextLen())}% of its context. Compact it to keep going smoothly.`),
+      h('span', { class: 'compact-text' }, cut ? 'The context is full, so the last reply was cut off. Compact the chat to keep going.' : t('This chat uses {percent}% of its context. Compact it to keep going smoothly.', { percent: fmt((100 * used) / contextLen()) })),
       h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => c && compact(c) }, icon('compress', 14), cut ? 'Compact and continue' : 'Compact chat'),
     );
   }

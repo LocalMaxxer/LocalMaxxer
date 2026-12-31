@@ -2,6 +2,10 @@
   <img src="assets/hero.webp" width="100%" alt="LocalMaxxer starting up, then Qwen 4 checking a folder, finding out why a game server drops players, fixing it, testing it with 10,000 players and summing it up">
 </p>
 
+<p align="center">
+  <a href="README.md">English</a> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a>
+</p>
+
 <h1 align="center">LocalMaxxer: Qwen 4 At 100 tok/s And DeepSeek V4.1 At 30 tok/s On An 8 GB GPU</h1>
 
 <p align="center">

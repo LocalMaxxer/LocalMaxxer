@@ -1,3 +1,5 @@
+import { t } from './i18n.js';
+
 type Child = Node | string | number | null | undefined | false;
 type Attrs = Record<string, unknown> | null;
 
@@ -19,17 +21,23 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs?: Attrs, 
       else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v as EventListener);
       else if (k === 'style' && typeof v === 'object') {
         for (const [sk, sv] of Object.entries(v as Record<string, unknown>)) el.style.setProperty(sk, String(sv));
-      } else el.setAttribute(k, v === true ? '' : String(v));
+      } else if (typeof v === 'string' && TRANSLATED_ATTRS.has(k)) el.setAttribute(k, t(v));
+      else el.setAttribute(k, v === true ? '' : String(v));
     }
   }
   append(el, children);
   return el;
 }
 
+const TRANSLATED_ATTRS = new Set(['title', 'placeholder', 'aria-label', 'data-tip', 'alt']);
+
 export function append(el: Node, children: (Child | Child[])[]): void {
+  const tag = (el as Element).tagName;
+  const translate = tag !== 'CODE' && tag !== 'PRE' && tag !== 'TEXTAREA' && tag !== 'SCRIPT' && tag !== 'STYLE';
   for (const c of children.flat()) {
     if (c === null || c === undefined || c === false) continue;
-    el.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(String(c)) : c);
+    const text = String(c);
+    el.appendChild(typeof c === 'string' || typeof c === 'number' ? document.createTextNode(translate ? t(text) : text) : c);
   }
 }
 

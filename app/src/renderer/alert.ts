@@ -1,6 +1,7 @@
 import { Look, botAvatar } from './botface.js';
 import { logo } from './dom.js';
 import { logo3d } from './figure3d.js';
+import { t } from './i18n.js';
 
 interface AlertData {
   id: string;
@@ -118,7 +119,7 @@ function keyRow(): HTMLElement {
     b.addEventListener('click', fn);
     return b;
   };
-  box.append(key('', 'Exit', 'Esc', () => leave(bridge.close)), key('main', 'Chat', 'Enter', () => leave(bridge.open)));
+  box.append(key('', t('Exit'), 'Esc', () => leave(bridge.close)), key('main', t('Chat'), 'Enter', () => leave(bridge.open)));
   return box;
 }
 
