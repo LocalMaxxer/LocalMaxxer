@@ -3992,7 +3992,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 }
                 if far && research_over(web_used, web_from) {
                     refused += 1;
-                    let o = skip_tool(&id, &cid, call, "Research limit reached", if engine.deep.is_some() || small { "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm." } else { "The research limit is reached, so this was not run. Do not search or browse again. Answer the user now with what you found, and say briefly what you could not confirm." });
+                    let o = skip_tool(&id, &cid, call, "Research limit reached", "The research limit is reached, so this was not run. Do not search or browse again. If the user also asked for a file or a change, do that now with what you have, the file tools still work. Then answer, and say briefly what you could not confirm.");
                     messages.push(ChatMessage::new("tool", o.model));
                     continue;
                 }
@@ -4103,7 +4103,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                         force_answer = force_answer || !hands;
                         o.model.push_str(if hands { "\n\n[That is enough from the web. Now do the rest of the request with it, then answer.]" } else { "\n\n[That is enough from the web. Answer the user now.]" });
                     } else if over {
-                        o.model.push_str(if engine.deep.is_some() || small { "\n\n[Research limit reached. Do not search or browse again. If the user also asked for a file or a change, do that now with what you found, then answer.]" } else { "\n\n[Research limit reached. Answer the user now with what you found. Do not search or browse again.]" });
+                        o.model.push_str("\n\n[Research limit reached. Do not search or browse again. If the user also asked for a file or a change, do that now with what you found, then answer.]");
                     } else {
                         o.model.push_str(&if free { format!("\n\n[Web lookups so far: {web_used}. Answer as soon as everything the user asked for is covered. As long as something is open, go on.]") } else { format!("\n\n[Web lookups used: {web_used} of {}. Answer as soon as you have enough.]", cfg.web_max) });
                     }
@@ -4288,7 +4288,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
                 }
             }
             turned += (refused > 0 && ran == 0) as usize;
-            if turned > if engine.deep.is_some() || small { 1 } else { 0 } {
+            if turned > 1 {
                 force_answer = true;
             }
         }
