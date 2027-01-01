@@ -1,11 +1,11 @@
 import type { EngineMsg } from './agent.js';
 
 export const COMPACT_ASK =
-  'Write a compact summary of our whole conversation so far, so we can keep going with less context. Keep it under 400 words and start with what is still open. Write plain notes in English, not a reply to me, with these parts: Goal (what I am trying to do and how I want it). Done (what is finished, with exact file names and paths, commands that were run and what came out). Open (what I asked for that is not done yet, and the exact next step; write “nothing” when everything I asked for is finished). Facts (decisions, names, numbers, errors and anything else that is still needed; copy short code exactly, for long code keep its structure and the parts still being changed). Leave out greetings and anything that no longer matters.';
+  'Write a compact technical handoff of our conversation so far so work can continue seamlessly in a fresh context window. Keep it under 650 words and put what is still open near the top. Write plain structured notes in English, not a reply to me, with these sections:\n- Goal: what the user is trying to build/analyze/solve and any constraints.\n- Stage & Progress: current stage/milestone, what is complete, and any on-disk plan/progress files (e.g. .localmaxxer/PROGRESS.md).\n- Done: verified outcomes, exact file paths created/modified, commands/tests run and their observed outputs.\n- Open & Immediate Next Step: unfinished work, failing checks, active remote task IDs/status, and the exact next tool call to run first.\n- Technical Facts: exact hex addresses/offsets, symbol/function names, struct layouts, tool paths, build/test commands, decisions, and dead ends already ruled out (preserve exact identifiers and numbers; do not generalize them away).\nLeave out greetings and obsolete chatter.';
 
 export const GO_ON = 'Continue exactly where you left off and finish what I asked for. Do not repeat what is already there.';
 
-export const GO_ON_TOOLS = 'Go on with what I asked for. Everything under Done is finished and correct, so do not read or check those files again. If nothing is open any more, tell me in one or two sentences that it is done.';
+export const GO_ON_TOOLS = 'Continue the original request immediately from the checkpoint above using your tools. Do not ask permission to continue and do not re-read files or repeat checks that are already verified unless they changed. Finish the open work and verify the outcomes with real tool output before reporting completion.';
 
 export const WRAP_UP = 'Tell me in two or three sentences what is finished and what is still open. Do not use tools now.';
 
@@ -20,12 +20,12 @@ const between = (low: number, x: number, high: number): number => Math.round(Mat
 
 export function budget(p: Pace, room: number): { write: number; notes: number; keep: number; ask: number; most: number; ms: number } {
   return {
-    write: between(200, p.write * 15, Math.min(1000, room / 6)),
-    notes: between(1800, p.read * 30, Math.min(9000, room * 0.8)),
-    keep: between(300, p.read * 10, Math.min(6000, room * 0.2)),
+    write: between(260, p.write * 18, Math.min(1400, room / 5)),
+    notes: between(2200, p.read * 32, Math.min(12000, room * 0.8)),
+    keep: between(400, p.read * 12, Math.min(8000, room * 0.25)),
     ask: between(1500, p.read * 30, Math.min(9000, room * 0.8)),
-    most: between(500, p.read * 8, 4000),
-    ms: between(45_000, (200 / p.write + 900 / p.read) * 2000, 120_000),
+    most: between(600, p.read * 8, 4500),
+    ms: between(45_000, (240 / p.write + 900 / p.read) * 2000, 120_000),
   };
 }
 
@@ -53,11 +53,29 @@ export function sound(text: string): boolean {
 }
 
 export function plainNotes(list: EngineMsg[]): string {
-  const before = list.filter((m) => m.role === 'system').map((m) => cut(m.content, 2400));
-  const asked = list.filter((m) => m.role === 'user').slice(-12).map((m) => `- ${cut(m.content.replace(/\s+/g, ' ').trim(), 400)}`);
-  const did = [...new Set(list.flatMap((m) => m.tool_calls ?? []).map((c) => `- ${c.name} ${cut(String(c.args?.path ?? c.args?.command ?? c.args?.query ?? c.args?.url ?? ''), 160)}`.trim()))].slice(-20);
+  const before = list.filter((m) => m.role === 'system').map((m) => cut(m.content, 3200));
+  const asked = list.filter((m) => m.role === 'user').slice(-12).map((m) => `- ${cut(m.content.replace(/\s+/g, ' ').trim(), 450)}`);
+  const edited = new Set<string>();
+  const did: string[] = [];
+  for (const g of groupsOf(list.filter((m) => m.role !== 'system' && m.role !== 'user'))) {
+    (g[0].tool_calls ?? []).forEach((c, i) => {
+      const target = String(c.args?.path ?? c.args?.command ?? c.args?.query ?? c.args?.url ?? '').trim();
+      if ((c.name === 'write' || c.name === 'edit' || c.name === 'write_file' || c.name === 'edit_file') && c.args?.path) {
+        edited.add(String(c.args.path));
+      }
+      const res = cut(String(g[i + 1]?.content ?? '').replace(/\s+/g, ' ').trim(), 160);
+      const entry = `- ${c.name} ${cut(target, 160)}${res ? ` -> ${res}` : ''}`.trim();
+      if (!did.includes(entry)) did.push(entry);
+    });
+  }
   const last = [...list].reverse().find((m) => m.role === 'assistant' && m.content.trim())?.content.trim();
-  return [...before, asked.length ? `What the user asked, oldest first:\n${asked.join('\n')}` : '', did.length ? `Tools used:\n${did.join('\n')}` : '', last ? `The last answer:\n${cut(last, 1200)}` : ''].filter(Boolean).join('\n\n');
+  return [
+    ...before,
+    asked.length ? `What the user asked, oldest first:\n${asked.join('\n')}` : '',
+    edited.size ? `Files written or edited:\n${[...edited].slice(-25).map((p) => `- ${p}`).join('\n')}` : '',
+    did.length ? `Recent tool actions and results:\n${did.slice(-24).join('\n')}` : '',
+    last ? `Latest assistant analysis:\n${cut(last, 1600)}` : '',
+  ].filter(Boolean).join('\n\n');
 }
 
 function groupsOf(list: EngineMsg[]): EngineMsg[][] {
