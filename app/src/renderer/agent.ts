@@ -370,16 +370,18 @@ export function isSubAgentStep(s: Step): boolean {
 }
 
 function shortRemoteModel(raw: string): string {
-  return raw
+  const stem = raw
     .replace(/\.gguf$/i, '')
-    .replace(/-0000\d-of-0000\d$/i, '')
-    .replace(/[-_]((?:UD-)?(?:IQ|Q)\d(?:_[A-Za-z0-9]+)*|MXFP\d|FP16|BF16|F16)$/i, '')
+    .replace(/-\d{5}-of-\d{5}$/i, '');
+  const quant = /[-_]((?:UD-)?(?:IQ|Q)\d(?:_[A-Za-z0-9]+)*|MXFP\d|FP16|BF16|F16)$/i.exec(stem);
+  const name = (quant ? stem.slice(0, quant.index) : stem)
     .replace(/[_-]+/g, ' ')
     .replace(/\b(qwen)(\d)/gi, '$1 $2')
     .replace(/\b(deepseek)\s*v?(\d)/gi, 'DeepSeek V$2')
     .replace(/\b(mimo)\b/gi, 'MiMo')
     .replace(/\s+/g, ' ')
     .trim() || raw;
+  return quant ? `${name} · ${quant[1].toUpperCase()}` : name;
 }
 
 const openSubCards = new Set<string>();
@@ -415,7 +417,7 @@ function applySubAgentState(el: HTMLElement, s: Step, task: DelegateTaskView | n
         phase = `Reading ${pct}%`;
       } else phase = 'Working…';
     } else if (status === 'error') {
-      phase = 'Stopped';
+      phase = task?.error === 'Stopped by user' ? 'Stopped' : 'Failed';
     }
     phaseEl.textContent = phase;
     phaseEl.classList.toggle('hidden', !phase);
@@ -490,7 +492,9 @@ function applySubAgentState(el: HTMLElement, s: Step, task: DelegateTaskView | n
     ? `Reading prompt (${task.prefillRead ?? 0} / ${task.prefillTotal} tokens)…`
     : 'Starting remote agent…';
   const outText = task
-    ? (task.output || (task.status === 'error' ? (task.error || 'Sub-agent stopped.') : (task.thinking ? '' : prefillNote)))
+    ? (task.status === 'error'
+      ? [task.error || 'Sub-agent failed.', task.output].filter(Boolean).join('\n\n')
+      : task.output || (task.thinking ? '' : prefillNote))
     : (s.detail && !/^Started background task\b/i.test(s.detail) ? s.detail : (s.status === 'prep' ? 'Preparing subtask…' : 'Completed in an earlier session.'));
   if (outEl) {
     outEl.classList.toggle('hidden', !outText);

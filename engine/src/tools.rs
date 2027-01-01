@@ -102,8 +102,8 @@ pub fn schema_with(video: bool, devices: bool) -> String {
     if devices {
         s += &tool(
             "delegate",
-            "Delegate tasks to loaded remote GPU device agents so they work in parallel alongside you (no queue). action: start(device, prompt, system?) starts immediately in background and returns task_id; wait(task='t1,t2' or 'all', timeout?) waits and collects results; status(task?) checks without blocking; ask(device, prompt, system?) runs and waits; list shows loaded devices.",
-            &[("action", "string", "start | wait | status | ask | list"), ("device", "string", "device id, name, capability, or auto"), ("prompt", "string", "task instructions for the remote agent"), ("system", "string", "optional system role"), ("task", "string", "task id, comma-separated ids, or all"), ("timeout", "integer", "wait timeout in seconds")],
+            "Delegate tasks to loaded remote GPU device agents so they work in parallel alongside you (no queue). action: start(device, prompt, system?, max_tokens?) starts immediately in background and returns task_id; wait(task='t1,t2' or 'all', timeout?) waits and collects results (all means tasks started in this turn); status(task?) checks without blocking; ask(device, prompt, system?, max_tokens?) runs and waits; list shows loaded devices.",
+            &[("action", "string", "start | wait | status | ask | list"), ("device", "string", "device id, name, capability, or auto"), ("prompt", "string", "task instructions for the remote agent"), ("system", "string", "optional system role"), ("task", "string", "task id, comma-separated ids, or all"), ("timeout", "integer", "wait timeout in seconds"), ("max_tokens", "integer", "total generation budget, default 8192, maximum 16384")],
             &["action"],
         );
     }

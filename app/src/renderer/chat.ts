@@ -4309,8 +4309,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (f.then === 'answer') run(chat, next);
     else if (f.then || cutOff) {
       const wrap = f.then === 'wrap up';
-      const worked = !!chat.messages[f.upTo - 1]?.steps?.some((s) => s.t === 'tool' && s.name);
-      chat.messages.push({ role: 'user', text: wrap ? WRAP_UP : worked ? GO_ON_TOOLS : GO_ON, auto: true });
+      const previous = chat.messages[f.upTo - 1];
+      const worked = !!previous?.steps?.some((s) => s.t === 'tool' && s.name);
+      const ids = new Set((previous?.steps ?? []).filter(isSubAgentStep).map(delegateTaskId));
+      const tasks = (devicesUi?.snapshot().tasks ?? []).filter((task) => ids.has(task.id) && task.startedAt >= (previous?.at ?? 0));
+      const collect = wrap || !tasks.length ? '' : `\nCollect the delegated tasks by ID before closing out: delegate(action="wait", task="${tasks.map((task) => task.id).join(',')}"). Verify their findings or investigate any reported failure.`;
+      chat.messages.push({ role: 'user', text: (wrap ? WRAP_UP : worked ? GO_ON_TOOLS : GO_ON) + collect, auto: true });
       run(chat, { ...next, wrap });
     } else {
       renderAll();
@@ -4868,6 +4872,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     if (m.type === 'gen_start') {
       loading = false;
+      active.lastAt = undefined;
       if (typeof m.prompt_tokens === 'number') {
         pause.from = pause.read = Number(m.prefilled_tokens) || 0;
         pause.total = m.prompt_tokens;

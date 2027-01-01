@@ -417,6 +417,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     const downloading = d.status === 'downloading' || Boolean(d.download);
     const busy = busyIds.has(d.id) || d.status === 'loading' || downloading;
     const loaded = d.status === 'loaded' || d.status === 'busy';
+    const on = d.resumeOnStart ?? loaded;
     const gpuName = d.hardware.gpu || d.gpu || 'Not scanned yet';
     const vramTotal = d.hardware.vramTotalGb ?? (d.vramGb || undefined);
     const ramTotal = d.hardware.ramTotalGb ?? (d.ramGb || undefined);
@@ -467,17 +468,17 @@ export function createDevicesSection(deps: DevicesUiDeps) {
       }
     };
 
-    const onLoadToggle = async () => {
+    const onLoadToggle = async (turnOn = !on) => {
       busyIds.add(d.id);
       render();
-      const res = loaded
-        ? await window.lmx.devicesUnload(d.id)
-        : await window.lmx.devicesLoad(d.id, d.selectedModel);
+      const res = turnOn
+        ? await window.lmx.devicesLoad(d.id, d.selectedModel)
+        : await window.lmx.devicesUnload(d.id);
       busyIds.delete(d.id);
       if (res) {
         snap = res.snapshot;
         if (!res.ok && res.error) deps.toast(`${d.name}: ${res.error}`);
-        else deps.toast(loaded ? `Unloaded ${d.name}.` : `${d.name} is loaded and ready for parallel tasks.`);
+        else deps.toast(turnOn ? `${d.name} is loaded and ready for parallel tasks.` : `Unloaded ${d.name}.`);
       }
       render();
       deps.onChange();
@@ -503,12 +504,12 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     };
 
     const loadSw = h('button', {
-      class: `switch ${loaded ? 'on' : ''}`,
+      class: `switch ${on ? 'on' : ''}`,
       role: 'switch',
-      'aria-checked': String(loaded),
+      'aria-checked': String(on),
       type: 'button',
       disabled: busy,
-      title: loaded ? 'Unload model and free remote GPU memory' : 'Load the selected model on this machine',
+      title: on ? 'Unload model and free remote GPU memory' : 'Load the selected model on this machine',
       onclick: () => void onLoadToggle(),
     }, h('span', { class: 'knob' }));
 
@@ -533,6 +534,7 @@ export function createDevicesSection(deps: DevicesUiDeps) {
     ].filter(Boolean).join(' · ');
 
     const headerActs = h('div', { class: 'row-acts' },
+      on && !loaded && !busy ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => void onLoadToggle(true) }, 'Retry load') : null,
       h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: busy, title: 'Scan GPU, RAM, and installed models', onclick: () => void onProbe() }, busy ? h('span', { class: 'spinner-xs' }) : icon('refresh', 14), 'Scan'),
       h('button', { class: 'btn btn-sm btn-ghost', type: 'button', disabled: busy || loaded, onclick: () => openForm(d) }, 'Edit'),
       h('button', { class: 'icon-btn sm2', type: 'button', disabled: busy, title: 'Remove device', 'aria-label': `Remove ${d.name}`, onclick: () => void onRemove() }, icon('trash', 15)),

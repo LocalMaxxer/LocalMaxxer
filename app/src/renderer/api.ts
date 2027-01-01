@@ -215,6 +215,7 @@ export interface DeviceRecord {
   selectedModel: string;
   ctxSize: number;
   turbo?: boolean;
+  resumeOnStart?: boolean;
   ssh?: SshDeviceConfig;
   http?: HttpDeviceConfig;
 }

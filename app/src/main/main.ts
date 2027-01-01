@@ -460,7 +460,7 @@ function defaultWorkspace(): string {
 async function runDelegateTool(m: { id: string; call: string; args?: Record<string, string> }): Promise<void> {
   let r: { ok: boolean; title: string; text: string; model?: string };
   try {
-    r = await devices().runDelegateTool(m.args ?? {});
+    r = await devices().runDelegateTool(m.args ?? {}, m.id);
   } catch (e) {
     r = { ok: false, title: 'Device delegation failed', text: e instanceof Error ? e.message : String(e) };
   }
@@ -1469,6 +1469,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     startEngine();
     createWindow();
+    void devices().restorePoweredDevices();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
         if (it.drafter || it.status !== 'done') continue;
