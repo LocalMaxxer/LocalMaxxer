@@ -94,6 +94,7 @@ interface RunOpts {
   model?: string;
   skill?: SkillUse;
   hops?: number;
+  noProgressHops?: number;
   wrap?: boolean;
   note?: string;
 }
@@ -3269,9 +3270,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (!m || pcRun(chat, m)) return false;
     const hops = opts.hops ?? 0;
     if (opts.wrap) return false;
-    const did = msg.text.trim().length > 200 || (msg.steps ?? []).some((s) => s.t === 'tool' && s.name);
-    const moved = msg.text.trim().length > 200 || (msg.steps ?? []).some((s) => s.t === 'tool' && s.status === 'done' && s.kind !== 'read' && s.kind !== 'skill');
-    if (did && hops < 12) return compact(chat, hops && !moved ? 'wrap up' : 'go on', { ...opts, hops });
+    const steps = msg.steps ?? [];
+    const did = msg.text.trim().length > 120 || steps.some((s) => s.t === 'tool' && s.name);
+    const moved = msg.text.trim().length > 200 || steps.some((s) => s.t === 'tool' && s.status === 'done' && s.kind !== 'skill');
+    const noProgressHops = moved ? 0 : (opts.noProgressHops ?? 0) + 1;
+    if (did && hops < 40) return compact(chat, noProgressHops >= 3 ? 'wrap up' : 'go on', { ...opts, hops, noProgressHops });
     if (hops || chat.messages.length < 3) {
       if (!msg.text.trim() && !msg.steps?.length) msg.text = `⚠ This does not fit in a context of ${ctxLabel(roomFor(chat, m))} tokens. Pick a longer context under the message box, or send less at once.`;
       return false;
@@ -4369,7 +4372,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     compactBar.replaceChildren(
       icon(cut ? 'alert' : 'info', 15),
       h('span', { class: 'compact-text' }, cut ? 'The context is full, so the last reply was cut off. Compact the chat to keep going.' : `This chat uses ${fmt((100 * used) / contextLen())}% of its context. Compact it to keep going smoothly.`),
-      h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => c && compact(c) }, icon('compress', 14), cut ? 'Compact and continue' : 'Compact chat'),
+      h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => c && compact(c, cut ? 'go on' : undefined) }, icon('compress', 14), cut ? 'Compact and continue' : 'Compact chat'),
     );
   }
 
