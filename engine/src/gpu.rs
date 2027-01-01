@@ -665,6 +665,7 @@ impl Gpu {
             return Vec::new();
         }
         let mut ts = vec![0u64; list.len() + 1];
+        let mut fastest = vec![u64::MAX; list.len()];
         for _ in 0..2 {
             self.begin();
             unsafe {
@@ -679,8 +680,12 @@ impl Gpu {
             if self.submit_wait().is_err() || unsafe { self.dev.get_query_pool_results(pool, 0, &mut ts, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }.is_err() {
                 return Vec::new();
             }
+            // a part is only slow if both passes are slow, so one stall while the clocks ramp does not count
+            for (i, f) in fastest.iter_mut().enumerate() {
+                *f = (*f).min(ts[i + 1].saturating_sub(ts[i]).max(1));
+            }
         }
-        list.iter().enumerate().map(|(i, b)| (b.0, b.1, MM_PART as f64 / (ts[i + 1].saturating_sub(ts[i]).max(1) as f64 * ns))).collect()
+        list.iter().enumerate().map(|(i, b)| (b.0, b.1, MM_PART as f64 / (fastest[i] as f64 * ns))).collect()
     }
 
     pub fn astray(&mut self) -> (Vec<vk::Buffer>, u64) {
