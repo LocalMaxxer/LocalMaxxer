@@ -1,4 +1,5 @@
 import { app } from 'electron';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -9,7 +10,7 @@ export interface UpdateInfo {
   latest: string | null;
   newer: boolean;
   notes: string;
-  asset: { name: string; url: string; size: number } | null;
+  asset: { name: string; url: string; size: number; sha256?: string } | null;
   configured: boolean;
   installable: boolean;
   error?: string;
@@ -83,10 +84,10 @@ export async function checkUpdate(): Promise<UpdateInfo> {
     const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'LocalMaxxer-updater' }, signal: AbortSignal.timeout(8000) });
     if (res.status === 404) return { ...base, error: 'No releases published yet.' };
     if (!res.ok) return { ...base, error: `GitHub answered ${res.status}.` };
-    const j = (await res.json()) as { tag_name: string; body?: string; assets?: { name: string; browser_download_url: string; size: number }[] };
+    const j = (await res.json()) as { tag_name: string; body?: string; assets?: { name: string; browser_download_url: string; size: number; digest?: string | null }[] };
     const want = viaSetup() ? SETUP : ASSET[process.platform];
     const a = j.assets?.find((x) => x.name === want) ?? null;
-    return { ...base, latest: j.tag_name.replace(/^v/i, ''), newer: newer(j.tag_name, current), notes: (j.body ?? '').slice(0, 2000), asset: a ? { name: a.name, url: a.browser_download_url, size: a.size } : null };
+    return { ...base, latest: j.tag_name.replace(/^v/i, ''), newer: newer(j.tag_name, current), notes: (j.body ?? '').slice(0, 2000), asset: a ? { name: a.name, url: a.browser_download_url, size: a.size, sha256: /^sha256:([0-9a-f]{64})$/i.exec(a.digest ?? '')?.[1].toLowerCase() } : null };
   } catch (e) {
     return { ...base, error: `Could not reach GitHub: ${(e as Error).message}` };
   }
@@ -98,22 +99,29 @@ export async function installUpdate(info: UpdateInfo, progress: (done: number, t
   if (!info.asset || !info.newer) return 'Nothing to install.';
   const host = new URL(info.asset.url).hostname;
   if (host !== 'github.com' && !host.endsWith('.githubusercontent.com')) return 'The update did not come from GitHub.';
+  if (!info.asset.sha256) return 'This update has no published checksum, so it was not installed.';
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lmx-update-'));
   const zip = path.join(dir, info.asset.name);
   const res = await fetch(info.asset.url, { headers: { 'User-Agent': 'LocalMaxxer-updater' } });
   if (!res.ok || !res.body) return `Download failed (${res.status}).`;
   const out = fs.createWriteStream(zip);
+  const hash = createHash('sha256');
   let done = 0;
   const reader = res.body.getReader();
   for (;;) {
     const { value, done: end } = await reader.read();
     if (end) break;
     done += value.length;
+    hash.update(value);
     out.write(Buffer.from(value));
     progress(done, info.asset.size);
   }
   await new Promise<void>((r) => out.end(r));
   if (info.asset.size && done !== info.asset.size) return 'The download was incomplete.';
+  if (hash.digest('hex') !== info.asset.sha256) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    return 'The update does not match its checksum, so it was not installed.';
+  }
   if (info.asset.name === SETUP) {
     const setup = spawn(zip, ['/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS', '/UPDATE=1', `/DIR=${root}`], { detached: true, stdio: 'ignore' });
     setup.unref();
