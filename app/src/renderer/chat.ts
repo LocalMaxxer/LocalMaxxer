@@ -365,6 +365,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let loadedCtx = 0;
   let loading = false;
   let loadedVariant: string | null = null;
+  type LocalModel = { model: string; context?: number; variant?: string; turbo?: boolean };
+  const lastLocalModel = store.load<LocalModel | null>('lastLocalModel', null);
+  let restoreLocalOnStartup = !window.lmx.demo;
+  let gotInitialModelState = false;
   let downloaded = new Set<string>();
   let mem: { ram_mb: number | null; vram_mb: number | null } = { ram_mb: null, vram_mb: null };
   let gpuOff: string | null = null;
@@ -463,7 +467,34 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const m = ctx.plan.models.find((x) => x.id === id);
     return Math.min(contextLen(), m?.context_max ?? 32768);
   };
+  function restoreLocalModel() {
+    if (!restoreLocalOnStartup || !gotInitialModelState) return;
+    if (loadedId || imageMode || clipMode || loading || answering()) {
+      restoreLocalOnStartup = false;
+      return;
+    }
+    const model = lastLocalModel?.model ?? ctx.modelId;
+    if (!model || !isHere(model)) return;
+    restoreLocalOnStartup = false;
+    ctx.modelId = model;
+    loading = true;
+    renderControls();
+    renderNav();
+    const release = () => {
+      loading = false;
+      renderControls();
+      renderNav();
+    };
+    void send({
+      type: 'load', model,
+      context: lastLocalModel?.context || sizeFor(model),
+      variant: lastLocalModel ? lastLocalModel.variant : variantOf(model) ?? undefined,
+      turbo: lastLocalModel?.turbo ?? turboOf(model),
+    }).then((sent) => { if (!sent) release(); }, release);
+  }
+
   const loadModel = (id: string) => {
+    restoreLocalOnStartup = false;
     void (async () => {
       const m = ctx.plan.models.find((x) => x.id === id);
       const others = loadedAll.filter((x) => x.id !== id);
@@ -2209,6 +2240,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       renderControls();
       if (view === 'models' && page === 'models') renderModels();
     }
+    restoreLocalModel();
     const now = [chosenImage(), ...imageVariants().filter(imageDone), chosenClip(), ...clipVariants().filter(clipDone)].join('|');
     if (now === mediaSeen) return;
     mediaSeen = now;
@@ -4610,6 +4642,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     if (m.type === 'hello' && Array.isArray(m.downloaded)) {
       downloaded = new Set(m.downloaded as string[]);
+      restoreLocalModel();
       renderAll();
       return;
     }
@@ -4627,7 +4660,17 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       loadedCtx = m.context ?? 0;
       gpuOff = loadedId && typeof m.gpu_off === 'string' ? m.gpu_off : null;
       loading = false;
-      if (loadedId) downloaded.add(loadedId);
+      if (loadedId) {
+        downloaded.add(loadedId);
+        store.save('lastLocalModel', {
+          model: loadedId,
+          context: loadedCtx || undefined,
+          variant: typeof m.variant === 'string' ? m.variant : undefined,
+          turbo: typeof m.turbo === 'boolean' ? m.turbo : undefined,
+        } satisfies LocalModel);
+      }
+      if (m.reason === 'status') gotInitialModelState = true;
+      restoreLocalModel();
       if (was !== loadedId) {
         const quietOff = offBy > Date.now() - 8000;
         send({ type: 'memory' });
