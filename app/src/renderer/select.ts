@@ -62,9 +62,13 @@ export function select(choices: Choice[], value: string, onChange: (v: string) =
     onChange(v);
   };
   const onDoc = (e: Event) => {
-    if (!root.contains(e.target as Node)) close();
+    if (!root.isConnected || !root.contains(e.target as Node)) close();
   };
   const onKey = (e: KeyboardEvent) => {
+    if (!root.isConnected) {
+      close();
+      return;
+    }
     const list = items();
     if (e.key === 'Escape') {
       e.stopPropagation();

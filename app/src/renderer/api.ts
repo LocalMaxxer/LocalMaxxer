@@ -167,6 +167,143 @@ export interface LmxBridge {
   blobPut(id: string, data: string): Promise<boolean>;
   blobGet(id: string): Promise<string | null>;
   blobDrop(ids: string[]): Promise<boolean>;
+  devicesState(): Promise<DevicesSnapshot | null>;
+  devicesEnabled(on: boolean): Promise<DevicesSnapshot | null>;
+  devicesSave(rec: Partial<DeviceRecord> & { name: string; type: 'ssh' | 'http' }): Promise<{ ok: boolean; device?: DeviceView; error?: string; snapshot: DevicesSnapshot } | null>;
+  devicesRemove(id: string): Promise<DevicesSnapshot | null>;
+  devicesProbe(id: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
+  devicesLoad(id: string, model?: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
+  devicesUnload(id: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
+  devicesDownload(id: string, catalogKey: string): Promise<{ ok: boolean; error?: string; snapshot: DevicesSnapshot } | null>;
+  devicesCancelDownload(id: string): Promise<DevicesSnapshot | null>;
+  devicesStopTask(taskId: string): Promise<DevicesSnapshot | null>;
+  devicesImportDistragent(): Promise<{ ok: boolean; imported: number; error?: string; snapshot: DevicesSnapshot } | null>;
+}
+
+export interface SshDeviceConfig {
+  user: string;
+  host: string;
+  backend?: 'llama' | 'lmx';
+  interfaceAlias?: string;
+  hostKeyAlias?: string;
+  mac?: string;
+  identityFile?: string;
+  knownHostsFile?: string;
+  remotePort: number;
+  localPort: number;
+  remoteModelDir: string;
+  remoteLlamaBin: string;
+  remoteLmxBin?: string;
+  remoteLdPath?: string;
+}
+
+export interface HttpDeviceConfig {
+  baseUrl: string;
+  apiKey?: string;
+}
+
+export interface DeviceRecord {
+  id: string;
+  name: string;
+  hostLabel: string;
+  type: 'ssh' | 'http';
+  role: string;
+  capabilities: string[];
+  gpu: string;
+  vramGb: number;
+  ramGb: number;
+  selectedModel: string;
+  ctxSize: number;
+  turbo?: boolean;
+  resumeOnStart?: boolean;
+  ssh?: SshDeviceConfig;
+  http?: HttpDeviceConfig;
+}
+
+export interface RemoteModelInfo {
+  id: string;
+  sizeGb?: number;
+  path?: string;
+  vision?: boolean;
+  turbo?: boolean;
+}
+
+export interface DeviceHardware {
+  online: boolean;
+  gpu?: string;
+  vramUsedGb?: number;
+  vramTotalGb?: number;
+  ramUsedGb?: number;
+  ramTotalGb?: number;
+  hasMmproj?: boolean;
+  mmprojPath?: string;
+  draftPath?: string;
+  lastChecked?: number;
+}
+
+export type DeviceStatus = 'offline' | 'idle' | 'downloading' | 'loading' | 'loaded' | 'busy' | 'error';
+
+export interface CatalogVariant {
+  key: string;
+  model: string;
+  variant: string;
+  name: string;
+  label: string;
+  note: string;
+  dir: string;
+  totalBytes: number;
+  primaryFile: string;
+  onMainPc: boolean;
+  vision?: boolean;
+  turbo?: boolean;
+}
+
+export interface DeviceDownloadState {
+  key: string;
+  label: string;
+  fileName: string;
+  fileIndex: number;
+  fileCount: number;
+  doneBytes: number;
+  totalBytes: number;
+  speedBps: number;
+  method: 'lan' | 'hf' | 'relay';
+}
+
+export interface DelegateTaskView {
+  id: string;
+  deviceId: string;
+  deviceName: string;
+  model: string;
+  prompt: string;
+  thinking: string;
+  output: string;
+  prefillRead?: number;
+  prefillTotal?: number;
+  status: 'running' | 'done' | 'error';
+  startedAt: number;
+  finishedAt?: number;
+  tokS?: number;
+  error?: string;
+}
+
+export interface DeviceView extends DeviceRecord {
+  status: DeviceStatus;
+  loadedModel: string | null;
+  availableModels: RemoteModelInfo[];
+  hardware: DeviceHardware;
+  activeTasks: DelegateTaskView[];
+  download: DeviceDownloadState | null;
+  lastTokS?: number;
+  error: string | null;
+}
+
+export interface DevicesSnapshot {
+  enabled: boolean;
+  devices: DeviceView[];
+  tasks: DelegateTaskView[];
+  catalog: CatalogVariant[];
+  hasDistragent: boolean;
 }
 
 export interface AgentSettings {

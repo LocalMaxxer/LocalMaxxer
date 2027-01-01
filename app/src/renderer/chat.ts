@@ -2,7 +2,7 @@ import { AgentSettings, Bench, DlState, HwReport, ModelRec, Plan, newId, on, req
 import { HubPick, bitsOf, fromDrive, hubId, inTurbo, tiers as sharedTiers, myTier, withBits } from './tiers.js';
 import { makerMark } from './maker.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
-import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
+import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, delegateTaskId, fileOf, isSubAgentStep, patchSubAgentCard, patchSubAgentCards, patchToolGroup, patchToolRow, subAgentCard, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, turboMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
 import { running, eyesOf, chooseFolder, downloadPanel, items, modelsFolder, onDownloads, ownModels, refresh as refreshDownloads, variantsOf, watch, hasQwen4 } from './downloads.js';
@@ -40,6 +40,8 @@ import { ThemePref, setThemePref, themePref } from './theme.js';
 import * as store from './store.js';
 import { SkillUse, createSkills } from './skills.js';
 import { COMPACT_ASK, GO_ON, GO_ON_TOOLS, WRAP_UP, charsOf, lastPart, plainNotes, sound, summaryNote, digest, budget, type Pace } from './compact.js';
+import { createDevicesSection } from './devices.js';
+import type { DevicesSnapshot } from './api.js';
 
 interface Stats {
   tokens: number;
@@ -362,6 +364,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   };
   const saveJobs = () => store.save('jobs', jobs);
   let loadedId: string | null = null;
+  let devicesUi: ReturnType<typeof createDevicesSection> | null = null;
   let loadedCtx = 0;
   let loading = false;
   let loadedVariant: string | null = null;
@@ -838,10 +841,29 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             ],
           }],
         });
+    const devReady = devicesUi?.readyCount() ?? 0;
+    const devBusy = devicesUi?.busyCount() ?? 0;
+    const devChip = devReady > 0 && tOn && !vid && !pcNow
+      ? h('button', {
+          class: `chip dev-ctl-chip ${devBusy > 0 ? 'busy' : ''}`,
+          type: 'button',
+          title: devBusy > 0 ? 'Jump to active sub-agent in chat' : 'Manage remote GPU agents in Settings → Devices',
+          onclick: () => {
+            const cards = Array.from(chatView.querySelectorAll<HTMLElement>('.subagent-card'));
+            const activeCard = [...cards].reverse().find((el) => el.classList.contains('s-running')) ?? cards[cards.length - 1];
+            if (devBusy > 0 && activeCard) {
+              activeCard.classList.add('open');
+              activeCard.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            } else {
+              openSettingsAt('devices');
+            }
+          },
+        }, icon('nodes', 13), h('span', null, devBusy > 0 ? `${devBusy} of ${devReady} working` : `${devReady} ${devReady === 1 ? 'device' : 'devices'}`))
+      : null;
     ctlRow.replaceChildren(
       ...(vid || pcNow ? [] : [toolsPop, ...(folderPop ? [folderPop] : [])]), thinkPop, ...(turboPop ? [turboPop] : []), ...(vid ? [] : [pcPop]), ...(vid || pcNow ? [] : [...(permPop ? [permPop] : [])]), ...(canSkill() ? [skillMenu.el] : []),
       h('span', { class: 'ctl-sep' }),
-      h('div', { class: 'ctl-anchor' }, modelChip, pickerMenu), ctxSel,
+      h('div', { class: 'ctl-anchor' }, modelChip, pickerMenu), ctxSel, ...(devChip ? [devChip] : []),
       h('span', { class: 'ctl-spacer' }), ctxWrap,
     );
     if (canSkill()) skillMenu.sync();
@@ -2024,6 +2046,21 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             return true;
           },
         });
+      } else if (isSubAgentStep(s)) {
+        flush();
+        const tid = delegateTaskId(s);
+        const task = tid ? (devicesUi?.snapshot().tasks.find((t) => t.id === tid) ?? null) : null;
+        const stopSub = (id: string) => { void window.lmx.devicesStopTask(id); };
+        want.push({
+          key: `sa${i}`,
+          sig: `${stepSig(s)}|${tid ?? ''}`,
+          make: () => subAgentCard(s, task, stopSub),
+          patch: (el) => {
+            const liveTid = delegateTaskId(s);
+            const liveTask = liveTid ? (devicesUi?.snapshot().tasks.find((t) => t.id === liveTid) ?? null) : null;
+            return patchSubAgentCard(el, s, liveTask, stopSub);
+          },
+        });
       } else {
         if (!run.length) runAt = i;
         run.push(s);
@@ -2124,6 +2161,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['you', 'user', 'Your name'],
     ['about', 'info', 'Version & Updates'],
     ['model', 'memory', 'Model & memory'],
+    ['devices', 'nodes', 'Devices'],
     ['voice', 'mic', 'Voice'],
     ['agent', 'agent', 'Tools'],
     ['privacy', 'lock', 'Privacy & security'],
@@ -2132,6 +2170,36 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     ['storage', 'folder', 'Storage'],
     ['pc', 'cpu', `This ${PC}`],
   ];
+
+  devicesUi = createDevicesSection({
+    localSummary: () => {
+      const g = ctx.hw.gpus[0];
+      const lm = ctx.plan.models.find((x) => x.id === loadedId) ?? null;
+      return {
+        gpu: g ? g.name : 'CPU only',
+        vram: g ? (PC === 'Mac' ? 'Shared memory' : `${fmt(g.vram_gb, 1)} GB VRAM`) : '—',
+        ram: `${fmt(ctx.hw.ram.installed_gb ?? ctx.hw.ram.total_gb)} GB RAM`,
+        model: lm ? `${lm.name} (${ctxLabel(loadedCtx)} ctx)` : 'No model loaded',
+        loaded: !!lm,
+      };
+    },
+    catalogModels: () => ctx.plan.models,
+    toast: (t) => toast(t),
+    onChange: () => renderControls(),
+  });
+  const stopRemoteTask = (id: string) => { void window.lmx.devicesStopTask(id); };
+  on((m) => {
+    if (m.type === 'devices_state') {
+      const snap = m as unknown as DevicesSnapshot;
+      devicesUi?.update(snap);
+      patchSubAgentCards(chatView, snap.tasks ?? [], stopRemoteTask);
+      renderControls();
+    }
+  });
+  window.setInterval(() => {
+    if (!devicesUi || devicesUi.busyCount() === 0) return;
+    patchSubAgentCards(chatView, devicesUi.snapshot().tasks, stopRemoteTask);
+  }, 1000);
 
   function memBar(label: string, usedMb: number | null, totalGb: number | null, note: string): HTMLElement {
     const used = usedMb === null ? null : usedMb / 1024;
@@ -2432,6 +2500,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             }, { cls: 'sel-plain' })),
         ),
       ),
+      sec('devices', 'nodes', 'Devices', (devicesUi?.refresh(), devicesUi?.el ?? null)),
       sec('voice', 'mic', 'Voice',
         h('div', { class: 'card set-card' },
           setRow('Voice typing', `Talk instead of typing: the mic button in the chat box turns your speech into text, fully on this ${PC}.`, select([
@@ -4240,8 +4309,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (f.then === 'answer') run(chat, next);
     else if (f.then || cutOff) {
       const wrap = f.then === 'wrap up';
-      const worked = !!chat.messages[f.upTo - 1]?.steps?.some((s) => s.t === 'tool' && s.name);
-      chat.messages.push({ role: 'user', text: wrap ? WRAP_UP : worked ? GO_ON_TOOLS : GO_ON, auto: true });
+      const previous = chat.messages[f.upTo - 1];
+      const worked = !!previous?.steps?.some((s) => s.t === 'tool' && s.name);
+      const ids = new Set((previous?.steps ?? []).filter(isSubAgentStep).map(delegateTaskId));
+      const tasks = (devicesUi?.snapshot().tasks ?? []).filter((task) => ids.has(task.id) && task.startedAt >= (previous?.at ?? 0));
+      const collect = wrap || !tasks.length ? '' : `\nCollect the delegated tasks by ID before closing out: delegate(action="wait", task="${tasks.map((task) => task.id).join(',')}"). Verify their findings or investigate any reported failure.`;
+      chat.messages.push({ role: 'user', text: (wrap ? WRAP_UP : worked ? GO_ON_TOOLS : GO_ON) + collect, auto: true });
       run(chat, { ...next, wrap });
     } else {
       renderAll();
@@ -4653,12 +4726,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       modelsView.querySelectorAll('.mem-live').forEach((el) => (el.textContent = `RAM ${gbOf(mem.ram_mb)} · VRAM ${gbOf(mem.vram_mb)}`));
       const gpuGb = primaryGpu(ctx.hw)?.vram_gb ?? null;
       modelsView.querySelectorAll<HTMLElement>('.mem-row').forEach((row) => {
-        const kind = row.querySelector<HTMLElement>('.mem-live-val')?.dataset.kind;
+        const val = row.querySelector<HTMLElement>('.mem-live-val');
+        if (!val) return;
+        const kind = val.dataset.kind;
         const mb = kind === 'RAM' ? mem.ram_mb : mem.vram_mb;
         const total = kind === 'RAM' ? ctx.hw.ram.total_gb : gpuGb;
-        const val = row.querySelector<HTMLElement>('.mem-live-val');
         const fill = row.querySelector<HTMLElement>('.mem-fill');
-        if (val) val.textContent = mb === null ? '—' : `${fmt(mb / 1024, 1)} GB`;
+        val.textContent = mb === null ? '—' : `${fmt(mb / 1024, 1)} GB`;
         if (fill && total && mb !== null) fill.style.setProperty('width', `${Math.min(100, (100 * mb) / 1024 / total).toFixed(1)}%`);
       });
       return;
@@ -4798,6 +4872,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     if (m.type === 'gen_start') {
       loading = false;
+      active.lastAt = undefined;
       if (typeof m.prompt_tokens === 'number') {
         pause.from = pause.read = Number(m.prefilled_tokens) || 0;
         pause.total = m.prompt_tokens;

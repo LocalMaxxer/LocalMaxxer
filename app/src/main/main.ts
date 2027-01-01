@@ -17,6 +17,7 @@ import type { Forecast, ModelInfo } from './finder';
 import { mediaList, openMedia } from './media';
 import { GgufProbe, headerFile, hubSearch, probeGguf, quantVariants, repoListing } from './hub';
 import { EngineProcess } from './engine';
+import { DeviceManager, type CatalogEntry, type DeviceRecord } from './devices';
 import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
@@ -126,6 +127,75 @@ const downloads = new Downloads(modelsDir, () => path.join(app.getPath('userData
   engine: () => enginePath(),
   app: () => (app.isPackaged ? process.env.APPIMAGE ?? process.execPath : ''),
 });
+const NON_CHAT_DEVICE_MODELS = new Set(['whisper', 'kokoro', 'qwen-image-2.1-turbo', 'pictures', 'minimax-h3', 'movies']);
+const DEVICE_MODEL_NAMES: Record<string, string> = {
+  'qwen4-35b-a3b': 'Qwen 4',
+  'qwen4-35b-a3b-uncensored': 'Qwen 4 Uncensored',
+  'lfm2.5-8b-a1b': 'LFM 2.5 8B-A1B',
+  'muse-glimmer-1.5-30b': 'Muse Glimmer 1.5 30B',
+  'nemochonk-nano-95b': 'NemoChonk Nano 95B',
+  'deepseek-v4.1-flash': 'DeepSeek V4.1 Flash',
+};
+
+const SHARED_DRAFTER_MODEL: Record<string, string> = {
+  'qwen4-35b-a3b-uncensored': 'qwen4-35b-a3b',
+};
+
+function buildDeviceCatalog(): CatalogEntry[] {
+  const all = downloads.all();
+  const root = modelsDir();
+  const visionModels = new Set(all.filter((v) => v.eyes).map((v) => v.model));
+  const drafterMap = new Map<string, VariantSpec>();
+  for (const v of all) {
+    if (v.drafter) drafterMap.set(v.model, v);
+  }
+  const mapFiles = (v: VariantSpec, filterGguf: boolean) =>
+    v.files
+      .map((f, idx) => ({ f, idx }))
+      .filter(({ f }) => !filterGguf || f.path.toLowerCase().endsWith('.gguf'))
+      .map(({ f, idx }) => {
+        const name = path.posix.basename(f.path);
+        const url = f.url ?? `https://huggingface.co/${v.repo}/resolve/${v.revision}/${f.path.split('/').map(encodeURIComponent).join('/')}`;
+        const candidate = v.from?.[idx] ?? path.join(root, v.model, v.dir, name);
+        let localPath: string | undefined;
+        try {
+          if (candidate && fsSync.statSync(candidate).size === f.bytes) localPath = candidate;
+        } catch {}
+        return { name, url, bytes: f.bytes, localPath };
+      });
+
+  const out: CatalogEntry[] = [];
+  for (const v of all) {
+    if (v.drafter || v.eyes || NON_CHAT_DEVICE_MODELS.has(v.model)) continue;
+    if (v.info?.media === 'image' || v.info?.media === 'video') continue;
+    const files = mapFiles(v, true);
+    if (!files.length) continue;
+    const draftSpec = drafterMap.get(v.model) ?? drafterMap.get(SHARED_DRAFTER_MODEL[v.model] ?? '');
+    const drafterFiles = draftSpec ? mapFiles(draftSpec, false) : undefined;
+    const primary = files.find((f) => /-00001-of-/i.test(f.name)) ?? files[0];
+    const totalBytes = files.reduce((sum, f) => sum + f.bytes, 0);
+    out.push({
+      key: `${v.model}/${v.id}`,
+      model: v.model,
+      variant: v.id,
+      name: v.info?.short || v.info?.name || DEVICE_MODEL_NAMES[v.model] || v.model,
+      label: v.label,
+      note: v.note,
+      dir: v.dir,
+      totalBytes,
+      primaryFile: primary.name,
+      onMainPc: files.every((f) => Boolean(f.localPath)),
+      vision: Boolean(v.info?.sees || visionModels.has(v.model)),
+      turbo: Boolean(draftSpec),
+      files,
+      drafterFiles,
+    });
+  }
+  return out;
+}
+
+let devicesMgr: DeviceManager | null = null;
+const devices = (): DeviceManager => (devicesMgr ??= new DeviceManager(app.getPath('userData'), { catalog: buildDeviceCatalog }));
 
 const MODEL_REPOS: Record<string, { repos?: string[]; query?: string }> = {
   'qwen4-35b-a3b': { repos: ['unsloth/Qwen4-35B-A3B-GGUF', 'ggml-org/Qwen4-35B-A3B-GGUF'] },
@@ -387,6 +457,16 @@ function defaultWorkspace(): string {
   return dir;
 }
 
+async function runDelegateTool(m: { id: string; call: string; args?: Record<string, string> }): Promise<void> {
+  let r: { ok: boolean; title: string; text: string; model?: string };
+  try {
+    r = await devices().runDelegateTool(m.args ?? {}, m.id);
+  } catch (e) {
+    r = { ok: false, title: 'Device delegation failed', text: e instanceof Error ? e.message : String(e) };
+  }
+  engine?.send({ type: 'tool_output', id: m.id, call: m.call, ok: r.ok, text: r.text, title: r.title, model: r.model, added: 0, removed: 0 });
+}
+
 async function runBrowserTool(m: { id: string; call: string; name: string; args?: Record<string, string>; workspace?: string; resolved?: string; focus?: string; room?: number }): Promise<void> {
   let r: DocResult;
   const a = m.args ?? {};
@@ -586,7 +666,7 @@ function startEngine(): void {
       if (hidden) return;
     }
     if (m && (m.type === 'done' || m.type === 'error') && typeof m.id === 'string') owners.delete(m.id);
-    if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : runBrowserTool(m));
+    if (m && m.type === 'tool_exec') void (m.name === 'video' ? runVideoTool(m) : m.name === 'delegate' ? runDelegateTool(m) : runBrowserTool(m));
     if (m && m.type === 'video_frames' && typeof m.raw === 'string') {
       void finishClip(m as unknown as Parameters<typeof finishClip>[0]);
       return;
@@ -758,7 +838,11 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
         } catch (err) {
           console.error('a picture could not be prepared', err);
         }
-        const g = msg as { id?: unknown; agent?: { pc?: unknown; quiet?: unknown; browser?: unknown } };
+        const g = msg as { id?: unknown; agent?: { pc?: unknown; quiet?: unknown; browser?: unknown; devices?: unknown } };
+        if (g.agent && g.agent.pc !== true) {
+          const devSummary = devices().agentPromptSummary();
+          if (devSummary) g.agent.devices = devSummary;
+        }
         if (typeof g.id === 'string') owners.set(g.id, typeof g.agent?.browser === 'string' && /^[\w-]{1,40}$/.test(g.agent.browser) ? g.agent.browser : '');
         if (g.agent?.pc === true && typeof g.id === 'string') {
           const quiet = g.agent.quiet === true;
@@ -1336,6 +1420,43 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     downloads.on('state', (s) => toUI({ type: 'download', ...s }));
+    devices().on('change', (s) => toUI({ type: 'devices_state', ...s }));
+
+    ipcMain.handle('lmx:devicesState', (e) => (fromOurUI(e.senderFrame?.url) ? devices().snapshot(true) : null));
+    ipcMain.handle('lmx:devicesEnabled', (e, on: unknown) => (fromOurUI(e.senderFrame?.url) ? devices().setEnabled(Boolean(on)) : null));
+    ipcMain.handle('lmx:devicesSave', (e, rec: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || !rec || typeof rec !== 'object') return null;
+      return devices().saveDevice(rec as Partial<DeviceRecord> & { name: string; type: 'ssh' | 'http' });
+    });
+    ipcMain.handle('lmx:devicesRemove', async (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().removeDevice(id);
+    });
+    ipcMain.handle('lmx:devicesProbe', async (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().probeDevice(id);
+    });
+    ipcMain.handle('lmx:devicesLoad', async (e, id: unknown, model?: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().loadDevice(id, typeof model === 'string' ? model : undefined);
+    });
+    ipcMain.handle('lmx:devicesUnload', async (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().unloadDevice(id);
+    });
+    ipcMain.handle('lmx:devicesDownload', (e, id: unknown, catalogKey: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string' || typeof catalogKey !== 'string') return null;
+      return devices().downloadModel(id, catalogKey);
+    });
+    ipcMain.handle('lmx:devicesCancelDownload', (e, id: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string') return null;
+      return devices().cancelDownload(id);
+    });
+    ipcMain.handle('lmx:devicesStopTask', (e, taskId: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof taskId !== 'string') return null;
+      return devices().stopTask(taskId);
+    });
+    ipcMain.handle('lmx:devicesImportDistragent', (e) => (fromOurUI(e.senderFrame?.url) ? devices().importFromDistragent() : null));
 
     ipcMain.handle('lmx:setIcon', (e, dataUrl: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || !win) return false;
@@ -1348,6 +1469,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
 
     startEngine();
     createWindow();
+    void devices().restorePoweredDevices();
     void downloads.resume().then(() => downloads.list()).then((items) => {
       for (const it of items) {
         if (it.drafter || it.status !== 'done') continue;
@@ -1383,9 +1505,26 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       Menu.buildFromTemplate(items).popup();
     });  });
 
-  app.on('before-quit', () => {
+  let quitting = false;
+  app.on('before-quit', (e) => {
+    if (quitting) return;
+    quitting = true;
     closeBrowsers();
+    engine?.send({ type: 'unload' });
     engine?.stop();
+    if (devicesMgr?.hasActiveRemote()) {
+      e.preventDefault();
+      if (win && !win.isDestroyed()) win.hide();
+      void Promise.race([
+        devicesMgr.shutdownAll(),
+        new Promise<void>((r) => setTimeout(r, 6000)),
+      ]).finally(() => {
+        engine?.killNow();
+        app.exit(0);
+      });
+    } else {
+      devicesMgr?.dispose();
+    }
   });
   app.on('will-quit', () => engine?.killNow());
   app.on('window-all-closed', () => app.quit());

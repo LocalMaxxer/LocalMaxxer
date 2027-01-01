@@ -2137,3 +2137,36 @@ body, button, a, label, summary { -webkit-user-select: none; user-select: none; 
 .msg, .side-panel pre, .side-panel code, .side-panel .md, .term-scroll, .think, .code-block pre { -webkit-user-select: text; user-select: text; }
 .msg button, .msg summary, .msg-actions, .msg-meta, .msg .avatar, .msg .code-head { -webkit-user-select: none; user-select: none; }
 input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
+
+/* Multi-device agents (Settings -> Devices) */
+.dev-wrap { display: flex; flex-direction: column; gap: 12px; }
+.dev-title-line { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dev-in { width: 260px; max-width: 100%; height: 32px; padding: 0 11px; border-radius: 9px; border: 1px solid var(--line-2); background: var(--bg); color: var(--text); font-size: 13px; font-family: inherit; outline: none; }
+.dev-in:focus { border-color: var(--accent); }
+.dev-ports { display: flex; gap: 8px; }
+.dev-ports .dev-in { width: 126px; }
+.dev-active-note { color: var(--accent-text); align-items: center; }
+.dev-err-note { color: #e5675f; }
+.dev-dl-box { padding: 12px 0; border-top: 1px solid var(--line); }
+.dev-dl-box .mem-top { align-items: center; flex-wrap: wrap; }
+.dev-dl-cancel { margin-left: 6px; }
+.dev-ctl-chip { gap: 5px; }
+.dev-ctl-chip.busy { color: var(--accent-text); border-color: var(--accent); }
+
+/* Inline sub-agent cards in chat */
+.subagent-card .sa-title { display: inline-flex; align-items: baseline; gap: 7px; min-width: 0; }
+.subagent-card .sa-name { font-weight: 550; color: var(--text); }
+.subagent-card .sa-model { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.subagent-card .sa-phase { flex: none; padding: 2px 8px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-text); font-size: 11.5px; font-weight: 550; }
+.subagent-card.s-error .sa-phase { background: rgba(229, 103, 95, 0.14); color: var(--bad); }
+.subagent-card .sa-speed { flex: none; font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.subagent-card .sa-stop { flex: none; height: 22px; padding: 0 8px; font-size: 11.5px; }
+.subagent-card.open .sa-body { display: flex; flex-direction: column; gap: 8px; }
+.subagent-card .sa-head { width: 100%; box-sizing: border-box; cursor: pointer; }
+.subagent-card .sa-prompt { padding: 8px 12px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; }
+.subagent-card .sa-think { margin: 0 12px; }
+.subagent-card .sa-think-body { max-height: 220px; overflow-y: auto; white-space: pre-wrap; font-size: 12.5px; line-height: 1.5; }
+.subagent-card .sa-out { padding: 4px 12px 6px; max-height: 360px; overflow-y: auto; color: var(--text); font-size: 13.5px; line-height: 1.55; white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
+.subagent-card .sa-out.muted { color: var(--muted); font-style: italic; }
+.subagent-card .sa-out.err { color: var(--bad); }
+.subagent-card .hidden { display: none !important; }

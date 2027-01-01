@@ -1,6 +1,7 @@
-import { h, icon, pcMark, PC } from './dom.js';
+import { fmt, h, icon, pcMark, PC } from './dom.js';
 import { copyButton } from './markdown.js';
 import { codePre, liveArgs, liveCode, repaint, stepLines } from './code.js';
+import type { DelegateTaskView } from './api.js';
 
 export type StepStatus = 'prep' | 'pending' | 'ask' | 'running' | 'done' | 'error' | 'denied' | 'question';
 
@@ -44,7 +45,7 @@ export interface ToolHandlers {
   thumbUrl?(path: string): Promise<string | null>;
 }
 
-const KIND_ICON: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', other: 'agent' };
+const KIND_ICON: Record<string, string> = { read: 'file', edit: 'edit', exec: 'terminal', web: 'globe', ask: 'info', video: 'film', device: 'nodes', other: 'agent' };
 const kindIcon = (k: string): Element | null => (k === 'pc' ? pcMark(15) : k === 'skill' ? null : icon(KIND_ICON[k] ?? 'agent', 15));
 
 function videoCard(s: Step, on: ToolHandlers): HTMLElement | null {
@@ -72,6 +73,15 @@ export function summary(s: Step): string {
     const obj = a.query ?? a.url ?? (a.action === 'key' ? a.text : a.ref ?? a.index) ?? '';
     return `${verb[a.action ?? ''] ?? 'Browsing'}${obj ? ` ${obj}` : ''}`;
   }
+  if (s.name === 'delegate') {
+    const act = (a.action ?? '').toLowerCase();
+    if (act === 'start') return `Starting parallel task on ${a.device || 'remote device'}`;
+    if (act === 'wait' || act === 'collect') return `Collecting results from ${a.task || 'remote devices'}`;
+    if (act === 'ask' || act === 'run') return `Asking ${a.device || 'remote device'}`;
+    if (act === 'status') return `Checking remote device tasks`;
+    if (act === 'list') return `Checking loaded remote devices`;
+    return `Delegating to ${a.device || 'remote device'}`;
+  }
   const pick = a.path ?? a.command ?? a.query ?? a.text ?? a.name ?? a.url ?? a.pattern ?? a.task ?? a.task_id ?? a.question ?? '';
   const short = pick.split('\n')[0];
   return `${s.label ?? s.name ?? 'Tool'}${short ? ` · ${short.length > 90 ? short.slice(0, 90) + '…' : short}` : ''}`;
@@ -84,7 +94,7 @@ const rowStep = new WeakMap<HTMLElement, Step>();
 const rowShape = new WeakMap<HTMLElement, string>();
 const rowText = new WeakMap<HTMLElement, string>();
 
-const PREP_VERB: Record<string, string> = { write: 'Writing', edit: 'Editing', read: 'Reading', find: 'Searching', shell: 'Preparing a command', browser: 'Preparing a web step', video: 'Preparing the render', brief: 'Planning the film', ask: 'Writing a question' };
+const PREP_VERB: Record<string, string> = { write: 'Writing', edit: 'Editing', read: 'Reading', find: 'Searching', shell: 'Preparing a command', browser: 'Preparing a web step', video: 'Preparing the render', brief: 'Planning the film', ask: 'Writing a question', delegate: 'Delegating to a remote device' };
 
 function prepTitle(s: Step): string {
   const file = fileOf(liveArgs((s.live ?? '').slice(0, 2000)).path?.trim());
@@ -239,6 +249,8 @@ export function groupTitle(ss: Step[]): string {
   }
   const skills = ss.filter((s) => s.kind === 'skill');
   if (skills.length) parts.push(skills.length === 1 ? `loaded the skill ${skills[0].label ?? ''}` : `loaded ${skills.length} skills`);
+  const devs = ss.filter((s) => s.kind === 'device');
+  if (devs.length) parts.push(devs.length === 1 ? 'checked a remote agent' : `coordinated ${devs.length} remote agent steps`);
   const ask = ss.filter((s) => s.kind === 'ask');
   if (ask.length) parts.push('asked you a question');
   const t = parts.slice(0, 3).join(', ');
@@ -260,7 +272,7 @@ function groupLook(ss: Step[]): GroupLook {
   const bad = ss.some((s) => s.status === 'error' || s.status === 'denied');
   const last = ss[ss.length - 1];
   const kinds = ss.map((s) => s.kind ?? 'other');
-  const main = ['video', 'pc', 'edit', 'exec', 'web', 'read', 'ask', 'skill'].find((k) => kinds.includes(k)) ?? 'other';
+  const main = ['video', 'pc', 'device', 'edit', 'exec', 'web', 'read', 'ask', 'skill'].find((k) => kinds.includes(k)) ?? 'other';
   const added = ss.reduce((n, s) => n + (s.kind === 'edit' ? s.added ?? 0 : 0), 0);
   const removed = ss.reduce((n, s) => n + (s.kind === 'edit' ? s.removed ?? 0 : 0), 0);
   const lastVid = [...ss].reverse().find((s) => s.kind === 'video' && s.status === 'done');
@@ -339,6 +351,236 @@ export function toolGroup(ss: Step[], on: ToolHandlers, openSet: Set<string>): H
     else openSet.delete(key);
   });
   return box;
+}
+
+export function delegateTaskId(s: Step): string | null {
+  if (s.name !== 'delegate') return null;
+  const fromTitle = /\b(t\d+)\b/i.exec(s.title ?? '')?.[1];
+  if (fromTitle) return fromTitle;
+  const fromDetail = /\btask\s+(t\d+)\b/i.exec(s.detail ?? '')?.[1];
+  return fromDetail ?? null;
+}
+
+export function isSubAgentStep(s: Step): boolean {
+  if (s.t !== 'tool' || s.name !== 'delegate') return false;
+  const act = (s.args?.action ?? '').toLowerCase();
+  if (act === 'start' || act === 'ask' || act === 'run') return true;
+  if (act === 'wait' || act === 'collect' || act === 'status' || act === 'list') return false;
+  return Boolean(delegateTaskId(s) || s.args?.prompt);
+}
+
+function shortRemoteModel(raw: string): string {
+  const stem = raw
+    .replace(/\.gguf$/i, '')
+    .replace(/-\d{5}-of-\d{5}$/i, '');
+  const quant = /[-_]((?:UD-)?(?:IQ|Q)\d(?:_[A-Za-z0-9]+)*|MXFP\d|FP16|BF16|F16)$/i.exec(stem);
+  const name = (quant ? stem.slice(0, quant.index) : stem)
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b(qwen)(\d)/gi, '$1 $2')
+    .replace(/\b(deepseek)\s*v?(\d)/gi, 'DeepSeek V$2')
+    .replace(/\b(mimo)\b/gi, 'MiMo')
+    .replace(/\s+/g, ' ')
+    .trim() || raw;
+  return quant ? `${name} · ${quant[1].toUpperCase()}` : name;
+}
+
+const openSubCards = new Set<string>();
+const openSubThink = new Set<string>();
+const subCardCopy = new WeakMap<HTMLElement, string>();
+
+function applySubAgentState(el: HTMLElement, s: Step, task: DelegateTaskView | null, onStop?: (id: string) => void): void {
+  const tid = task?.id ?? delegateTaskId(s) ?? '';
+  if (tid) el.dataset.taskId = tid;
+  const status = task ? task.status : (s.status === 'prep' || s.status === 'running' || s.status === 'pending' ? 'running' : s.status === 'error' ? 'error' : 'done');
+  const running = status === 'running';
+  el.classList.remove('s-prep', 's-pending', 's-running', 's-done', 's-error');
+  el.classList.add(`s-${status}`);
+
+  const devName = task?.deviceName || s.args?.device || (/\bon\s+(.+)$/i.exec(s.title ?? '')?.[1] ?? 'Remote agent');
+  const modelText = task?.model ? shortRemoteModel(task.model) : '';
+  const nameEl = el.querySelector<HTMLElement>('.sa-name');
+  const modelEl = el.querySelector<HTMLElement>('.sa-model');
+  if (nameEl) nameEl.textContent = devName;
+  if (modelEl) {
+    modelEl.textContent = modelText;
+    modelEl.classList.toggle('hidden', !modelText);
+  }
+
+  const phaseEl = el.querySelector<HTMLElement>('.sa-phase');
+  if (phaseEl) {
+    let phase = '';
+    if (running) {
+      if (task?.output) phase = 'Writing…';
+      else if (task?.thinking) phase = 'Thinking…';
+      else if (task?.prefillTotal) {
+        const pct = Math.min(99, Math.round((100 * (task.prefillRead ?? 0)) / Math.max(1, task.prefillTotal)));
+        phase = `Reading ${pct}%`;
+      } else phase = 'Working…';
+    } else if (status === 'error') {
+      phase = task?.error === 'Stopped by user' ? 'Stopped' : 'Failed';
+    }
+    phaseEl.textContent = phase;
+    phaseEl.classList.toggle('hidden', !phase);
+  }
+
+  const speedEl = el.querySelector<HTMLElement>('.sa-speed');
+  if (speedEl) {
+    const tokS = task?.tokS;
+    speedEl.textContent = tokS && tokS > 0 ? `${fmt(tokS, 1)} tok/s` : '';
+    speedEl.classList.toggle('hidden', !(tokS && tokS > 0));
+  }
+
+  const msEl = el.querySelector<HTMLElement>('.sa-time');
+  if (msEl) {
+    let secs = '';
+    if (task) {
+      const end = task.finishedAt ?? Date.now();
+      secs = `${Math.max(0.1, (end - task.startedAt) / 1000).toFixed(1)}s`;
+    } else if (s.ms !== undefined && s.ms > 0) {
+      secs = `${(s.ms / 1000).toFixed(1)}s`;
+    }
+    msEl.textContent = secs;
+    msEl.classList.toggle('hidden', !secs);
+  }
+
+  const stopBtn = el.querySelector<HTMLButtonElement>('.sa-stop');
+  if (stopBtn) {
+    stopBtn.classList.toggle('hidden', !running || !tid || !onStop);
+    stopBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (tid && onStop) onStop(tid);
+    };
+  }
+
+  const stEl = el.querySelector<HTMLElement>('.tool-state');
+  if (stEl) {
+    const prev = stEl.dataset.st;
+    if (prev !== status) {
+      stEl.dataset.st = status;
+      stEl.className = `tool-state ${status}`;
+      stEl.replaceChildren(running ? h('span', { class: 'spinner-sm' }) : status === 'error' ? icon('alert', 14) : icon('check', 14));
+    }
+  }
+
+  const promptEl = el.querySelector<HTMLElement>('.sa-prompt');
+  const promptText = (task?.prompt || s.args?.prompt || '').trim();
+  if (promptEl) {
+    promptEl.textContent = promptText;
+    promptEl.classList.toggle('hidden', !promptText);
+  }
+
+  const thinkDetails = el.querySelector<HTMLDetailsElement>('.sa-think');
+  const thinkLabel = el.querySelector<HTMLElement>('.sa-think-label');
+  const thinkBody = el.querySelector<HTMLElement>('.sa-think-body');
+  const thinkingText = task?.thinking ?? '';
+  if (thinkDetails && thinkBody) {
+    const hasThink = thinkingText.length > 0;
+    thinkDetails.classList.toggle('hidden', !hasThink);
+    if (hasThink) {
+      if (thinkLabel) thinkLabel.textContent = running && !task?.output ? 'Thinking…' : 'Thought process';
+      const atBottom = thinkBody.scrollHeight - thinkBody.scrollTop - thinkBody.clientHeight < 36;
+      if (thinkBody.textContent !== thinkingText) {
+        thinkBody.textContent = thinkingText;
+        if (atBottom) thinkBody.scrollTop = thinkBody.scrollHeight;
+      }
+      if (tid && openSubThink.has(tid)) thinkDetails.open = true;
+    }
+  }
+
+  const outEl = el.querySelector<HTMLElement>('.sa-out');
+  const prefillNote = task?.prefillTotal
+    ? `Reading prompt (${task.prefillRead ?? 0} / ${task.prefillTotal} tokens)…`
+    : 'Starting remote agent…';
+  const outText = task
+    ? (task.status === 'error'
+      ? [task.error || 'Sub-agent failed.', task.output].filter(Boolean).join('\n\n')
+      : task.output || (task.thinking ? '' : prefillNote))
+    : (s.detail && !/^Started background task\b/i.test(s.detail) ? s.detail : (s.status === 'prep' ? 'Preparing subtask…' : 'Completed in an earlier session.'));
+  if (outEl) {
+    outEl.classList.toggle('hidden', !outText);
+    outEl.classList.toggle('muted', running && !task?.output);
+    outEl.classList.toggle('err', status === 'error');
+    const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 36;
+    if (outEl.textContent !== outText) {
+      outEl.textContent = outText;
+      if (atBottom) outEl.scrollTop = outEl.scrollHeight;
+    }
+  }
+
+  subCardCopy.set(el, task?.output || task?.thinking || outText || '');
+}
+
+const subCardStep = new WeakMap<HTMLElement, Step>();
+
+export function subAgentCard(s: Step, task: DelegateTaskView | null, onStop?: (id: string) => void): HTMLElement {
+  const tid = task?.id ?? delegateTaskId(s) ?? '';
+  const openKey = tid || `${s.call ?? ''}:${s.turn}`;
+  const isOpen = openSubCards.has(openKey);
+
+  const head = h('div', { class: 'tool-head sa-head', role: 'button', tabindex: '0' },
+    h('span', { class: 'tool-icon' }, icon('nodes', 15)),
+    h('span', { class: 'tool-title sa-title' },
+      h('span', { class: 'sa-name' }),
+      h('span', { class: 'sa-model hidden' }),
+    ),
+    h('span', { class: 'sa-phase hidden' }),
+    h('span', { class: 'sa-speed hidden' }),
+    h('span', { class: 'tool-ms sa-time hidden' }),
+    h('button', { class: 'btn btn-sm btn-ghost sa-stop hidden', type: 'button', title: 'Stop this remote sub-agent' }, 'Stop'),
+    h('span', { class: 'tool-state' }),
+    h('span', { class: 'think-chev' }, icon('chevron', 13)),
+  );
+
+  const thinkDetails = h('details', { class: 'think sa-think hidden' },
+    h('summary', null, icon('brain', 14), h('span', { class: 'sa-think-label' }, 'Thinking…'), h('span', { class: 'think-chev' }, icon('chevron', 13))),
+    h('div', { class: 'think-body sa-think-body' }),
+  ) as HTMLDetailsElement;
+  thinkDetails.addEventListener('toggle', () => {
+    const id = el.dataset.taskId || openKey;
+    if (thinkDetails.open) openSubThink.add(id);
+    else openSubThink.delete(id);
+  });
+
+  let el: HTMLElement;
+  const body = h('div', { class: 'tool-body sa-body' },
+    h('div', { class: 'sa-prompt hidden' }),
+    thinkDetails,
+    h('div', { class: 'sa-out' }),
+    h('div', { class: 'tool-foot' }, copyButton((): string => subCardCopy.get(el) ?? '')),
+  );
+
+  el = h('div', { class: `tool-row k-device subagent-card ${isOpen ? 'open' : ''}` }, head, body);
+  if (tid) el.dataset.taskId = tid;
+  subCardStep.set(el, s);
+
+  head.addEventListener('click', () => {
+    const now = el.classList.toggle('open');
+    const id = el.dataset.taskId || openKey;
+    if (now) openSubCards.add(id);
+    else openSubCards.delete(id);
+  });
+
+  applySubAgentState(el, s, task, onStop);
+  return el;
+}
+
+export function patchSubAgentCard(el: HTMLElement, s: Step, task: DelegateTaskView | null, onStop?: (id: string) => void): boolean {
+  if (!el.classList.contains('subagent-card')) return false;
+  subCardStep.set(el, s);
+  applySubAgentState(el, s, task, onStop);
+  return true;
+}
+
+export function patchSubAgentCards(container: HTMLElement, tasks: DelegateTaskView[], onStop?: (id: string) => void): void {
+  if (!tasks.length) return;
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  container.querySelectorAll<HTMLElement>('.subagent-card[data-task-id]').forEach((el) => {
+    const tid = el.dataset.taskId;
+    if (!tid) return;
+    const t = byId.get(tid);
+    const s = subCardStep.get(el);
+    if (t && s) applySubAgentState(el, s, t, onStop);
+  });
 }
 
 export interface EngineMsg {
