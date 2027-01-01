@@ -1,11 +1,11 @@
-import { Bench, HwReport, Plan, initEvents, on, send } from './api.js';
+import { Bench, HwReport, Plan, initEvents, on, request, send } from './api.js';
 import { demoHw, demoPlan, withBits } from './tiers.js';
 import { runMain } from './chat.js';
 import { hasQwen4, initDownloads, nameFor, onDownloads } from './downloads.js';
 import { h, icon, logo, pcMark, themeMark } from './dom.js';
 import { overButtons } from './cover.js';
 import { playIntro } from './intro.js';
-import { lockScreen, setupPin } from './lock.js';
+import { lockScreen } from './lock.js';
 import { askUpdate, inTime, showNewVersion } from './newver.js';
 import { runOnboarding } from './onboarding.js';
 import { imageName } from './images.js';
@@ -155,17 +155,40 @@ async function boot(): Promise<void> {
       runMain(root, r, () => start('scan'));
     });
 
-  const hw = store.load<HwReport | null>('hw', null);
-  const plan = store.load<Plan | null>('plan', null);
-  const bench = store.load<Bench | null>('bench', null);
-  if (store.load<boolean>('onboarded', false) && hw && plan && !window.lmx.onboard) {
+  const chats = store.load<unknown>('chats', null);
+  const returning = store.load<boolean>('onboarded', false) || (Array.isArray(chats) && chats.length > 0);
+  if (window.lmx.onboard || !returning) {
+    start('welcome');
+    return;
+  }
+
+  const openChats = async () => {
+    let hw = store.load<HwReport | null>('hw', null);
+    let plan = store.load<Plan | null>('plan', null);
+    if (!hw || !plan) {
+      const status = h('p', { class: 'lead', role: 'status' }, 'Refreshing hardware settings…');
+      const retry = h('button', { class: 'btn btn-primary', type: 'button', onclick: () => void openChats() }, 'Try again');
+      root.replaceChildren(h('div', { class: 'onb' }, h('div', { class: 'hero' }, status)));
+      try {
+        const report = await request<{ hw: HwReport; plan: Plan }>({ type: 'probe' }, ['probe_result'], undefined, 15_000);
+        hw = report.hw;
+        plan = report.plan;
+      } catch {
+        status.textContent = 'Couldn’t refresh hardware settings. Try again to open your chats.';
+        status.after(retry);
+        return;
+      }
+      store.save('hw', hw);
+      store.save('plan', plan);
+    }
+    store.save('onboarded', true);
+    const bench = store.load<Bench | null>('bench', null);
     runMain(root, { hw: demoHw(hw), bench, plan: demoPlan(plan), modelId: store.load<string | null>('model', null) }, () => start('scan'));
     if (!window.lmx.demo) void intro.then(() => inTime(early ?? askUpdate())).then(async (u) => {
       if (u && (await showNewVersion(u))) window.dispatchEvent(new CustomEvent('lmx:update-now', { detail: u }));
     });
-  } else {
-    start('welcome');
-  }
+  };
+  await openChats();
 }
 
 void boot();
