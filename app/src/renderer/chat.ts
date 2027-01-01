@@ -344,9 +344,18 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.imagesDir().then((d) => (imagesRoot = d));
   let videoDraft: { id: string; folder: string } | null = null;
   let pcOn = false;
-  const qwenPicked = (): boolean => hasQwen4() && /^qwen4/i.test(pickedModel()?.id ?? '');
+  const qwenPicked = (): boolean => {
+    const p = pickedModel();
+    return !!p && /^qwen4/i.test(p.id) && isHere(p.id);
+  };
   const isPcChat = (): boolean => qwenPicked() && !isVideoChat() && !!(current ? current.pc ?? pcOn : pcOn);
-  const pcModel = () => ctx.plan.models.find((m) => /^qwen4/i.test(m.id)) ?? null;
+  const pcModel = () => {
+    const p = pickedModel();
+    if (p && /^qwen4/i.test(p.id) && isHere(p.id)) return p;
+    return ctx.plan.models.find((m) => /^qwen4/i.test(m.id) && isHere(m.id))
+      ?? ctx.plan.models.find((m) => /^qwen4/i.test(m.id))
+      ?? null;
+  };
   const PC_MIN_CTX = 32768;
   let videosRoot: string | null = null;
   void window.lmx.videosDir().then((d) => (videosRoot = d));
@@ -3169,7 +3178,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? (chat && !chat.video ? pickedModel() : model());
     return chat?.video && !canVideo(m) ? videoModel() ?? m : m;
   };
-  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && hasQwen4() && /^qwen4/i.test(m.id);
+  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && isHere(m.id) && /^qwen4/i.test(m.id);
   const roomFor = (chat: Chat, m: ModelRec) => (chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : pcRun(chat, m) ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : Math.min(chat.ctx ?? store.load<number>('context', 32768), m.context_max ?? 32768));
 
   function requestFor(chat: Chat, m: ModelRec, id: string, list: EngineMsg[], opts: RunOpts) {

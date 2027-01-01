@@ -63,7 +63,7 @@ export function ownModels(): ModelRec[] {
 
 export const nameFor = (id: string): string | null => all.find((x) => x.model === id && x.info)?.info?.name ?? null;
 
-export const hasQwen4 = (): boolean => all.some((x) => /^qwen4/i.test(x.model) && !x.drafter && x.status === 'done');
+export const hasQwen4 = (): boolean => all.some((x) => /^qwen4/i.test(x.model) && !x.drafter && !x.eyes && x.status === 'done');
 
 export function onDownloads(cb: () => void): void {
   subs.add(cb);
