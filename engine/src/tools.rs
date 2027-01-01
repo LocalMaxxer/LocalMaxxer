@@ -23,12 +23,13 @@ pub struct AgentCfg {
     pub skills: Vec<PathBuf>,
     pub room: usize,
     pub asked: String,
+    pub devices: String,
     pub stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl AgentCfg {
     pub fn new(workspace: PathBuf) -> AgentCfg {
-        AgentCfg { workspace, allow: Vec::new(), bypass: false, web_max: 8, web_secs: 240, video: false, pc: false, used: false, bot: false, session: String::new(), chat: String::new(), skills: Vec::new(), room: MODEL_MAX, asked: String::new(), stop: None }
+        AgentCfg { workspace, allow: Vec::new(), bypass: false, web_max: 8, web_secs: 240, video: false, pc: false, used: false, bot: false, session: String::new(), chat: String::new(), skills: Vec::new(), room: MODEL_MAX, asked: String::new(), devices: String::new(), stop: None }
     }
 }
 
@@ -83,6 +84,10 @@ fn tool(name: &str, desc: &str, props: &[(&str, &str, &str)], required: &[&str])
 }
 
 pub fn schema(video: bool) -> String {
+    schema_with(video, false)
+}
+
+pub fn schema_with(video: bool, devices: bool) -> String {
     let mut s = String::new();
     s += &tool("read", "Read a file (any text or code, csv, docx, xlsx, pptx, pdf) or list a folder.", &[("path", "string", ""), ("offset", "integer", "first line"), ("limit", "integer", "")], &["path"]);
     s += &tool("write", "Create or overwrite a file. For .docx write markdown, for .xlsx write CSV.", &[("path", "string", ""), ("content", "string", "")], &["path", "content"]);
@@ -93,6 +98,14 @@ pub fn schema(video: bool) -> String {
     s += &tool("ask", "Ask the user and wait for the answer.", &[("question", "string", "")], &["question"]);
     if video {
         s += &tool("video", "Make an MP4 video from an animation script (.js) you wrote with write. action: render(path) renders it and shows it to the user; play(path) shows an .mp4 again.", &[("action", "string", ""), ("path", "string", "")], &["action", "path"]);
+    }
+    if devices {
+        s += &tool(
+            "delegate",
+            "Delegate tasks to loaded remote GPU device agents so they work in parallel alongside you (no queue). action: start(device, prompt, system?) starts immediately in background and returns task_id; wait(task='t1,t2' or 'all', timeout?) waits and collects results; status(task?) checks without blocking; ask(device, prompt, system?) runs and waits; list shows loaded devices.",
+            &[("action", "string", "start | wait | status | ask | list"), ("device", "string", "device id, name, capability, or auto"), ("prompt", "string", "task instructions for the remote agent"), ("system", "string", "optional system role"), ("task", "string", "task id, comma-separated ids, or all"), ("timeout", "integer", "wait timeout in seconds")],
+            &["action"],
+        );
     }
     s
 }
@@ -166,6 +179,7 @@ pub fn positional(name: &str, i: usize) -> Option<&'static str> {
         "browser" => &["action", "query", "url", "ref", "text", "path", "index"],
         "ask" => &["question"],
         "video" => &["action", "path"],
+        "delegate" => &["action", "device", "prompt", "task"],
         _ => &[],
     };
     order.get(i).copied()
@@ -260,7 +274,12 @@ pub fn pc_context() -> String {
 pub const DO_IT: &str = "\n\nWhen the user wants a file made or changed, or a command run, do it with a tool call right away. Never put the file in your answer instead, and never say it is done before the tool has answered.";
 
 pub fn system_prompt(cfg: &AgentCfg) -> String {    let os = if cfg!(windows) { "Windows, shell is PowerShell".to_string() } else if cfg!(target_os = "macos") { format!("macOS, shell is {}", shell_name()) } else { format!("Linux, shell is {}", shell_name()) };
-    format!("Working folder: \"{}\". System: {os}. Today: {}. Web lookups allowed: {}.", cfg.workspace.display(), today(), if cfg.web_max == usize::MAX { "as many as the request needs".to_string() } else { cfg.web_max.to_string() })
+    let mut base = format!("Working folder: \"{}\". System: {os}. Today: {}. Web lookups allowed: {}.", cfg.workspace.display(), today(), if cfg.web_max == usize::MAX { "as many as the request needs".to_string() } else { cfg.web_max.to_string() });
+    if !cfg.devices.is_empty() {
+        base.push_str("\nRemote GPU device agents are loaded and ready to work in parallel with you via the delegate tool (call delegate(action=\"start\", ...) to dispatch subtasks concurrently while you keep working, then delegate(action=\"wait\", task=\"all\") to collect results):\n");
+        base.push_str(&cfg.devices);
+    }
+    base
 }
 
 fn alias(c: &ToolCall, cfg: &AgentCfg) -> ToolCall {
@@ -594,6 +613,7 @@ pub fn kind(name: &str) -> &'static str {
         "ask" | "ask_user" => "ask",
         "video" => "video",
         "computer" => "pc",
+        "delegate" => "device",
         _ => "other",
     }
 }
@@ -607,7 +627,7 @@ pub fn is_doc(p: &str) -> bool {
 
 pub fn is_delegated(c: &ToolCall) -> bool {
     match c.name.as_str() {
-        "browser" | "web_search" | "web_fetch" | "video" => true,
+        "browser" | "web_search" | "web_fetch" | "video" | "delegate" => true,
         "read" => arg(c, "path").is_some_and(|p| is_doc(p) || p.contains('*')),
         "write" => arg(c, "path").map(is_doc).unwrap_or(false),
         _ => false,
@@ -813,6 +833,7 @@ pub fn label(name: &str) -> &'static str {
         "ask" => "Question",
         "video" => "Making a video",
         "computer" => "Using your PC",
+        "delegate" => "Delegating to device",
         "list_directory" => "Listing a folder",
         "read_file" => "Reading a file",
         "write_file" => "Writing a file",

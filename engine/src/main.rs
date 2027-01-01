@@ -841,6 +841,7 @@ fn handle(msg: Json, state: &Shared) {
                 cfg.bot = a.bool_of("bot").unwrap_or(false);
                 cfg.used = cfg.bot || a.bool_of("used").unwrap_or(false);
                 cfg.session = a.str_of("session").unwrap_or("").to_string();
+                cfg.devices = a.str_of("devices").unwrap_or("").to_string();
                 cfg.chat = msg.str_of("chat").unwrap_or("").to_string();
                 cfg.skills = a.get("skills").and_then(|v| v.as_arr()).map(|v| v.iter().filter_map(|x| x.as_str().map(std::path::PathBuf::from)).filter(|p| p.is_dir()).collect()).unwrap_or_default();
                 if cfg.pc {
@@ -858,7 +859,7 @@ fn handle(msg: Json, state: &Shared) {
             let wanted = tools::wants_tools(asked);
             let always = tokenizer::supports_tools(&engine.tok) && !engine.tok.lfm_tools;
             let request = if engine.deep.is_some() { messages.iter().filter(|m| m.role == "user").map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n") } else { String::new() };
-            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
+            let agent = agent.filter(|c| always || wanted || c.used || c.video || c.pc || !c.skills.is_empty() || !c.devices.is_empty()).map(|c| tools::AgentCfg { used: c.used || wanted, asked: request, ..c });
             match agent {
                 Some(cfg) => {
                     let (tx, rx) = std::sync::mpsc::channel();

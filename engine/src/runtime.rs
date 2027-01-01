@@ -2572,7 +2572,7 @@ fn run_turn(engine: &Engine, id: &str, ids: &[u32], params: &GenParams, cancel: 
     }
     if let Some(g) = &engine.any {
         let limit = context_of(engine);
-        let names = if params.tools { general::talk::tool_names(&tools::schema(true)) } else { Vec::new() };
+        let names = if params.tools { general::talk::tool_names(&tools::schema_with(true, true)) } else { Vec::new() };
         let p = fitted(engine, params);
         return general::talk::turn(&engine.tok, g, id, ids, &p, cancel, base_len, (least(limit, params), spare(limit, params)), &names);
     }
@@ -3168,7 +3168,7 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
         let doc_path = if call.name == "browser" { None } else { tools::arg(call, "path").map(|p| tools::resolve(cfg, p).display().to_string()) };
         ipc::send(&base().set("type", "tool_exec").set("workspace", cfg.workspace.display().to_string()).set("resolved", doc_path.as_deref()).set("focus", focus).set("room", cfg.room.saturating_sub(400).max(2000)));
         let slow = tools::arg(call, "action").map(|a| a.trim().eq_ignore_ascii_case("download")).unwrap_or(false);
-        let limit = if call.name == "video" { 1500 } else if slow { 200 } else { 75 };
+        let limit = if call.name == "video" { 1500 } else if call.name == "delegate" { 300 } else if slow { 200 } else { 75 };
         match wait_until(rx, cid, cancel, Some(Instant::now() + std::time::Duration::from_secs(limit))) {
             Some(AgentMsg::Output { ok, text, title, model, path, added, removed, shots, .. }) => {
                 seen = shots;
@@ -3181,7 +3181,7 @@ fn run_tool(id: &str, cid: &str, room: usize, call: &tokenizer::ToolCall, cfg: &
                 tools::ToolOut { ok, model: if ok { model_text } else { format!("Error: {text}") }, title, detail: text, path, added, removed }
             }
             _ if cancel.load(Ordering::Relaxed) => tools::ToolOut::err("Stopped", "The action was stopped."),
-            _ => tools::ToolOut::err("No response in time", "The browser did not respond in time. Try a different page or answer with what you have."),
+            _ => tools::ToolOut::err("No response in time", if call.name == "delegate" { "The remote device agent did not respond in time." } else { "The browser did not respond in time. Try a different page or answer with what you have." }),
         }
     } else {
         tools::run_local(call, cfg)
@@ -3634,7 +3634,7 @@ pub fn generate_agent(engine: Arc<Engine>, id: String, mut messages: Vec<ChatMes
     open_eyes(&engine, &messages, &cancel);
     cfg.stop = Some(Arc::clone(&cancel));
     let video_skill = !cfg.pc && (cfg.video || tools::made_video(&messages));
-    let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema(video_skill) };
+    let tools_json = if cfg.pc { tools::pc_schema() } else { tools::schema_with(video_skill, !cfg.devices.is_empty()) };
     let first_turn = !messages.iter().any(|m| m.role == "assistant");
     let seed = format!("{}{}", cfg.workspace.display(), messages.iter().find(|m| m.role == "user").map(|m| m.content.as_str()).unwrap_or(""));
     let _pc_guard = if cfg.pc { Some(PcGuard::start(&cancel)) } else { None };
