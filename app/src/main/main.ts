@@ -21,6 +21,7 @@ import { PcOverlay } from './pcOverlay';
 import { Skills } from './skills';
 import { Vault, WipeJob, runPendingWipe, scheduleWipe, validPin } from './vault';
 import { VideoMaker, VideoToolResult } from './video';
+import { inspectWorkspaceBrief, loadProjectState, saveProjectState } from './projectState';
 
 runPendingWipe();
 
@@ -1176,6 +1177,18 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
 
     let awake = -1;
+    ipcMain.handle('lmx:projectWorkspaceBrief', (e, folder: unknown, plan: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof folder !== 'string') return null;
+      return inspectWorkspaceBrief(folder, typeof plan === 'string' ? plan : undefined);
+    });
+    ipcMain.handle('lmx:projectLoadState', (e, folder: unknown, chatId: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof folder !== 'string' || typeof chatId !== 'string') return null;
+      return loadProjectState(folder, chatId);
+    });
+    ipcMain.handle('lmx:projectSaveState', (e, folder: unknown, chatId: unknown, state: unknown, progressMarkdown: unknown) => {
+      if (!fromOurUI(e.senderFrame?.url) || typeof folder !== 'string' || typeof chatId !== 'string' || typeof progressMarkdown !== 'string') return { ok: false, error: 'Invalid arguments.' };
+      return saveProjectState(folder, chatId, state, progressMarkdown);
+    });
     ipcMain.handle('lmx:keepAwake', (e, on: unknown) => {
       if (!fromOurUI(e.senderFrame?.url)) return false;
       if (on === true && awake < 0) awake = powerSaveBlocker.start('prevent-app-suspension');

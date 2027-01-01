@@ -117,6 +117,9 @@ export interface LmxBridge {
   perf(patch?: { maxSpeed?: boolean; later?: boolean }): Promise<{ maxSpeed: boolean } | null>;
   showAgentBrowser(): Promise<boolean>;
   keepAwake(on: boolean): Promise<boolean>;
+  projectWorkspaceBrief(folder: string, plan?: string): Promise<{ folder: string; entries: { name: string; kind: 'file' | 'dir'; bytes?: number }[]; notes: { file: string; text: string; truncated?: boolean }[]; existingProgress?: string } | null>;
+  projectLoadState(folder: string, chatId: string): Promise<{ state: unknown | null; progressPath: string } | null>;
+  projectSaveState(folder: string, chatId: string, state: unknown, progressMarkdown: string): Promise<{ ok: boolean; statePath?: string; progressPath?: string; error?: string }>;
   hubSearch(q: string): Promise<{ hits?: HubHit[]; error?: string } | null>;
   look(q: string, kind: string): Promise<{ hits: Found[]; note?: string } | { open: string; pick?: string; media?: 'image' | 'video' } | { error: string } | null>;
   face(name: string): Promise<string | null>;
