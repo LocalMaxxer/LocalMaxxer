@@ -1,5 +1,6 @@
 import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, Menu, nativeImage, powerSaveBlocker, protocol, session, shell, systemPreferences } from 'electron';
 import { readAttachment } from './attach.js';
+import { appFolder } from './appFolder.js';
 import { UpdateInfo, checkUpdate, installUpdate, version } from './update.js';
 import * as crypto from 'node:crypto';
 import * as fsSync from 'node:fs';
@@ -379,7 +380,7 @@ function keepPage(html: string): string {
 }
 
 function defaultWorkspace(): string {
-  const dir = path.join(app.getPath('documents'), 'LocalMaxxer');
+  const dir = appFolder(app.getPath('home'), app.getPath('documents'));
   try {
     fsSync.mkdirSync(dir, { recursive: true });
   } catch {
@@ -1075,7 +1076,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
     });
     ipcMain.handle('lmx:botFolder', async (e, id: unknown, name: unknown) => {
       if (!fromOurUI(e.senderFrame?.url) || typeof id !== 'string' || typeof name !== 'string') return null;
-      const root = path.join(app.getPath('documents'), 'LocalMaxxer', 'MaxxBot');
+      const root = appFolder(app.getPath('home'), app.getPath('documents'), 'MaxxBot');
       const plain = name.replace(/[^\p{L}\p{N} _-]/gu, '').trim().slice(0, 40) || 'Bot';
       for (let i = 1; i < 200; i++) {
         const dir = path.join(root, i === 1 ? plain : `${plain} ${i}`);
