@@ -5,7 +5,7 @@ import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, mi
 import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, turboMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
-import { running, eyesOf, chooseFolder, downloadPanel, items, modelsFolder, onDownloads, ownModels, refresh as refreshDownloads, variantsOf, watch, hasQwen4 } from './downloads.js';
+import { running, eyesOf, chooseFolder, downloadPanel, items, modelsFolder, onDownloads, ownModels, refresh as refreshDownloads, variantsOf, watch, hasQwen4, pcModelFor } from './downloads.js';
 import { kindTag, kindsCard } from './brain.js';
 import { Kind, createExplore, faceOf, sharedTag, sized, ssdTag } from './explore.js';
 import { askRoom } from './room.js';
@@ -344,9 +344,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   void window.lmx.imagesDir().then((d) => (imagesRoot = d));
   let videoDraft: { id: string; folder: string } | null = null;
   let pcOn = false;
-  const qwenPicked = (): boolean => hasQwen4() && /^qwen4/i.test(pickedModel()?.id ?? '');
+  const pcModel = () => pcModelFor(pickedModel() ?? null);
+  const qwenPicked = (): boolean => pcModel() !== null;
   const isPcChat = (): boolean => qwenPicked() && !isVideoChat() && !!(current ? current.pc ?? pcOn : pcOn);
-  const pcModel = () => ctx.plan.models.find((m) => /^qwen4/i.test(m.id)) ?? null;
   const PC_MIN_CTX = 32768;
   let videosRoot: string | null = null;
   void window.lmx.videosDir().then((d) => (videosRoot = d));
@@ -2887,11 +2887,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   async function startVoicePc() {
     if (!(await pcAllowed(true))) return;
     const q = pcModel();
-    if (!q || !hasQwen4()) {
+    if (!hasQwen4()) {
       toast('PC Maxxer (Voice) needs Qwen 4. Download it in Settings → Models first.');
       return;
     }
-    if (!qwenPicked()) {
+    if (!q) {
       toast('PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.');
       return;
     }
@@ -2935,11 +2935,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (v) {
       const q = pcModel();
       if (!(await pcAllowed(false))) return;
-      if (!q || !hasQwen4()) {
+      if (!hasQwen4()) {
         toast('PC Maxxer needs Qwen 4. Download it in Settings → Models first.');
         return;
       }
-      if (!qwenPicked()) {
+      if (!q) {
         toast('PC Maxxer works with Qwen 4 only. Pick Qwen 4 first.');
         return;
       }
@@ -3169,7 +3169,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const m = (opts.model ? ctx.plan.models.find((x) => x.id === opts.model) : null) ?? (chat && !chat.video ? pickedModel() : model());
     return chat?.video && !canVideo(m) ? videoModel() ?? m : m;
   };
-  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && hasQwen4() && /^qwen4/i.test(m.id);
+  const pcRun = (chat: Chat, m: ModelRec) => !chat.video && !!(chat.pc ?? pcOn) && pcModelFor(m) !== null;
   const roomFor = (chat: Chat, m: ModelRec) => (chat.video ? Math.max(contextLen(), Math.min(VIDEO_MIN_CTX, ctxMax())) : pcRun(chat, m) ? Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())) : Math.min(chat.ctx ?? store.load<number>('context', 32768), m.context_max ?? 32768));
 
   function requestFor(chat: Chat, m: ModelRec, id: string, list: EngineMsg[], opts: RunOpts) {
