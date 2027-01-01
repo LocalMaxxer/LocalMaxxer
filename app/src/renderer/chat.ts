@@ -40,6 +40,32 @@ import { ThemePref, setThemePref, themePref } from './theme.js';
 import * as store from './store.js';
 import { SkillUse, createSkills } from './skills.js';
 import { COMPACT_ASK, GO_ON, GO_ON_TOOLS, WRAP_UP, charsOf, lastPart, plainNotes, sound, summaryNote, digest, budget, type Pace } from './compact.js';
+import {
+  type ProjectStage,
+  type ProjectState,
+  activeStage,
+  applyHandoffToProject,
+  applyStepHarvestToProject,
+  buildPlanningSystemNote,
+  buildStageRolloverSummary,
+  buildStageStartPrompt,
+  buildStageSystemNote,
+  createInitialProjectState,
+  decideAutonomousNext,
+  explicitQuestionIn,
+  extractExplicitPlanFile,
+  extractStagesFromMarkdown,
+  formatAutonomousDisplayText,
+  harvestStepProgress,
+  hydrateProjectState,
+  parseProjectPlan,
+  parseStageHandoff,
+  renderProgressMarkdown,
+  setProjectStages,
+  summarizePlanGoal,
+  MID_STAGE_COMPACT_CTX_FRAC,
+  STAGE_ROLLOVER_CTX_FRAC,
+} from './autonomous.js';
 
 interface Stats {
   tokens: number;
@@ -94,6 +120,7 @@ interface RunOpts {
   model?: string;
   skill?: SkillUse;
   hops?: number;
+  noProgressHops?: number;
   wrap?: boolean;
   note?: string;
 }
@@ -130,6 +157,8 @@ interface Chat {
   jobId?: string;
   ctx?: number;
   tools?: boolean;
+  autoMode?: boolean;
+  autonomous?: ProjectState;
   video?: boolean;
   pc?: boolean;
   pinned?: number;
@@ -216,10 +245,16 @@ let tbCleanup: (() => void) | null = null;
 export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): void {
   let chats: Chat[] = store
     .load<Chat[]>('chats', [])
-    .map((c) => ({ ...c, updated: c.updated ?? c.created ?? Date.now(), messages: c.messages.map(reopened) }))
+    .map((c) => {
+      const hydrated = c.autonomous ? hydrateProjectState(c.autonomous) : null;
+      const autonomous = hydrated && (hydrated.phase === 'running' || hydrated.phase === 'planning')
+        ? { ...hydrated, phase: 'paused' as const, lastNote: hydrated.lastNote || 'Paused when the app closed. Click Resume to continue.' }
+        : hydrated ?? undefined;
+      return { ...c, autonomous, updated: c.updated ?? c.created ?? Date.now(), messages: c.messages.map(reopened) };
+    })
     .sort((a, b) => b.updated - a.updated);
   let current: Chat | null = null;
-  interface Run { waits?: boolean; fresh?: boolean; reading?: { at: number; n: number }; id: string; msg: Msg; body: HTMLElement; sentAt: number; firstAt: number | null; tokens: number; thinkAt: number | null; kind: 'chat' | 'compact'; fold?: Fold; opts?: RunOpts; turn: number; chat?: Chat; ttftText?: string; rateText?: string; promptTokens?: number; turnTokens?: number; meterAt?: number; lastAt?: number; genMs?: number; genTokens?: number }
+  interface Run { waits?: boolean; fresh?: boolean; reading?: { at: number; n: number }; id: string; msg: Msg; body: HTMLElement; sentAt: number; firstAt: number | null; tokens: number; thinkAt: number | null; kind: 'chat' | 'compact'; fold?: Fold; opts?: RunOpts; turn: number; chat?: Chat; handoffCaptured?: string; ttftText?: string; rateText?: string; promptTokens?: number; turnTokens?: number; meterAt?: number; lastAt?: number; genMs?: number; genTokens?: number }
   let active: Run | null = null;
   let renderQueued = false;
   let query = '';
@@ -230,6 +265,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let effort: Effort = store.load<Effort>('effort', store.load<boolean>('thinking', false) ? 'high' : 'off');
   let toolsOn = false;
   const chatTools = (): boolean => current?.tools ?? toolsOn;
+  let autoModeOn = false;
+  const chatAuto = (): boolean => !current?.jobId && !isVideoChat() && !isPcChat() && (current ? !!(current.autoMode || current.autonomous) : autoModeOn);
+  const projectOpen = new Set<string>();
   let permMode = store.load<'bypass' | 'ask'>('permMode', 'bypass');
   const RESEARCH = { none: { lookups: 0, secs: 0 }, quick: { lookups: 4, secs: 0 }, balanced: { lookups: 8, secs: 0 }, deep: { lookups: 16, secs: 0 } };
   const THINK = { short: 1000, medium: 3000, long: 12000, none: 0 };
@@ -506,6 +544,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const fitVideo = fitRow(vidRow, vidVoice.el);
   const headCtl = h('div', { class: 'head-ctl' });
   const ctxRing = h('button', { class: 'chip ctx-meter', type: 'button' });
+  const projectBar = h('div', { class: 'project-bar hidden' });
   const compactBar = h('div', { class: 'compact-bar hidden' });
   const tasksBtn = h('button', { class: 'tasks-btn', type: 'button', title: 'Show the side panel: tasks, terminal, browser and context' });
   const pickerMenu = h('div', { class: 'ctl-menu hidden' });
@@ -765,6 +804,24 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }],
         })
       : null;
+    const autoOn = chatAuto() && canTools;
+    const autoPop = canTools && !current?.jobId
+      ? iconPop({
+          icon: 'repeat',
+          tip: autoOn ? 'Autonomous project: on' : 'Autonomous project: off',
+          on: autoOn,
+          off: !autoOn,
+          disabled: !!active,
+          width: 330,
+          sections: () => [{
+            title: 'Autonomous project mode',
+            items: [
+              { label: 'On (Plan & execute stages)', sub: 'Plans ordered stages, saves durable progress to .localmaxxer/PROGRESS.md, and auto-compacts & continues across every stage right in this chat.', icon: 'repeat', checked: autoOn, onClick: () => setChatAuto(true) },
+              { label: 'Off (Standard chat)', sub: 'Normal interactive chat. Long tool runs still auto-compact cleanly.', checked: !autoOn, onClick: () => setChatAuto(false) },
+            ],
+          }],
+        })
+      : null;
     const vid = isVideoChat();
     if (vid) {
       const pick = videoPick();
@@ -839,7 +896,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }],
         });
     ctlRow.replaceChildren(
-      ...(vid || pcNow ? [] : [toolsPop, ...(folderPop ? [folderPop] : [])]), thinkPop, ...(turboPop ? [turboPop] : []), ...(vid ? [] : [pcPop]), ...(vid || pcNow ? [] : [...(permPop ? [permPop] : [])]), ...(canSkill() ? [skillMenu.el] : []),
+      ...(vid || pcNow ? [] : [toolsPop, ...(autoPop ? [autoPop] : []), ...(folderPop ? [folderPop] : [])]), thinkPop, ...(turboPop ? [turboPop] : []), ...(vid ? [] : [pcPop]), ...(vid || pcNow ? [] : [...(permPop ? [permPop] : [])]), ...(canSkill() ? [skillMenu.el] : []),
       h('span', { class: 'ctl-sep' }),
       h('div', { class: 'ctl-anchor' }, modelChip, pickerMenu), ctxSel,
       h('span', { class: 'ctl-spacer' }), ctxWrap,
@@ -918,12 +975,40 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function setChatTools(v: boolean) {
     if (current) {
       current.tools = v;
+      if (!v) current.autoMode = false;
       if (current.messages.length) persist();
     } else {
       toolsOn = v;
+      if (!v) autoModeOn = false;
     }
     toast(v ? 'Tools on: the AI can work with files, commands and the web.' : 'Tools off: faster replies, chat only.');
     renderControls();
+    renderProjectBar();
+  }
+  function setChatAuto(v: boolean) {
+    if (current) {
+      current.autoMode = v;
+      if (v) current.tools = true;
+      else if (current.autonomous && (current.autonomous.phase === 'running' || current.autonomous.phase === 'planning')) {
+        current.autonomous.phase = 'paused';
+        current.autonomous.lastNote = 'Autonomous mode turned off.';
+        current.autonomous.updatedAt = Date.now();
+        void saveAutonomousToDisk(current);
+      }
+      if (current.messages.length) persist();
+    } else {
+      autoModeOn = v;
+      if (v) toolsOn = true;
+    }
+    if (v && permMode === 'ask') {
+      permMode = 'bypass';
+      store.save('permMode', permMode);
+    }
+    toast(v
+      ? 'Autonomous project mode on: plans stages, saves progress to .localmaxxer/PROGRESS.md, and auto-compacts through every stage.'
+      : 'Autonomous project mode off.');
+    renderControls();
+    renderProjectBar();
   }
 
   const putBot = (b: Bot): Bot => {
@@ -1709,7 +1794,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     return btn;
   }
   const composerBox = h('div', { class: 'composer-box' }, attachBtn, input, micBtn, sendBtn);
-  const composer = h('div', { class: 'composer' }, compactBar, attachRow, vidRow, composerBox, ctlRow);
+  const composer = h('div', { class: 'composer' }, projectBar, compactBar, attachRow, vidRow, composerBox, ctlRow);
   composer.addEventListener('dragover', (e) => {
     if (!e.dataTransfer?.types.includes('Files')) return;
     e.preventDefault();
@@ -1983,6 +2068,33 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   const HOLD = 900;
   const FOLD = 380;
   const stepSig = (s: Step) => JSON.stringify(s, (_k, v) => (typeof v === 'string' && v.length > 160 ? `${v.length}:${v.slice(0, 60)}:${v.slice(-60)}` : v));
+  function handoffCard(parsed: ReturnType<typeof formatAutonomousDisplayText>): HTMLElement | null {
+    if (parsed.handoffPending) {
+      return h('div', { class: 'handoff-pill live' }, h('span', { class: 'spinner-xs' }), h('span', null, 'Saving stage handoff to PROGRESS.md…'));
+    }
+    if (parsed.planPending) {
+      return h('div', { class: 'handoff-pill live' }, h('span', { class: 'spinner-xs' }), h('span', null, 'Saving project plan to PROGRESS.md…'));
+    }
+    if (parsed.handoff) {
+      const ho = parsed.handoff;
+      const badge = ho.status === 'done' ? 'Stage complete · handoff saved' : ho.status === 'blocked' ? 'Stage blocked · handoff saved' : 'Stage checkpoint saved';
+      const rows: HTMLElement[] = [];
+      if (ho.summary) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Summary: '), ho.summary));
+      if (ho.verified) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Verified: '), ho.verified));
+      if (ho.artifacts.length) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Artifacts: '), ho.artifacts.join(', ')));
+      if (ho.facts.length) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Carried facts:'), h('ul', { class: 'ho-list' }, ...ho.facts.map((f) => h('li', null, f)))));
+      if (ho.decisions.length) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Decisions:'), h('ul', { class: 'ho-list' }, ...ho.decisions.map((d) => h('li', null, d)))));
+      if (ho.deadEnds.length) rows.push(h('div', { class: 'ho-row' }, h('b', null, 'Ruled out:'), h('ul', { class: 'ho-list' }, ...ho.deadEnds.map((d) => h('li', null, d)))));
+      return h('details', { class: `handoff-card s-${ho.status}` },
+        h('summary', null, icon(ho.status === 'done' ? 'check' : ho.status === 'blocked' ? 'alert' : 'doc', 13), h('span', { class: 'ho-title' }, badge), ho.summary ? h('span', { class: 'ho-preview' }, ho.summary) : null, h('span', { class: 'think-chev' }, icon('chevron', 13))),
+        h('div', { class: 'handoff-body' }, ...rows));
+    }
+    if (parsed.planSaved) {
+      return h('div', { class: 'handoff-pill done' }, icon('check', 13), h('span', null, 'Project plan saved to PROGRESS.md'));
+    }
+    return null;
+  }
+
   function chunks(list: [Step, number][], streamAt: number): Part[] {
     const want: Part[] = [];
     let run: Step[] = [];
@@ -2003,27 +2115,38 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (!s.text?.trim() || s.hush) continue;
         flush();
         const streaming = i === streamAt;
-        const text = s.text;
-        want.push({
-          key: `x${i}`,
-          sig: `${streaming ? 1 : 0}${text}`,
-          make: () => {
-            const md = h('div', { class: `md ${streaming ? 'streaming' : ''}` });
-            if (streaming) streamMarkdown(md, text);
-            else md.append(renderMarkdown(text));
-            return md;
-          },
-          patch: (el) => {
-            if (!el.classList.contains('md')) return false;
-            el.classList.toggle('streaming', streaming);
-            if (streaming) streamMarkdown(el, text);
-            else {
-              endStream(el);
-              el.replaceChildren(renderMarkdown(text));
-            }
-            return true;
-          },
-        });
+        const parsed = formatAutonomousDisplayText(s.text);
+        const text = parsed.visible;
+        if (text) {
+          want.push({
+            key: `x${i}`,
+            sig: `${streaming ? 1 : 0}${text}`,
+            make: () => {
+              const md = h('div', { class: `md ${streaming ? 'streaming' : ''}` });
+              if (streaming) streamMarkdown(md, text);
+              else md.append(renderMarkdown(text));
+              return md;
+            },
+            patch: (el) => {
+              if (!el.classList.contains('md')) return false;
+              el.classList.toggle('streaming', streaming);
+              if (streaming) streamMarkdown(el, text);
+              else {
+                endStream(el);
+                el.replaceChildren(renderMarkdown(text));
+              }
+              return true;
+            },
+          });
+        }
+        const card = handoffCard(parsed);
+        if (card) {
+          want.push({
+            key: `ho${i}`,
+            sig: JSON.stringify([parsed.handoffPending, parsed.planPending, parsed.planSaved, parsed.handoff]),
+            make: () => card,
+          });
+        }
       } else {
         if (!run.length) runAt = i;
         run.push(s);
@@ -2799,6 +2922,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     syncBrowser();
     renderNav();
     renderControls();
+    renderProjectBar();
     renderCompactBar();
     renderChatList();
     renderTranscript();
@@ -2811,6 +2935,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (held(() => openChat(c))) return;
     appEl.classList.remove('rail-open');
     current = c;
+    if (c.autonomous && c.folder && !active) {
+      void window.lmx.projectLoadState(c.folder, c.id).then((loaded) => {
+        if (!loaded?.state || current !== c) return;
+        const disk = hydrateProjectState(loaded.state);
+        if (disk && disk.updatedAt > (c.autonomous?.updatedAt ?? 0)) {
+          const normalized = disk.phase === 'running' || disk.phase === 'planning'
+            ? { ...disk, phase: 'paused' as const }
+            : disk;
+          c.autonomous = { ...normalized, progressPath: loaded.progressPath };
+          persist();
+          renderProjectBar();
+        } else if (loaded.progressPath && c.autonomous && !c.autonomous.progressPath) {
+          c.autonomous.progressPath = loaded.progressPath;
+          renderProjectBar();
+        }
+      }).catch(() => {});
+    }
     if (c.video && panel.open && panel.tab === 'media') {
       const latest = videos.find((v) => v.chatId === c.id);
       if (latest && panel.video?.path !== latest.path) void mediaUrl(latest.path).then((url) => url && panel.playVideo({ ...latest, url, codec: latest.codec === 'vp9' ? 'VP9' : 'H.264' }, false));
@@ -2989,7 +3130,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const title = firstText.slice(0, 60) + (firstText.length > 60 ? '…' : '');
     const c: Chat = isVideoChat() && videoDraft
       ? { id: videoDraft.id, title, created: now, updated: now, model: model()?.id, messages: [], folder: videoDraft.folder, tools: true, video: true }
-      : { id: newId('c'), title, created: now, updated: now, model: model()?.id, messages: [], folder: toolsOn ? draftFolder ?? undefined : undefined, tools: toolsOn, ...(pcOn ? { pc: true } : {}), ...(draftSkills.length ? { skills: draftSkills } : {}) };
+      : { id: newId('c'), title, created: now, updated: now, model: model()?.id, messages: [], folder: (toolsOn || autoModeOn) ? draftFolder ?? undefined : undefined, tools: toolsOn || autoModeOn, ...(autoModeOn ? { autoMode: true } : {}), ...(pcOn ? { pc: true } : {}), ...(draftSkills.length ? { skills: draftSkills } : {}) };
     videoDraft = null;
     draftSkills = [];
     chats.unshift(c);
@@ -3107,7 +3248,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         return;
       }
     }
-    if (!isVideoChat() && !isPcChat() && chatTools() && m.tools !== false && !folderOf()) {
+    if (!isVideoChat() && !isPcChat() && (chatTools() || chatAuto()) && m.tools !== false && !folderOf()) {
       toast('Choose a folder for the AI to work in first.');
       if (!(await pickFolder())) return;
     }
@@ -3118,7 +3259,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     pending = [];
     renderAttach();
     input.value = '';
-    run(chat);
+    if (chat.autoMode || chat.autonomous) {
+      if (!chat.folder) chat.folder = folderOf() ?? undefined;
+      void startAutonomousProject(chat, text);
+    } else {
+      run(chat);
+    }
   }
 
   function editFrom(index: number) {
@@ -3206,6 +3352,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       }));
       return;
     }
+    if (!bot && chat.autonomous && (chat.autonomous.phase === 'running' || chat.autonomous.phase === 'planning') && opts.note === undefined) {
+      opts = {
+        ...opts,
+        tools: true,
+        note: chat.autonomous.phase === 'running'
+          ? buildStageSystemNote(chat.autonomous)
+          : buildPlanningSystemNote(chat.autonomous, null),
+      };
+    }
     const m = modelFor(opts, chat);
     if (!m || !isHere(m.id)) {
       if (botRun?.chat === chat) jobFinished(chat, { role: 'assistant', text: 'The model is not on this ' + PC + ' any more.' }, 'error');
@@ -3259,9 +3414,429 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     syncHud();
     pausing(true);
     renderControls();
+    renderProjectBar();
     const name = !chat.named && !chat.jobId && !opts.hops && chat.messages.filter((x) => x.role === 'user').length === 1;
     if (name) naming.set(id, chat);
     whenFree(crew.mine(() => send({ ...requestFor(chat, m, id, historyFor(chat, chat.messages.indexOf(reply)), opts), fold: !usePc, ...(name ? { name } : {}) })), id);
+  }
+
+  function saveAutonomousToDisk(chat: Chat): Promise<void> {
+    if (!chat.autonomous || !chat.folder) return Promise.resolve();
+    const md = renderProgressMarkdown(chat.autonomous);
+    return window.lmx.projectSaveState(chat.folder, chat.id, chat.autonomous, md).then((res) => {
+      if (res?.ok && res.progressPath && chat.autonomous) {
+        chat.autonomous.progressPath = res.progressPath;
+      }
+    }).catch(() => {});
+  }
+
+  function rolloverAutonomousStage(chat: Chat, opts: RunOpts, previousStage?: ProjectStage | null) {
+    if (!chat.autonomous) return;
+    const summary = buildStageRolloverSummary(chat.autonomous, previousStage);
+    chat.autonomous.totalRollovers += 1;
+    chat.autonomous.updatedAt = Date.now();
+    chat.summary = summary;
+    chat.summaryUpTo = chat.messages.length;
+    chat.summaryKeep = [];
+    chat.summaryAsk = undefined;
+    chat.ctxUsed = TOOL_ROOM + Math.round(summary.length * 0.3);
+    chat.messages.push({ role: 'user', text: buildStageStartPrompt(chat.autonomous, previousStage), auto: true });
+    persist();
+    void saveAutonomousToDisk(chat).then(() => {
+      renderAll();
+      run(chat, { ...opts, hops: 0, noProgressHops: 0, note: undefined });
+    });
+  }
+
+  async function startAutonomousProject(chat: Chat, userPrompt: string) {
+    chat.tools = true;
+    chat.autoMode = true;
+    if (!chat.folder) chat.folder = folderOf() ?? agentCfg?.workspace ?? undefined;
+    void window.lmx.keepAwake(true);
+
+    const existing = chat.autonomous;
+    if (existing && existing.phase !== 'done') {
+      if (userPrompt.trim()) {
+        existing.decisions = [...existing.decisions, `User guidance: ${userPrompt.trim().slice(0, 240)}`].slice(-40);
+      }
+      existing.stageNoProgressTurns = 0;
+      existing.phase = existing.stages.length ? 'running' : 'planning';
+      existing.lastNote = undefined;
+      existing.updatedAt = Date.now();
+      persist();
+      await saveAutonomousToDisk(chat);
+      renderProjectBar();
+      const m = modelFor({ tools: true }, chat);
+      const room = m ? roomFor(chat, m) : contextLen();
+      const frac = (chat.ctxUsed ?? 0) / Math.max(1, room);
+      if (existing.phase === 'running' && frac >= MID_STAGE_COMPACT_CTX_FRAC) {
+        existing.totalRollovers += 1;
+        const cur = activeStage(existing);
+        if (cur) cur.rollovers += 1;
+        void saveAutonomousToDisk(chat);
+        if (compact(chat, 'go on', { tools: true, hops: 0, noProgressHops: 0 })) return;
+      }
+      run(chat, { tools: true });
+      return;
+    }
+
+    const planFile = extractExplicitPlanFile(userPrompt);
+    let state = createInitialProjectState(chat.id, userPrompt, planFile);
+    chat.autonomous = state;
+    persist();
+    renderProjectBar();
+
+    const promptStages = extractStagesFromMarkdown(userPrompt);
+    if (promptStages.length >= 2) {
+      state = setProjectStages(
+        { ...state, goal: summarizePlanGoal(userPrompt) },
+        promptStages,
+        [`Loaded ${promptStages.length} stages directly from the user prompt`],
+      );
+      chat.autonomous = state;
+      persist();
+      await saveAutonomousToDisk(chat);
+      renderProjectBar();
+      run(chat, { tools: true });
+      return;
+    }
+
+    const brief = chat.folder ? await window.lmx.projectWorkspaceBrief(chat.folder, planFile).catch(() => null) : null;
+    if (chat.autonomous !== state) return;
+
+    const explicitNote = planFile
+      ? brief?.notes.find((n) => n.file.toLowerCase() === planFile.toLowerCase())
+      : /\bplan\b/i.test(userPrompt)
+        ? brief?.notes.find((n) => /^(?:plan|roadmap)\.md$/i.test(n.file))
+        : undefined;
+    const prePlanned = explicitNote ? extractStagesFromMarkdown(explicitNote.text) : [];
+    if (prePlanned.length >= 2) {
+      state = setProjectStages(state, prePlanned, [`Loaded ${prePlanned.length} stages from ${explicitNote!.file}`]);
+      chat.autonomous = state;
+      persist();
+      await saveAutonomousToDisk(chat);
+      renderProjectBar();
+      run(chat, { tools: true });
+      return;
+    }
+
+    await saveAutonomousToDisk(chat);
+    renderProjectBar();
+    run(chat, { tools: true, note: buildPlanningSystemNote(state, brief) });
+  }
+
+  function resumeAutonomousProject(chat: Chat) {
+    if (!chat.autonomous || active) return;
+    chat.tools = true;
+    chat.autoMode = true;
+    chat.autonomous.stageNoProgressTurns = 0;
+    chat.autonomous.phase = chat.autonomous.stages.length ? 'running' : 'planning';
+    chat.autonomous.lastNote = undefined;
+    chat.autonomous.updatedAt = Date.now();
+    const cur = activeStage(chat.autonomous);
+    chat.messages.push({
+      role: 'user',
+      auto: true,
+      text: cur
+        ? `Resume autonomous project on stage ${cur.id}: ${cur.title}. Check \`.localmaxxer/PROGRESS.md\` if needed, continue using tools immediately, and emit <stage_handoff> when ${cur.id} is verified complete.`
+        : 'Resume autonomous project planning, inspect the workspace, and output <project_plan> JSON.',
+    });
+    void window.lmx.keepAwake(true);
+    persist();
+    void saveAutonomousToDisk(chat);
+    renderAll();
+    const m = modelFor({ tools: true }, chat);
+    const room = m ? roomFor(chat, m) : contextLen();
+    if (chat.autonomous.phase === 'running' && (chat.ctxUsed ?? 0) / Math.max(1, room) >= MID_STAGE_COMPACT_CTX_FRAC) {
+      chat.autonomous.totalRollovers += 1;
+      if (cur) cur.rollovers += 1;
+      void saveAutonomousToDisk(chat);
+      if (compact(chat, 'go on', { tools: true, hops: 0, noProgressHops: 0 })) return;
+    }
+    run(chat, { tools: true });
+  }
+
+  function pauseAutonomousProject(chat: Chat) {
+    if (!chat.autonomous) return;
+    chat.autonomous.phase = 'paused';
+    chat.autonomous.lastNote = 'Paused by user.';
+    chat.autonomous.updatedAt = Date.now();
+    void saveAutonomousToDisk(chat);
+    void window.lmx.keepAwake(false);
+    persist();
+    if (active && active.chat === chat) stop();
+    else renderAll();
+  }
+
+  function onAutonomousTurnDone(chat: Chat, msg: Msg, ran: RunOpts, capturedText?: string): boolean {
+    const state = chat.autonomous;
+    if (!state || (state.phase !== 'planning' && state.phase !== 'running')) return false;
+    const list = msg.steps ?? [];
+    const tail = list.slice(list.map((s) => s.t).lastIndexOf('tool') + 1).filter((s) => s.t === 'text' && s.text?.trim());
+    const said = (capturedText?.trim() || (tail.length ? tail.map((s) => s.text!).join('\n') : msg.text)).trim();
+    const harvest = harvestStepProgress(list);
+    const m = modelFor(ran, chat);
+    const room = m ? roomFor(chat, m) : contextLen();
+    const ctxFrac = (chat.ctxUsed ?? 0) / Math.max(1, room);
+
+    if (state.phase === 'planning') {
+      const fromTail = parseProjectPlan(said);
+      const fromFull = fromTail.stages.length ? fromTail : parseProjectPlan(msg.text);
+      const planCardStages = !fromFull.stages.length && (msg.plan?.items?.length ?? 0) >= 2
+        ? msg.plan!.items.map((title) => ({ title, objective: title }))
+        : [];
+      const stages = fromFull.stages.length ? fromFull.stages : planCardStages;
+      const facts = fromFull.facts;
+      if (stages.length > 0) {
+        let nextState = setProjectStages(state, stages, facts);
+        nextState = applyStepHarvestToProject(nextState, harvest);
+        chat.autonomous = nextState;
+        persist();
+        void saveAutonomousToDisk(chat);
+        if (nextState.phase === 'done') {
+          void window.lmx.keepAwake(false);
+          renderAll();
+          return false;
+        }
+        if (ctxFrac >= STAGE_ROLLOVER_CTX_FRAC) {
+          rolloverAutonomousStage(chat, { ...ran, tools: true }, null);
+        } else {
+          chat.messages.push({ role: 'user', text: buildStageStartPrompt(nextState, null), auto: true });
+          persist();
+          renderAll();
+          run(chat, { ...ran, tools: true, hops: 0, noProgressHops: 0, note: undefined });
+        }
+        return true;
+      }
+
+      const q = explicitQuestionIn(said);
+      if (q) {
+        state.phase = 'waiting_user';
+        state.lastNote = q;
+        state.updatedAt = Date.now();
+        void saveAutonomousToDisk(chat);
+        void window.lmx.keepAwake(false);
+        persist();
+        renderAll();
+        return false;
+      }
+
+      state.stageNoProgressTurns += 1;
+      if (state.stageNoProgressTurns >= 2) {
+        let nextState = setProjectStages(state, [{ title: 'Execute and verify project', objective: state.goal, verification: 'Verify all deliverables and outputs with real tools.' }], harvest.shellFacts);
+        nextState = applyStepHarvestToProject(nextState, harvest);
+        chat.autonomous = nextState;
+        persist();
+        void saveAutonomousToDisk(chat);
+        chat.messages.push({ role: 'user', text: buildStageStartPrompt(nextState, null), auto: true });
+        renderAll();
+        run(chat, { ...ran, tools: true, hops: 0, noProgressHops: 0, note: undefined });
+        return true;
+      }
+
+      chat.messages.push({
+        role: 'user',
+        auto: true,
+        text: 'Output the concrete multi-stage roadmap now inside a `<project_plan>{"stages":[{"title":"...","objective":"...","verification":"..."}],"facts":[...]}</project_plan>` block so execution of Stage 1 can start immediately.',
+      });
+      persist();
+      renderAll();
+      run(chat, { ...ran, tools: true, note: buildPlanningSystemNote(state, null) });
+      return true;
+    }
+
+    const handoff = parseStageHandoff(said);
+    const curBefore = activeStage(state);
+    const decision = decideAutonomousNext(state, { text: said, handoff, harvest, ctxFrac });
+
+    const bumpAttempts = (st: ProjectState): ProjectState => ({
+      ...st,
+      stages: st.stages.map((s, idx) => (idx === st.activeIndex ? { ...s, attempts: s.attempts + 1 } : s)),
+    });
+
+    if (decision.action === 'wait_user') {
+      chat.autonomous = { ...applyStepHarvestToProject(bumpAttempts(state), harvest), phase: 'waiting_user', lastNote: decision.reason, updatedAt: Date.now() };
+      void saveAutonomousToDisk(chat);
+      void window.lmx.keepAwake(false);
+      persist();
+      renderAll();
+      return false;
+    }
+
+    if (decision.action === 'blocked') {
+      chat.autonomous = handoff
+        ? applyHandoffToProject(bumpAttempts(state), handoff, harvest)
+        : { ...applyStepHarvestToProject(bumpAttempts(state), harvest), phase: 'blocked', lastNote: decision.reason, updatedAt: Date.now() };
+      chat.autonomous.phase = 'blocked';
+      chat.autonomous.lastNote = decision.reason;
+      void saveAutonomousToDisk(chat);
+      void window.lmx.keepAwake(false);
+      persist();
+      renderAll();
+      return false;
+    }
+
+    if (decision.action === 'pause_stagnated') {
+      chat.autonomous = { ...applyStepHarvestToProject(bumpAttempts(state), harvest), phase: 'paused', lastNote: decision.reason, updatedAt: Date.now() };
+      void saveAutonomousToDisk(chat);
+      void window.lmx.keepAwake(false);
+      persist();
+      renderAll();
+      return false;
+    }
+
+    if (decision.action === 'complete_project') {
+      const updated = handoff
+        ? applyHandoffToProject(bumpAttempts(state), handoff, harvest)
+        : applyStepHarvestToProject(bumpAttempts(state), harvest);
+      updated.phase = 'done';
+      updated.lastNote = 'All stages completed and verified.';
+      updated.updatedAt = Date.now();
+      chat.autonomous = updated;
+      void saveAutonomousToDisk(chat);
+      void window.lmx.keepAwake(false);
+      persist();
+      toast('Autonomous project completed!');
+      renderAll();
+      return false;
+    }
+
+    if (decision.action === 'advance_stage') {
+      const updated = handoff
+        ? applyHandoffToProject(bumpAttempts(state), handoff, harvest)
+        : applyStepHarvestToProject(bumpAttempts(state), harvest);
+      const finishedStage = curBefore ? updated.stages.find((s) => s.id === curBefore.id) ?? curBefore : null;
+      chat.autonomous = updated;
+      persist();
+      if (decision.rollover) {
+        rolloverAutonomousStage(chat, { ...ran, tools: true }, finishedStage);
+      } else {
+        void saveAutonomousToDisk(chat);
+        chat.messages.push({ role: 'user', text: buildStageStartPrompt(updated, finishedStage), auto: true });
+        persist();
+        renderAll();
+        run(chat, { ...ran, tools: true, hops: 0, noProgressHops: 0, note: undefined });
+      }
+      return true;
+    }
+
+    const madeProgress = harvest.meaningfulTools > 0 || harvest.editedFiles.length > 0 || (handoff?.facts.length ?? 0) > 0 || (handoff?.artifacts.length ?? 0) > 0;
+    const updated = handoff
+      ? applyHandoffToProject(bumpAttempts(state), { ...handoff, status: 'continue' }, harvest)
+      : applyStepHarvestToProject(bumpAttempts(state), harvest);
+    updated.stageNoProgressTurns = madeProgress ? 0 : state.stageNoProgressTurns + 1;
+    chat.autonomous = updated;
+    persist();
+    void saveAutonomousToDisk(chat);
+
+    if (decision.action === 'compact_and_continue') {
+      updated.totalRollovers += 1;
+      const cur = activeStage(updated);
+      if (cur) cur.rollovers += 1;
+      void saveAutonomousToDisk(chat);
+      if (compact(chat, 'go on', { ...ran, tools: true, hops: (ran.hops ?? 0) + 1, noProgressHops: 0, note: undefined })) {
+        return true;
+      }
+    }
+
+    chat.messages.push({ role: 'user', text: decision.prompt || GO_ON_TOOLS, auto: true });
+    persist();
+    renderAll();
+    run(chat, { ...ran, tools: true, note: undefined });
+    return true;
+  }
+
+  function renderProjectBar() {
+    if (crew.later(renderProjectBar)) return;
+    const c = current;
+    const st = c && !c.jobId && !c.video && !c.pc ? c.autonomous : undefined;
+    if (!st) {
+      projectBar.classList.add('hidden');
+      return;
+    }
+    projectBar.classList.remove('hidden');
+    const busy = !!active && active.chat === c;
+    const doneCount = st.stages.filter((s) => s.status === 'done').length;
+    const cur = activeStage(st);
+    const expanded = projectOpen.has(c!.id);
+
+    const statusIcon = busy || st.phase === 'running' || st.phase === 'planning'
+      ? h('span', { class: 'spinner-sm' })
+      : st.phase === 'done'
+        ? icon('check', 15)
+        : st.phase === 'waiting_user'
+          ? icon('info', 15)
+          : icon('pause', 15);
+
+    const headline = st.phase === 'planning'
+      ? 'Planning project stages…'
+      : st.phase === 'done'
+        ? `Project complete · ${doneCount}/${st.stages.length} stages`
+        : st.phase === 'waiting_user'
+          ? `Waiting for your input${cur ? ` · ${cur.id}: ${cur.title}` : ''}`
+          : st.phase === 'blocked'
+            ? `Blocked${cur ? ` on ${cur.id}: ${cur.title}` : ''}`
+            : st.phase === 'paused'
+              ? `Paused · ${cur ? `${cur.id}/${st.stages.length}: ${cur.title}` : `${doneCount}/${st.stages.length} done`}`
+              : cur
+                ? `${cur.id}/${st.stages.length} · ${cur.title}`
+                : `Working · ${doneCount}/${st.stages.length} stages`;
+
+    const metaParts: string[] = [];
+    if (st.stages.length) metaParts.push(`${doneCount}/${st.stages.length} done`);
+    if (st.totalRollovers > 0) metaParts.push(`${st.totalRollovers} rollover${st.totalRollovers === 1 ? '' : 's'}`);
+    if (st.facts.length > 0) metaParts.push(`${st.facts.length} facts saved`);
+
+    const head = h('div', { class: 'project-bar-head' },
+      h('span', { class: `project-bar-ic ${st.phase}` }, statusIcon),
+      h('div', { class: 'project-bar-text' },
+        h('div', { class: 'project-bar-title', title: headline }, headline),
+        st.lastNote && (st.phase === 'paused' || st.phase === 'blocked' || st.phase === 'waiting_user')
+          ? h('div', { class: 'project-bar-sub' }, st.lastNote)
+          : metaParts.length
+            ? h('div', { class: 'project-bar-sub' }, metaParts.join(' · '))
+            : null,
+      ),
+      h('div', { class: 'project-bar-acts' },
+        st.stages.length
+          ? h('button', {
+              class: 'btn btn-sm btn-ghost',
+              type: 'button',
+              onclick: () => {
+                if (projectOpen.has(c!.id)) projectOpen.delete(c!.id);
+                else projectOpen.add(c!.id);
+                renderProjectBar();
+              },
+            }, icon('lines', 13), expanded ? 'Hide stages' : `Stages (${st.stages.length})`)
+          : null,
+        st.progressPath
+          ? h('button', {
+              class: 'btn btn-sm btn-ghost',
+              type: 'button',
+              title: st.progressPath,
+              onclick: () => void window.lmx.showItem(st.progressPath!),
+            }, icon('doc', 13), 'PROGRESS.md')
+          : null,
+        busy || st.phase === 'running' || st.phase === 'planning'
+          ? h('button', { class: 'btn btn-sm btn-ghost', type: 'button', onclick: () => c && pauseAutonomousProject(c) }, icon('pause', 13), 'Pause')
+          : st.phase !== 'done'
+            ? h('button', { class: 'btn btn-sm btn-primary', type: 'button', disabled: !!active, onclick: () => c && resumeAutonomousProject(c) }, icon('play', 13), 'Resume')
+            : null,
+      ),
+    );
+
+    const listEl = expanded && st.stages.length
+      ? h('ol', { class: 'project-stages' }, ...st.stages.map((s) =>
+          h('li', { class: `project-stage ${s.status}` },
+            h('span', { class: 'ps-badge' }, s.status === 'done' ? icon('check', 12) : s.status === 'active' ? (busy ? h('span', { class: 'spinner-xs' }) : icon('play', 11)) : s.status === 'blocked' ? icon('alert', 12) : h('span', { class: 'ps-dot' })),
+            h('div', { class: 'ps-body' },
+              h('div', { class: 'ps-title' }, h('b', null, s.id), ' ', s.title),
+              s.summary ? h('div', { class: 'ps-note' }, s.summary) : s.objective && s.objective !== s.title ? h('div', { class: 'ps-note' }, s.objective) : null,
+            ),
+          )))
+      : null;
+
+    projectBar.replaceChildren(head, ...(listEl ? [listEl] : []));
   }
 
   function goOn(chat: Chat, msg: Msg, opts: RunOpts): boolean {
@@ -3269,9 +3844,25 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (!m || pcRun(chat, m)) return false;
     const hops = opts.hops ?? 0;
     if (opts.wrap) return false;
-    const did = msg.text.trim().length > 200 || (msg.steps ?? []).some((s) => s.t === 'tool' && s.name);
-    const moved = msg.text.trim().length > 200 || (msg.steps ?? []).some((s) => s.t === 'tool' && s.status === 'done' && s.kind !== 'read' && s.kind !== 'skill');
-    if (did && hops < 12) return compact(chat, hops && !moved ? 'wrap up' : 'go on', { ...opts, hops });
+    const steps = msg.steps ?? [];
+    const did = msg.text.trim().length > 120 || steps.some((s) => s.t === 'tool' && s.name);
+    const moved = msg.text.trim().length > 200 || steps.some((s) => s.t === 'tool' && s.status === 'done' && s.kind !== 'skill');
+    const noProgressHops = moved ? 0 : (opts.noProgressHops ?? 0) + 1;
+    const isAuto = !!chat.autonomous && (chat.autonomous.phase === 'running' || chat.autonomous.phase === 'planning');
+    const maxHops = isAuto ? 24 : 40;
+    if (isAuto && chat.autonomous) {
+      const harvest = harvestStepProgress(steps);
+      chat.autonomous = applyStepHarvestToProject(chat.autonomous, harvest);
+      chat.autonomous.totalRollovers += 1;
+      const cur = activeStage(chat.autonomous);
+      if (cur) cur.rollovers += 1;
+      void saveAutonomousToDisk(chat);
+      renderProjectBar();
+    }
+    if (did && hops < maxHops) {
+      const shouldWrap = !isAuto && noProgressHops >= 3;
+      return compact(chat, shouldWrap ? 'wrap up' : 'go on', { ...opts, hops, noProgressHops });
+    }
     if (hops || chat.messages.length < 3) {
       if (!msg.text.trim() && !msg.steps?.length) msg.text = `⚠ This does not fit in a context of ${ctxLabel(roomFor(chat, m))} tokens. Pick a longer context under the message box, or send less at once.`;
       return false;
@@ -3391,6 +3982,24 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (!m.calls) a.msg.steps = st.filter((s) => s.status !== 'prep');
       if (m.retry) {
         const said = st.filter((s) => s.t === 'text' && s.turn === a.turn).map((s) => s.text ?? '').join('');
+        const auto = a.chat?.autonomous;
+        const captured = auto && !a.handoffCaptured && (
+          (auto.phase === 'running' && (() => {
+            const h = parseStageHandoff(said);
+            return !!h && (h.status === 'done' || h.status === 'blocked');
+          })()) ||
+          (auto.phase === 'planning' && parseProjectPlan(said).stages.length > 0)
+        );
+        if (captured) {
+          a.handoffCaptured = said;
+          send({ type: 'cancel', id: a.id });
+          a.turn += 1;
+          a.msg.muse = undefined;
+          if (a.msg.plan?.asking) a.msg.plan = undefined;
+          a.lastAt = undefined;
+          scheduleRender();
+          return;
+        }
         if (!m.keep) a.msg.steps = (a.msg.steps ?? []).filter((s) => s.t !== 'text' || s.turn !== a.turn);
         if (!m.keep && said && a.msg.text.endsWith(said)) a.msg.text = a.msg.text.slice(0, -said.length);
         if (typeof m.note === 'string') (a.msg.notes ??= []).push({ turn: a.turn, said: said.trim(), note: m.note });
@@ -4241,8 +4850,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     else if (f.then || cutOff) {
       const wrap = f.then === 'wrap up';
       const worked = !!chat.messages[f.upTo - 1]?.steps?.some((s) => s.t === 'tool' && s.name);
-      chat.messages.push({ role: 'user', text: wrap ? WRAP_UP : worked ? GO_ON_TOOLS : GO_ON, auto: true });
-      run(chat, { ...next, wrap });
+      const autoStage = !wrap && chat.autonomous && chat.autonomous.phase === 'running' ? activeStage(chat.autonomous) : null;
+      const stageReminder = autoStage
+        ? `\nActive stage: ${autoStage.id} — ${autoStage.title} (objective: ${autoStage.objective}). Durable project dossier is at \`.localmaxxer/PROGRESS.md\`. Emit <stage_handoff> when ${autoStage.id} is complete and verified.`
+        : '';
+      chat.messages.push({ role: 'user', text: (wrap ? WRAP_UP : worked || !!autoStage ? GO_ON_TOOLS : GO_ON) + stageReminder, auto: true });
+      run(chat, { ...next, wrap, note: undefined });
     } else {
       renderAll();
       toast('Chat compacted. You can keep going.');
@@ -4353,23 +4966,26 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (crew.later(renderCompactBar)) return;
     const c = current;
     const compacting = active?.kind === 'compact' && active.chat === c;
+    const autoRunning = !!c?.autonomous && (c.autonomous.phase === 'running' || c.autonomous.phase === 'planning');
     const used = c?.ctxUsed ?? 0;
     const lastMsg = c?.messages[c.messages.length - 1];
     const cut = !!lastMsg?.cutoff;
     const near = !!c && c.messages.length > 1 && used / contextLen() >= 0.8;
-    if (!compacting && !cut && !near) {
+    if (!compacting && !cut && (!near || autoRunning)) {
       compactBar.classList.add('hidden');
       return;
     }
     compactBar.classList.remove('hidden');
     if (compacting) {
-      compactBar.replaceChildren(h('span', { class: 'spinner-sm' }), h('span', null, `Compacting this chat… ${active!.tokens ? `${fmt(active!.tokens)} tokens` : active!.fold?.read ? `reading ${active!.fold.read}%` : ''}`));
+      const stage = c?.autonomous ? activeStage(c.autonomous) : null;
+      const prefix = stage ? `Rolling over context for ${stage.id}…` : 'Compacting this chat…';
+      compactBar.replaceChildren(h('span', { class: 'spinner-sm' }), h('span', null, `${prefix} ${active!.tokens ? `${fmt(active!.tokens)} tokens` : active!.fold?.read ? `reading ${active!.fold.read}%` : ''}`));
       return;
     }
     compactBar.replaceChildren(
       icon(cut ? 'alert' : 'info', 15),
       h('span', { class: 'compact-text' }, cut ? 'The context is full, so the last reply was cut off. Compact the chat to keep going.' : `This chat uses ${fmt((100 * used) / contextLen())}% of its context. Compact it to keep going smoothly.`),
-      h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => c && compact(c) }, icon('compress', 14), cut ? 'Compact and continue' : 'Compact chat'),
+      h('button', { class: 'btn btn-sm btn-primary', type: 'button', onclick: () => c && compact(c, cut ? 'go on' : undefined) }, icon('compress', 14), cut ? 'Compact and continue' : 'Compact chat'),
     );
   }
 
@@ -4755,6 +5371,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       const failedMsg = active.msg;
       active = null;
       if (failed?.jobId) jobFinished(failed, failedMsg, 'error');
+      else if (failed?.autonomous && (failed.autonomous.phase === 'planning' || failed.autonomous.phase === 'running')) {
+        failed.autonomous.phase = 'paused';
+        failed.autonomous.lastNote = `Paused after error: ${String(m.message ?? 'unknown error').slice(0, 180)}`;
+        failed.autonomous.updatedAt = Date.now();
+        void saveAutonomousToDisk(failed);
+        void window.lmx.keepAwake(false);
+      }
       loading = false;
       renderControls();
       syncHud();
@@ -4785,6 +5408,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (m.cancelled && fold!.next) compactFailed(chat!, fold!);
         else if (m.cancelled) {
           if (chat!.jobId) jobFinished(chat!, chat!.messages[chat!.messages.length - 1], 'stopped');
+          else if (chat!.autonomous && (chat!.autonomous.phase === 'running' || chat!.autonomous.phase === 'planning')) {
+            chat!.autonomous.phase = 'paused';
+            chat!.autonomous.lastNote = 'Paused during context rollover.';
+            chat!.autonomous.updatedAt = Date.now();
+            void saveAutonomousToDisk(chat!);
+            void window.lmx.keepAwake(false);
+            persist();
+          }
           renderAll();
         } else if (sound(text)) compacted(chat!, fold!, text);
         else compactFailed(chat!, fold!);
@@ -4810,6 +5441,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return;
     }
     if (m.type === 'tokens') {
+      if (active.handoffCaptured) return;
       if (m.redo) {
         pausing(true);
         pause.again = true;
@@ -4854,6 +5486,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       const fin = active.chat ?? current;
       const finMsg = active.msg;
       const ran = active.opts ?? {};
+      const handoffCaptured = active.handoffCaptured;
+      if (handoffCaptured) finMsg.cancelled = false;
       active = null;
       renderTasks();
       renderControls();
@@ -4864,9 +5498,23 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       }
       syncHud();
       persist();
+      if (fin?.autonomous && handoffCaptured && (fin.autonomous.phase === 'planning' || fin.autonomous.phase === 'running')) {
+        if (onAutonomousTurnDone(fin, finMsg, ran, handoffCaptured)) return;
+      }
       if (fin && finMsg.cutoff && !m.cancelled && goOn(fin, finMsg, ran)) return;
       if (fin?.jobId) jobFinished(fin, finMsg, m.cancelled ? 'stopped' : 'done');
-      else userAt = Date.now();
+      else if (fin?.autonomous && (fin.autonomous.phase === 'planning' || fin.autonomous.phase === 'running')) {
+        if (m.cancelled) {
+          fin.autonomous.phase = 'paused';
+          fin.autonomous.lastNote = 'Paused by user.';
+          fin.autonomous.updatedAt = Date.now();
+          void saveAutonomousToDisk(fin);
+          void window.lmx.keepAwake(false);
+          persist();
+        } else if (onAutonomousTurnDone(fin, finMsg, ran)) {
+          return;
+        }
+      } else userAt = Date.now();
       renderAll();
     }
   }
