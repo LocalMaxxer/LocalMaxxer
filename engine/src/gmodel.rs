@@ -278,12 +278,14 @@ struct Bank {
 
 struct Zs {
     mail: (u64, vk::Buffer, *mut u8),
+    reply: (u64, vk::Buffer, *mut u8),
     slot_dev: B,
     tab: B,
     host_slot: Vec<u32>,
     dirty: bool,
     seq: u32,
     stride: usize,
+    rstride: usize,
     iters: u32,
     total: u32,
     cool: usize,
@@ -292,6 +294,15 @@ struct Zs {
     late: (u64, vk::Buffer, *mut u8),
     keep: B,
     both: B,
+}
+
+#[inline]
+fn wc_flush() {
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
+    }
 }
 
 const ZS_DOOM: usize = 66;
@@ -905,35 +916,88 @@ impl GpuModel {
             gm.g.fill_u32(sb, (c.n_layer * dm.ne * 4) as u64, u32::MAX);
             gm.g.submit_wait()?;
             gm.sc.insert("slot_addr", B { a: aa, b: ab });
-            let mut iters = 1_000_000u32;
-            let mut total = u32::MAX;
-            let mut guard = Vec::new();
-            if !cfg!(windows) || gm.g.strange {
-                let probe = mail.0 + 400;
-                let calib = 20_000u32;
-                let p = Push::new().addr(probe).u32(u32::MAX).u32(calib).addr(probe + 8).u32(u32::MAX);
+            let use_bar1 = if std::env::var("LMX_BAR1").is_ok() {
+                gm.g.has_bar1()
+            } else if !cfg!(target_os = "macos") && !gm.g.relays() && std::env::var("LMX_NOBAR1").is_err() && gm.g.has_bar1() {
+                // Probe live CPU->GPU coherency on sysmem mailbox (3 short polls, ~1-15 ms total).
+                // On drivers that cache sysmem in GPU L2 during shader spin-loops, switch reply/late to BAR1.
+                let mptr = mail.2 as *mut u32;
+                let mut stalled = false;
+                for k in 0u32..3 {
+                    let pseq = 0xFFFF_FFF1u32 + k;
+                    unsafe {
+                        std::ptr::write_volatile(mptr.add(100), 0);
+                        std::ptr::write_volatile(mptr.add(102), 0);
+                    }
+                    let p = Push::new().addr(mail.0 + 400).u32(pseq).u32(30_000).addr(mail.0 + 408).u32(30_000);
+                    gm.g.dispatch("waitf", &p, 1);
+                    gm.g.submit()?;
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                    wc_flush();
+                    unsafe { std::ptr::write_volatile(mptr.add(100), pseq) };
+                    wc_flush();
+                    gm.g.wait()?;
+                    if unsafe { std::ptr::read_volatile(mptr.add(102)) } == pseq {
+                        stalled = true;
+                        break;
+                    }
+                }
+                unsafe {
+                    std::ptr::write_volatile(mptr.add(100), 0);
+                    std::ptr::write_volatile(mptr.add(102), 0);
+                    std::ptr::write_volatile(mptr.add(103), 0);
+                    std::ptr::write_volatile(mptr.add(104), 0);
+                }
+                if stalled {
+                    crate::ipc::log("info", "exchange memory: sysmem cpu->gpu poll stalled, using BAR1 reply memory".to_string());
+                }
+                stalled
+            } else {
+                false
+            };
+            let rstride = (128 + dm.h + 63) & !63;
+            let reply_n = (c.n_layer * ZT * rstride + 64 + dm.pe) * 4;
+            let reply = if use_bar1 { gm.g.reply_buffer(reply_n as u64)? } else { gm.g.mailbox_buffer(reply_n as u64)? };
+            unsafe { std::ptr::write_bytes(reply.2, 0, reply_n) };
+            wc_flush();
+            let probe = reply.0 + 400;
+            let pdoom = mail.0 + 408;
+            let mut calib = 20_000u32;
+            let p = Push::new().addr(probe).u32(u32::MAX).u32(calib).addr(pdoom).u32(u32::MAX);
+            let t0 = Instant::now();
+            gm.g.dispatch("waitf", &p, 1);
+            gm.g.submit_wait()?;
+            let mut dt = t0.elapsed().as_secs_f64();
+            if dt < 0.005 {
+                calib = 200_000;
+                let p = Push::new().addr(probe).u32(u32::MAX - 1).u32(calib).addr(pdoom).u32(u32::MAX);
                 let t0 = Instant::now();
                 gm.g.dispatch("waitf", &p, 1);
                 gm.g.submit_wait()?;
-                let per = t0.elapsed().as_secs_f64() / calib as f64;
-                iters = ((0.25 / per.max(1e-9)) as u64).clamp(20_000, 1_000_000) as u32;
-                total = ((1.0 / per.max(1e-9)) as u64).clamp(80_000, 4_000_000) as u32;
-                if let Some(v) = std::env::var("LMX_ZS_POLLS").ok().and_then(|v| v.parse::<u32>().ok()) {
-                    iters = v.max(1);
-                    total = iters.saturating_mul(4);
-                }
+                dt = t0.elapsed().as_secs_f64();
+            }
+            let per = dt / calib as f64;
+            let mut iters = ((0.35 / per.max(1e-9)) as u64).clamp(20_000, 20_000_000) as u32;
+            let mut total = ((1.2 / per.max(1e-9)) as u64).clamp(80_000, 80_000_000) as u32;
+            if let Some(v) = std::env::var("LMX_ZS_POLLS").ok().and_then(|v| v.parse::<u32>().ok()) {
+                iters = v.max(1);
+                total = iters.saturating_mul(4);
+            }
+            let mut guard = Vec::new();
+            if !cfg!(windows) || gm.g.strange {
                 for i in 0..gm.state_bytes.len() {
                     let n = gm.state_bytes[i].1;
                     guard.push(gm.g.buffer(n)?.1);
                 }
-                crate::ipc::log("info", format!("gpu wait budget {iters} polls per wait, {total} per step ({:.2} us each)", per * 1e6));
             }
+            crate::ipc::log("info", format!("gpu wait budget {iters} polls per wait, {total} per step ({:.3} us each)", per * 1e6));
             let late_n = c.n_layer * (LATE_HEAD + ZT * dm.h) * 4;
-            let late = gm.g.mailbox_buffer(late_n as u64)?;
+            let late = if use_bar1 { gm.g.reply_buffer(late_n as u64)? } else { gm.g.mailbox_buffer(late_n as u64)? };
             unsafe { std::ptr::write_bytes(late.2, 0, late_n) };
+            wc_flush();
             let (ka, kb) = gm.g.buffer((c.n_layer * ZT * dm.s * 4) as u64)?;
             let (ba, bb) = gm.g.buffer(704 * 4)?;
-            gm.zs = Some(Zs { late, keep: B { a: ka, b: kb }, both: B { a: ba, b: bb }, mail, slot_dev: B { a: sa, b: sb }, tab: B { a: ta, b: tb }, host_slot: vec![u32::MAX; c.n_layer * dm.ne], dirty: false, seq: 0, stride, iters, total, cool: 0, redo: 0, guard });
+            gm.zs = Some(Zs { late, keep: B { a: ka, b: kb }, both: B { a: ba, b: bb }, mail, reply, slot_dev: B { a: sa, b: sb }, tab: B { a: ta, b: tb }, host_slot: vec![u32::MAX; c.n_layer * dm.ne], dirty: false, seq: 0, stride, rstride, iters, total, cool: 0, redo: 0, guard });
             gm.pick_turbo()?;
         }
         let dfl = drafts;
@@ -2063,7 +2127,18 @@ impl GpuModel {
         let [gs, us, _] = self.exp_sizes[l];
         let z = self.zs.as_ref().unwrap();
         let ts = 8 + 8 * dm.nu;
-        let (mail_l, slot_dev, tab, seq, stride, iters, total, doom) = (z.mail.0 + (l * ZT * z.stride * 4) as u64, z.slot_dev, z.tab, z.seq, z.stride, z.iters, z.total, z.mail.0 + (ZS_DOOM * 4) as u64);
+        let (mail_l, reply_l, slot_dev, tab, seq, stride, rstride, iters, total, doom) = (
+            z.mail.0 + (l * ZT * z.stride * 4) as u64,
+            z.reply.0 + (l * ZT * z.rstride * 4) as u64,
+            z.slot_dev,
+            z.tab,
+            z.seq,
+            z.stride,
+            z.rstride,
+            z.iters,
+            z.total,
+            z.mail.0 + (ZS_DOOM * 4) as u64,
+        );
         let p = Push::new()
             .addr(lg.a)
             .addr(m.a)
@@ -2099,11 +2174,11 @@ impl GpuModel {
         }
         let from = l.checked_sub(self.lag).filter(|&f| self.late_ok(f));
         let late = self.zs.as_ref().unwrap().late.0 + (from.unwrap_or(0) * (LATE_HEAD + ZT * dm.h) * 4) as u64;
-        let p = Push::new().addr(mail_l).addr(tab.a).addr(doom).addr(late).u32(seq).u32(iters).u32(n as u32).u32(ts as u32).u32(total).u32(from.is_some() as u32);
+        let p = Push::new().addr(reply_l).addr(tab.a).addr(doom).addr(late).u32(seq).u32(iters).u32(n as u32).u32(ts as u32).u32(total).u32(from.is_some() as u32);
         self.g.dispatch("wait2", &p, 1);
         self.g.barrier();
-        let routed = mail_l + ((128 + dm.h) * 4) as u64;
-        let p = Push::new().addr(routed).addr(sg.a).addr(sh.a).addr(yx.a).addr(tab.a).addr(y.a).u32(dm.h as u32).u32(n as u32).u32(ts as u32).u32(stride as u32).u32(if both.is_some() { dm.nu as u32 } else { 0 }).addr(both.unwrap_or(tab).at(640));
+        let routed = reply_l + (128 * 4) as u64;
+        let p = Push::new().addr(routed).addr(sg.a).addr(sh.a).addr(yx.a).addr(tab.a).addr(y.a).u32(dm.h as u32).u32(n as u32).u32(ts as u32).u32(rstride as u32).u32(if both.is_some() { dm.nu as u32 } else { 0 }).addr(both.unwrap_or(tab).at(640));
         self.g.dispatch("moe_fin", &p, groups(n * dm.h, 256));
         self.g.barrier();
         Ok(())
@@ -2170,21 +2245,22 @@ impl GpuModel {
     fn serve_zs(&mut self, n: usize) -> Result<(), String> {
         let cpu = Arc::clone(&self.cpu);
         let (h, ne, nl, nu) = (self.dm.h, self.dm.ne, cpu.cfg.n_layer, self.dm.nu);
-        let (base, stride, seq, land) = {
+        let (base, rbase, stride, rstride, seq, land) = {
             let z = self.zs.as_ref().unwrap();
-            (z.mail.2 as *mut u32, z.stride, z.seq, z.late.2 as *mut u32)
+            (z.mail.2 as *mut u32, z.reply.2 as *mut u32, z.stride, z.rstride, z.seq, z.late.2 as *mut u32)
         };
         if self.defer_ple {
             self.defer_ple = false;
             let th = Instant::now();
             let (t, h1, h2) = self.ple_req;
             let e = cpu.ple_embed_batch(&[t], h1, h2);
-            let pb = unsafe { base.add(nl * ZT * stride) };
+            let pb = unsafe { rbase.add(nl * ZT * rstride) };
             for (i, v) in e.iter().enumerate() {
                 unsafe { std::ptr::write_volatile(pb.add(64 + i), v.to_bits()) };
             }
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            wc_flush();
             unsafe { std::ptr::write_volatile(pb, seq) };
+            wc_flush();
             self.t_host += th.elapsed().as_secs_f64();
         }
         let post = |l: usize, mask: u32, y: &[f32]| {
@@ -2193,8 +2269,9 @@ impl GpuModel {
                 unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, p.add(LATE_HEAD + t * h), h) };
             }
             unsafe { std::ptr::write_volatile(p.add(1), mask) };
-            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            wc_flush();
             unsafe { std::ptr::write_volatile(p, seq) };
+            wc_flush();
         };
         let mut later: std::collections::VecDeque<Later> = std::collections::VecDeque::new();
         let mut l = 0;
@@ -2303,11 +2380,13 @@ impl GpuModel {
             if !now.is_empty() {
                 now.sort_by_key(|g| g.0);
                 let y = self.work_out(l, &ms, n, &now);
+                let rp = unsafe { rbase.add(l * ZT * rstride) };
                 for t in 0..n {
-                    unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, lp.add(t * stride + 128 + h), h) };
+                    unsafe { std::ptr::copy_nonoverlapping(y[t * h..].as_ptr() as *const u32, rp.add(t * rstride + 128), h) };
                 }
-                std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-                unsafe { std::ptr::write_volatile(lp.add(64), seq) };
+                wc_flush();
+                unsafe { std::ptr::write_volatile(rp.add(64), seq) };
+                wc_flush();
             }
             if let Some(m) = self.marks.get(l) {
                 self.g.reply(*m);
@@ -3051,8 +3130,8 @@ impl GpuModel {
         if Some(l) == c.ple_layer {
             if self.defer_ple {
                 let z = self.zs.as_ref().unwrap();
-                let off = (c.n_layer * ZT * z.stride * 4) as u64;
-                let (mail_a, mail_b, seq) = (z.mail.0 + off, z.mail.1, z.seq);
+                let off = (c.n_layer * ZT * z.rstride * 4) as u64;
+                let (mail_a, mail_b, seq) = (z.reply.0 + off, z.reply.1, z.seq);
                 let p = Push::new().addr(mail_a).u32(seq).u32(z.iters).addr(z.mail.0 + (ZS_DOOM * 4) as u64).u32(z.total);
                 self.g.dispatch("waitf", &p, 1);
                 self.g.barrier();
@@ -3366,7 +3445,7 @@ impl GpuModel {
         };
         z.cool = ZS_COOL;
         z.redo += 1;
-        if z.redo <= 3 {
+        if z.redo <= 3 || z.redo % 10 == 0 {
             crate::ipc::log("info", format!("cpu experts were late for the gpu, redoing the step safely ({})", z.redo));
         }
         if !guarded {
@@ -3792,11 +3871,10 @@ impl GpuModel {
                         }
                     }
                     if w == 0 {
-                        let got = next.load(std::sync::atomic::Ordering::Relaxed).min(order.len());
                         if let Some(b) = bar {
                             warm_report_end(b);
                         }
-                        crate::ipc::log("info", format!("ram warm-up stopped at {} of {} experts after {:.1}s", got, order.len(), t0.elapsed().as_secs_f64()));
+                        crate::ipc::log("info", format!("ram warm-up stopped at {} of {} experts after {:.1}s", next.load(std::sync::atomic::Ordering::Relaxed).min(order.len()), order.len(), t0.elapsed().as_secs_f64()));
                     }
                 })
             })

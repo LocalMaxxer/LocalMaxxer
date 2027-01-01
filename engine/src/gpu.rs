@@ -18,6 +18,7 @@ enum Mem {
     Readback,
     Mailbox,
     Post,
+    Reply,
 }
 
 const ARENA_CHUNK: u64 = 1 << 30;
@@ -226,7 +227,7 @@ impl Gpu {
         };
         let mut ffirm = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default().memory_priority(true);
         let mut floan = vk::PhysicalDevicePageableDeviceLocalMemoryFeaturesEXT::default().pageable_device_local_memory(true);
-        let (dot8, sizes, loose) = {
+        let (dot8, sizes, loose, vmm, vmm_dev) = {
             let mut q12 = vk::PhysicalDeviceVulkan12Features::default();
             let mut q13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut qf = vk::PhysicalDeviceFeatures2::default().push_next(&mut q12).push_next(&mut q13);
@@ -237,6 +238,8 @@ impl Gpu {
                 new && q13.shader_integer_dot_product == vk::TRUE && (deep || !cfg!(target_os = "macos")) && std::env::var("LMX_NODOT8").is_err(),
                 new && q13.subgroup_size_control == vk::TRUE && q13.compute_full_subgroups == vk::TRUE,
                 q12.subgroup_broadcast_dynamic_id == vk::TRUE,
+                q12.vulkan_memory_model == vk::TRUE,
+                q12.vulkan_memory_model_device_scope == vk::TRUE,
             )
         };
         if deep && !dot8 {
@@ -261,7 +264,10 @@ impl Gpu {
         if strange && pin == 0 && !cfg!(target_os = "macos") && std::env::var("LMX_STRANGE").is_err() {
             return Err("The driver of this graphics card is too old for LocalMaxxer. Update it, then try again.".into());
         }
-        f12 = f12.subgroup_broadcast_dynamic_id(wave > 0);
+        f12 = f12
+            .subgroup_broadcast_dynamic_id(wave > 0)
+            .vulkan_memory_model(vmm)
+            .vulkan_memory_model_device_scope(vmm && vmm_dev);
         let relays = cfg!(target_os = "macos") && !deep;
         if relays {
             f12 = f12.timeline_semaphore(true);
@@ -502,6 +508,9 @@ impl Gpu {
                     .filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD | vk::MemoryPropertyFlags::HOST_CACHED))
                     .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD, vk::MemoryPropertyFlags::DEVICE_LOCAL).filter(|&i| self.coherent_amd && self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD)))
                     .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
+                Mem::Reply if std::env::var("LMX_NOBAR1").is_err() && self.has_type(req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_LOCAL) => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::DEVICE_LOCAL, vk::MemoryPropertyFlags::HOST_CACHED),
+                Mem::Reply => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
                 Mem::Readback => find_type(&self.mem, req.memory_type_bits, coherent | vk::MemoryPropertyFlags::HOST_CACHED, vk::MemoryPropertyFlags::DEVICE_LOCAL)
                     .filter(|&i| self.mem.memory_types[i as usize].property_flags.contains(coherent | vk::MemoryPropertyFlags::HOST_CACHED))
                     .or_else(|| find_type(&self.mem, req.memory_type_bits, coherent, vk::MemoryPropertyFlags::DEVICE_LOCAL)),
@@ -530,7 +539,10 @@ impl Gpu {
                 let per = t.elapsed().as_secs_f64() * 1e9 / n as f64;
                 crate::ipc::log("info", format!("exchange memory: type {ti}, flags {:#x}, the processor reads a value in {per:.1} ns{}", self.mem.memory_types[ti as usize].property_flags.as_raw(), if sum == 1 { "." } else { "" }));
             }
-            if !host {
+            if kind == Mem::Reply {
+                crate::ipc::log("info", format!("reply memory: type {ti}, flags {:#x} ({:.1} MB)", self.mem.memory_types[ti as usize].property_flags.as_raw(), req.size as f64 / 1e6));
+            }
+            if !host || (kind == Mem::Reply && !cfg!(target_os = "macos") && self.mem.memory_types[ti as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)) {
                 self.vram_used += req.size;
             }
             Ok(Buf { buf, mem, addr, ptr })
@@ -564,6 +576,21 @@ impl Gpu {
         let out = (b.addr, b.buf, b.ptr);
         self.owned.push(b);
         Ok(out)
+    }
+
+    pub fn reply_buffer(&mut self, size: u64) -> Result<(u64, vk::Buffer, *mut u8), String> {
+        let b = self.alloc_raw(size.max(256), Mem::Reply).or_else(|_| self.alloc_raw(size.max(256), Mem::Mailbox))?;
+        let out = (b.addr, b.buf, b.ptr);
+        self.owned.push(b);
+        Ok(out)
+    }
+
+    pub fn has_bar1(&self) -> bool {
+        let want = vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        (0..self.mem.memory_type_count).any(|i| {
+            let f = self.mem.memory_types[i as usize].property_flags;
+            f.contains(want) && !f.contains(vk::MemoryPropertyFlags::HOST_CACHED)
+        })
     }
 
     fn add_deepseek(&mut self) -> Result<(), String> {
