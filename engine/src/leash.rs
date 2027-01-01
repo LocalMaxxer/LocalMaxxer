@@ -1038,7 +1038,7 @@ pub fn mutters(raw: &str) -> Option<usize> {
     }
     let tail = raw[low..].to_lowercase().replace('\u{2019}', "'");
     MUTTERS.iter().any(|m| tail.contains(m)).then(|| {
-        let from = sentence(&raw[..low.max(1)]);
+        let from = sentence(&raw[..low]);
         let inner = raw[from..].rfind([';', '(', ':']).map(|i| from + i).filter(|i| *i + 60 > raw.len() && *i > from + 20);
         inner.unwrap_or(from)
     })
@@ -2571,8 +2571,11 @@ pub fn listed_again(code: &str) -> Option<(usize, String)> {
     }
     let from = code[..end].rfind('\n')? + 1;
     let line = code[from..end].trim();
-    let pair = ["\",", "\":", "\" =>", "',", "':", "' =>"].iter().any(|p| line[..line.len().saturating_sub(1)].contains(p));
-    if line.len() < 8 || !line.ends_with(',') || !line.starts_with(['{', '[', '(', '"', '\'']) || !pair || !line.contains(char::is_alphabetic) {
+    if line.len() < 8 || !line.ends_with(',') || !line.starts_with(['{', '[', '(', '"', '\'']) || !line.contains(char::is_alphabetic) {
+        return None;
+    }
+    let pair = ["\",", "\":", "\" =>", "',", "':", "' =>"].iter().any(|p| line[..line.len() - 1].contains(p));
+    if !pair {
         return None;
     }
     let pad = code[from..end].len() - code[from..end].trim_start().len();
@@ -2687,4 +2690,16 @@ pub fn plans(raw: &str) -> bool {
     let Some(rest) = ["let me ", "let's ", "i'll ", "i will ", "i'm going to ", "i am going to ", "first, let me ", "first let me ", "okay, let me ", "ok, let me ", "sure, let me ", "i need to ", "i should "].iter().find_map(|p| s.strip_prefix(*p)) else { return false };
     let rest = ["first ", "quickly ", "now ", "just "].iter().fold(rest, |r, w| r.strip_prefix(*w).unwrap_or(r));
     ["check", "look", "search", "open", "find", "get", "pull", "fetch", "verify", "see ", "read", "browse", "gather", "grab", "confirm", "dig", "double", "try", "review", "research"].iter().any(|v| rest.starts_with(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_output_cleaning_does_not_panic() {
+        assert_eq!(listed_again("function f() {\n  // 生成噪声工具\n}"), None);
+        assert_eq!(listed_again("const x = {\n  \"name\": 5,\n  a: 1,\n  b: 2,\n  c: 3,\n  d: 4,\n  \"name\": 5,\n}"), Some((57, "}".to_string())));
+        assert_eq!(mutters("中 let me check"), Some(0));
+    }
 }
