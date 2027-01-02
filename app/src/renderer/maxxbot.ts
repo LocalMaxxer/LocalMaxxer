@@ -9,6 +9,7 @@ import { makerMark } from './maker.js';
 import { ring } from './ring.js';
 import { scheduleEditor } from './schedule.js';
 import { select } from './select.js';
+import { RUN_MINUTES, runMinutes } from './run-limit.js';
 
 export interface Work {
   bot: string | null;
@@ -59,7 +60,7 @@ interface Draft<T> {
 const SOON = 2 * 60_000;
 const K = (n: number) => (n >= 1048576 ? `${n / 1048576}M` : `${n / 1024}K`);
 const copy = <T>(x: T): T => JSON.parse(JSON.stringify(x)) as T;
-const botSig = (b: Bot) => JSON.stringify([b.name, b.label ?? '', b.look, b.prompt, b.skill ?? '', b.schedule, b.enabled, b.model ?? '', b.context ?? 0, b.thinking, b.folder ?? '', b.alert]);
+const botSig = (b: Bot) => JSON.stringify([b.name, b.label ?? '', b.look, b.prompt, b.skill ?? '', b.schedule, b.enabled, b.model ?? '', b.context ?? 0, b.thinking, b.folder ?? '', b.alert, b.maxRunMinutes ?? 0]);
 const cycleSig = (c: Cycle) => JSON.stringify([c.name, c.steps, c.schedule, c.enabled]);
 
 export function createMaxxBot(deps: MaxxDeps) {
@@ -533,6 +534,7 @@ export function createMaxxBot(deps: MaxxDeps) {
           ...(!more ? [] : [
             list.length && sizes.length ? row('Context', select(sizes.map((s) => ({ value: String(s), label: K(s) })), String(b.context), (v) => { b.context = Number(v); }, { cls: 'sel-plain' })) : null,
             list.length ? row('Think', h('button', { class: `switch ${b.thinking ? 'on' : ''}`, role: 'switch', 'aria-checked': String(b.thinking), 'aria-label': 'Think', type: 'button', onclick: () => { b.thinking = !b.thinking; draw(); } }, h('span', { class: 'knob' }))) : null,
+            b.kind !== 'image' ? row('Time limit', select([{ value: '0', label: 'No limit' }, ...RUN_MINUTES.map((n) => ({ value: String(n), label: `${n} minutes` }))], String(runMinutes(b.maxRunMinutes) ?? 0), (v) => { b.maxRunMinutes = runMinutes(Number(v)); }, { cls: 'sel-plain', title: 'Maximum elapsed time for a scheduled or manually started bot run, including approval waits. Stops cooperatively using the normal Stop action.' })) : null,
             row('Folder', h('button', { class: 'btn btn-sm btn-ghost', type: 'button', title: b.folder ?? '', onclick: async () => { const p = await deps.pickFolder(); if (p) { b.folder = p; draw(); } } }, icon('folder', 14), folder ?? 'Its own'), b.folder && real ? small('arrowRight', 'Open the folder', () => void window.lmx.showItem(b.folder!)) : null)]))),
         h('div', { class: 'mb-foot-slot' }, foot(b.schedule.kind === 'manual' && !(real && bossOf(real)), on, save, start))),
     ];

@@ -26,6 +26,7 @@ import { playBotIntro } from './botintro.js';
 import { overButtons } from './cover.js';
 import { askPin, confirmPanic, lockOrSetup, setupPin } from './lock.js';
 import { createCrew } from './crew.js';
+import { RunLimit, checkRunLimits, runMinutes } from './run-limit.js';
 import { BrowserInfo, MediaItem, PanelTask, TaskStep, TermEntry, createPanel } from './panel.js';
 import { ImageItem, ImageMode, ImageRun, SIZES, chosenImage, createImageView, IMAGE_HOMES, imageDone, imageHome, imageKind, imageName, imageParts, imageVariants, imageReady, imageSize, mergePrompt, setImageVariant, startImageDownload, threadOf } from './images.js';
 import { createImport, pickModel } from './importer.js';
@@ -293,6 +294,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let jobs: Bot[] = store.load<Bot[]>('jobs', []).map(upgrade);
   let cycles: Cycle[] = store.load<Cycle[]>('cycles', []);
   let botRun: { bot: Bot; chat: Chat } | null = null;
+  const botLimits = new WeakMap<Chat, RunLimit>();
   let asking: { chat: Chat; run: typeof cycleRun }[] = [];
   let cycleRun: { cycle: Cycle; step: number; baton?: Baton } | null = null;
   let before = new Set<string>();
@@ -930,7 +932,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const now = Date.now();
     const live = jobs.find((x) => x.id === b.id);
     if (!live) {
-      const fresh: Bot = { ...b, created: now, since: now };
+      const fresh: Bot = { ...b, maxRunMinutes: runMinutes(b.maxRunMinutes), created: now, since: now };
       jobs.unshift(fresh);
       saveJobs();
       if (!fresh.folder) {
@@ -943,7 +945,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return fresh;
     }
     const again = JSON.stringify([live.schedule, live.enabled]) !== JSON.stringify([b.schedule, b.enabled]);
-    Object.assign(live, { name: b.name, label: b.label, look: b.look, prompt: b.prompt, skill: b.skill, skillName: b.skillName, schedule: b.schedule, enabled: b.enabled, model: b.model, context: b.context, thinking: b.thinking, folder: b.folder, alert: b.alert }, again ? { since: now, count: 0 } : {});
+    Object.assign(live, { name: b.name, label: b.label, look: b.look, prompt: b.prompt, skill: b.skill, skillName: b.skillName, schedule: b.schedule, enabled: b.enabled, model: b.model, context: b.context, thinking: b.thinking, folder: b.folder, alert: b.alert, maxRunMinutes: runMinutes(b.maxRunMinutes) }, again ? { since: now, count: 0 } : {});
     for (const c of chats) if (c.jobId === live.id) c.title = live.name;
     saveJobs();
     return live;
@@ -3220,7 +3222,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     const refs = chat.messages.flatMap((x) => x.files ?? []);
     if (filesMissing(refs)) {
-      void prefetch(refs).then(crew.mine(() => run(chat, opts)));
+      const own = botRun?.chat === chat;
+      void prefetch(refs).then(crew.mine(() => { if (!own || botRun?.chat === chat) run(chat, opts); }));
       return;
     }
     if (!opts.hops && crowded(chat, m) && compact(chat, 'answer', opts)) return;
@@ -3954,6 +3957,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     saveJobs();
     const start = () => {
       botRun = { bot: j, chat };
+      botLimits.set(chat, new RunLimit(j.maxRunMinutes, Date.now()));
       chats.unshift(chat);
       if (watching) current = chat;
       persist();
@@ -3995,6 +3999,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const mine = botRun?.chat === chat;
     if (!mine) return;
     botRun = null;
+    const limit = botLimits.get(chat);
+    botLimits.delete(chat);
+    const stopReason = limit?.timedOut ? `Stopped after reaching the ${limit.minutes}-minute time limit.` : undefined;
+    if (stopReason) {
+      status = 'stopped';
+      chat.messages.push({ role: 'assistant', text: stopReason, cancelled: true });
+      persist();
+    }
     const j = jobs.find((x) => x.id === chat.jobId);
     if (!j) {
       endCycle('stopped');
@@ -4007,6 +4019,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const asks = status === 'done' ? questionIn(said) : null;
     j.lastEnd = Date.now();
     j.lastStatus = asks ? 'ask' : status;
+    j.lastStopReason = stopReason;
     if (status === 'done' && !asks && said) j.last = said.slice(0, 4000);
     saveJobs();
     if (asks) {
@@ -4038,7 +4051,8 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     } else {
       if (run) endCycle(status);
       offload();
-      if (status !== 'stopped') tellUser(j, status === 'done' ? said || 'The job is done.' : `${run ? `The cycle "${run.cycle.name}" stopped here. ` : ''}${j.name} could not finish. ${said.replace(/^⚠\s*/, '').slice(0, 400)}`.trim());
+      if (stopReason) tellUser(j, stopReason);
+      else if (status !== 'stopped') tellUser(j, status === 'done' ? said || 'The job is done.' : `${run ? `The cycle "${run.cycle.name}" stopped here. ` : ''}${j.name} could not finish. ${said.replace(/^⚠\s*/, '').slice(0, 400)}`.trim());
     }
     renderChatList();
     if (view === 'job') renderJobView();
@@ -4163,6 +4177,13 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
   }
   window.setInterval(tickJobs, 1000);
+  window.setInterval(() => {
+    checkRunLimits(crew.all(), botLimits, Date.now(), () => !closing, (shift, chat) => crew.within(shift, () => {
+      if (botRun?.chat !== chat) return;
+      if (active) stop();
+      else jobFinished(chat, { role: 'assistant', text: '' }, 'stopped');
+    }));
+  }, 1000);
   window.setInterval(() => {
     if (sideMode === 'jobs') renderJobList();
   }, 3000);
@@ -4782,7 +4803,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         active = null;
         renderControls();
         const text = msg.text.trim();
-        if (m.cancelled && fold!.next) compactFailed(chat!, fold!);
+        if (m.cancelled && fold!.next && !botLimits.get(chat!)?.timedOut) compactFailed(chat!, fold!);
         else if (m.cancelled) {
           if (chat!.jobId) jobFinished(chat!, chat!.messages[chat!.messages.length - 1], 'stopped');
           renderAll();

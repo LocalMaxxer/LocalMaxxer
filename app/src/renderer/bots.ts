@@ -1,5 +1,6 @@
 import { Job, Schedule } from './jobs.js';
 import { Look, PLAIN, asLook } from './botface.js';
+import { runMinutes } from './run-limit.js';
 
 export interface Bot extends Job {
   label?: string;
@@ -8,6 +9,8 @@ export interface Bot extends Job {
   skillName?: string;
   model?: string;
   context?: number;
+  maxRunMinutes?: number;
+  lastStopReason?: string;
   alert: 'screen' | 'note';
   last?: string;
   pinned?: number;
@@ -48,7 +51,7 @@ export function newBot(id: string, folder: string | null, others: Bot[], model?:
 
 export function upgrade(j: Job | Bot): Bot {
   const { pc: _, ...b } = j as Bot & { pc?: boolean };
-  return { ...b, look: asLook(b.look), alert: b.alert === 'screen' ? 'screen' : 'note' };
+  return { ...b, maxRunMinutes: runMinutes(b.maxRunMinutes), look: asLook(b.look), alert: b.alert === 'screen' ? 'screen' : 'note' };
 }
 
 export function newCycle(id: string, others: Cycle[]): Cycle {
