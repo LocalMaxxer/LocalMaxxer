@@ -15,7 +15,7 @@ import { endStream, streamMarkdown } from './stream.js';
 import { type Part, settle } from './parts.js';
 import { type PlanState, moved, planPart, splitPlan } from './plan.js';
 import { primaryGpu } from './onboarding.js';
-import { VIDEO_FORMATS, describe, nextRun, videoWish } from './jobs.js';
+import { VIDEO_FORMATS, describe, nextRun, recoveringSchedule, skipMissedRun, videoWish } from './jobs.js';
 import { Baton, Bot, Cycle, botNote, newBot, newCycle, questionIn, ruler, upgrade } from './bots.js';
 import { Work, createMaxxBot } from './maxxbot.js';
 import { botAvatar } from './botface.js';
@@ -4140,7 +4140,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   window.setInterval(drawLive, 1000);
 
   let ruled = new Set<string>();
+  let previousJobTick: number | undefined;
   function tickJobs() {
+    const tick = Date.now();
+    const recovering = recoveringSchedule(previousJobTick, tick);
+    previousJobTick = tick;
     const now = new Set(jobs.filter((b) => ruler(b, cycles)).map((b) => b.id));
     const free = jobs.filter((b) => ruled.has(b.id) && !now.has(b.id));
     if (free.length) {
@@ -4148,6 +4152,32 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       store.save('jobs', jobs);
     }
     ruled = now;
+    if (recovering) {
+      let botsChanged = false;
+      let cyclesChanged = false;
+      for (const b of jobs) {
+        if (!(b.prompt.trim() || b.skill) || ruled.has(b.id) || busyBot(b.id)) continue;
+        const job = { ...b, prompt: 'x' };
+        if (skipMissedRun(job, tick)) {
+          b.since = job.since;
+          botsChanged = true;
+        }
+      }
+      for (const c of cycles) {
+        if (!c.steps.length || crew.find((s) => s.cycleRun?.cycle.id === c.id)) continue;
+        const job = { ...c, prompt: 'x' } as unknown as Bot;
+        if (skipMissedRun(job, tick)) {
+          c.since = job.since;
+          cyclesChanged = true;
+        }
+      }
+      if (botsChanged) saveJobs();
+      if (cyclesChanged) store.save('cycles', cycles);
+      if (botsChanged || cyclesChanged) {
+        maxx.render();
+        renderJobList();
+      }
+    }
     if (canStart() && !inUse()) {
       const now = Date.now();
       const due = (x: Bot | Cycle) => {

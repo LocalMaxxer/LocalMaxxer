@@ -11,6 +11,7 @@ export interface Schedule {
   cron?: string;
   pause?: number;
   maxRuns?: number;
+  missedRuns?: 'skip' | 'run-once';
 }
 
 export const VIDEO_FORMATS: { id: string; ratio: string; ic: string; tip: string; note: string }[] = [
@@ -183,8 +184,25 @@ export function nextRun(job: Job, running: boolean, now = Date.now()): number | 
   if (s.kind === 'loop') return (job.lastEnd ?? job.lastRun ?? job.created - (s.pause ?? 0) * MIN) + (s.pause ?? 0) * MIN;
   const base = Math.max(job.lastRun ?? job.created, job.since ?? 0);
   let n = after(s, base);
-  if (n !== null && n < now - CATCH_UP) n = after(s, now);
+  if (s.missedRuns !== 'run-once' && n !== null && n < now - CATCH_UP) n = after(s, now);
   return n;
+}
+
+// A gap well beyond the scheduler's one-second interval means it could not
+// dispatch scheduled work (startup, sleep or a suspended renderer).
+export function recoveringSchedule(previousTick: number | undefined, now: number): boolean {
+  return previousTick === undefined || now - previousTick > 15_000;
+}
+
+/** Advance a skipped occurrence without counting it as an execution. The
+ * caller persists since before dispatching work, so it cannot be replayed. */
+export function skipMissedRun(job: Job, now: number): boolean {
+  if (job.schedule.missedRuns !== 'skip' || job.schedule.kind === 'loop') return false;
+  const due = nextRun({ ...job, schedule: { ...job.schedule, missedRuns: 'run-once' } }, false, now);
+  // Allow the usual one-second scheduler delay for items just becoming due.
+  if (due === null || due >= now - 1000) return false;
+  job.since = now;
+  return true;
 }
 
 export const clock = (t: string): string => {
