@@ -1,6 +1,7 @@
 import { ModelRec, Skill } from './api.js';
 import { askBox } from './ask.js';
 import { Bot, Cycle, ruler } from './bots.js';
+import { botDashboard } from './botDashboard.js';
 import { ctxWord, factsOf } from './facts.js';
 import { COLORS, Look, Mood, PLAIN, botAvatar, cycleMark } from './botface.js';
 import { beat, h, icon, PC } from './dom.js';
@@ -371,6 +372,7 @@ export function createMaxxBot(deps: MaxxDeps) {
     const tab = (id: 'bots' | 'cycles', title: string, n: number) => h('button', { class: side === id ? 'on' : '', type: 'button', 'aria-pressed': String(side === id), onclick: () => { side = id; draw(); } }, `${title} ${n}`);
     return [
       hero(bots, cycles),
+      botDashboard(deps),
       h('div', { class: 'seg mb-flip' }, tab('bots', 'Bots', bots.length), tab('cycles', 'Cycles', cycles.length)),
       h('div', { class: 'mb-two' },
         part('bots', 'Bots', busyFirst(bots), botTile, null),
