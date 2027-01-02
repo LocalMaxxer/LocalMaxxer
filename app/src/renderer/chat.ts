@@ -1599,6 +1599,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (list.length) await addRefs(ingest(list));
   }
   const voiceVariant = () => store.load<string>('voice', 'off');
+  const voiceLang = () => (voiceVariant() === 'uz' ? store.load<string>('voiceLangUz', 'uz') : store.load<string>('voiceLang', 'auto'));
   const renderMic = () => mics.forEach((draw) => draw());
   function insertText(box: HTMLTextAreaElement, text: string) {
     const s = box.selectionStart ?? box.value.length;
@@ -1653,7 +1654,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             toast('That was too short to hear anything.');
             return;
           }
-          const out = await transcribe(pcm, voiceVariant(), store.load<string>('voiceLang', 'auto'));
+          const out = await transcribe(pcm, voiceVariant(), voiceLang());
           const text = out.text.trim();
           if (!text) {
             toast('No speech was heard. Try again a little closer to the mic.');
@@ -2439,6 +2440,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
             { value: 'base', label: 'Whisper Base', sub: '148 MB · fastest, good for clear speech' },
             { value: 'small', label: 'Whisper Small', sub: '488 MB · more accurate, still quick' },
             { value: 'turbo', label: 'Whisper Large v3 Turbo', sub: '574 MB · most accurate' },
+            ...(variantsOf('whisper').some((x) => x.variant === 'uz') ? [{ value: 'uz', label: 'TinyASR Uzbek', sub: '41 MB · made for Uzbek, very fast' }] : []),
           ], store.load<string>('voice', 'off'), (v) => {
             store.save('voice', v);
             if (v !== 'off' && variantsOf('whisper').find((x) => x.variant === v)?.status !== 'done') void window.lmx.download('start', 'whisper', v);
@@ -2447,7 +2449,9 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
           }, { cls: 'sel-plain', width: 300 })),
           store.load<string>('voice', 'off') !== 'off' ? h('div', { class: 'set-dl' }, downloadPanel('whisper', { variant: store.load<string>('voice', 'off'), removable: true })) : null,
           setRow('Microphone', 'Which microphone voice typing listens to.', micSlot),
-          setRow('Language', 'Auto-detect works for most speech. Pick your language if it guesses wrong.', select(
+          store.load<string>('voice', 'off') === 'uz' ? setRow('Language', 'How the Uzbek text is written.', select(
+            [['uz', 'Uzbek (Latin)'], ['uz-cyrl', 'Uzbek (Cyrillic)'], ['uz-ru', 'Uzbek mixed with Russian']].map(([value, label]) => ({ value, label })),
+            store.load<string>('voiceLangUz', 'uz'), (v) => store.save('voiceLangUz', v), { cls: 'sel-plain', width: 240 })) : setRow('Language', 'Auto-detect works for most speech. Pick your language if it guesses wrong.', select(
             [['auto', 'Auto-detect'], ['en', 'English'], ['es', 'Spanish'], ['de', 'German'], ['fr', 'French'], ['it', 'Italian'], ['pt', 'Portuguese'], ['nl', 'Dutch'], ['pl', 'Polish'], ['ru', 'Russian'], ['uk', 'Ukrainian'], ['sr', 'Serbian'], ['hr', 'Croatian'], ['tr', 'Turkish'], ['ar', 'Arabic'], ['hi', 'Hindi'], ['zh', 'Chinese'], ['ja', 'Japanese'], ['ko', 'Korean']].map(([value, label]) => ({ value, label })),
             store.load<string>('voiceLang', 'auto'), (v) => store.save('voiceLang', v), { cls: 'sel-plain', width: 220 })),
           voiceSettings(),
@@ -2915,10 +2919,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       toast('Wait for the current answer to finish first.');
       return;
     }
-    const quickest = variantsOf('whisper').find((x) => x.variant === 'small')?.status === 'done' ? 'small' : v;
+    const quickest = v !== 'uz' && variantsOf('whisper').find((x) => x.variant === 'small')?.status === 'done' ? 'small' : v;
     const ok = await window.lmx.pcVoice({
       whisper: quickest,
-      lang: store.load<string>('voiceLang', 'auto'),
+      lang: voiceLang(),
       mic: store.load<string>('micId', 'default'),
       gen: { model: q.id, variant: variantOf(q.id) ?? undefined, context: Math.max(contextLen(), Math.min(PC_MIN_CTX, ctxMax())), turbo: turboOf(q.id), think_limit: THINK[thinkLimit()] },
     });

@@ -484,7 +484,7 @@ Everything runs on your computer. There's no account, no subscription, and no cl
 
 <table>
 <tr><th width="200" align="left">Feature</th><th width="690" align="left">What you get</th></tr>
-<tr><td><b>Voice typing</b></td><td>Offline Whisper: Base (148 MB), Small (488 MB) or Large v3 Turbo (574 MB)</td></tr>
+<tr><td><b>Voice typing</b></td><td>Offline Whisper: Base (148 MB), Small (488 MB) or Large v3 Turbo (574 MB). On Apple Silicon also TinyASR for Uzbek (41 MB)</td></tr>
 <tr><td><b>Downloads</b></td><td>Pause, resume and retry, and move your models to any folder or drive</td></tr>
 <tr><td><b>Updates</b></td><td>A new version shows up when you open the app. One click installs it</td></tr>
 <tr><td><b>Look</b></td><td>Dark and light, a sidebar that folds away, and a side panel with Tasks, Terminal, Browser and Context</td></tr>

@@ -102,6 +102,11 @@ cp "$ROOT/app/assets/icon.car" "$res/Assets.car"
 cp "$engine" "$res/engine/lmx-engine"
 strip -x "$res/engine/lmx-engine" 2>/dev/null || true
 chmod 755 "$res/engine/lmx-engine"
+if [ "$CHIP" = arm64 ]; then
+  bash "$ROOT/engine/tinyasr/build.sh" "$res/engine/lmx-tinyasr"
+  cp "$ROOT/engine/tinyasr/LICENSE" "$res/engine/LICENSE.TinyASR.txt"
+  cp "$ROOT/engine/tinyasr/LICENSE.silero-vad" "$res/engine/LICENSE.silero-vad.txt"
+fi
 lipo "$work/moltenvk/MoltenVK/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib" -thin "$SLICE" -output "$res/engine/libMoltenVK.dylib"
 cp "$work/moltenvk/MoltenVK/LICENSE" "$res/engine/LICENSE.MoltenVK.txt"
 cp "$work/electron/LICENSE" "$res/LICENSE.electron.txt"
@@ -129,6 +134,7 @@ fi
 sign() { codesign --force --timestamp=none ${keychain:+--keychain "$keychain"} --sign "$SIGN" "$@" 2>"$work/sign.log" || { cat "$work/sign.log" >&2; echo "Could not sign $*" >&2; exit 1; }; }
 sign --identifier "$APP_ID.moltenvk" "$res/engine/libMoltenVK.dylib"
 sign --identifier "$APP_ID.engine" "$res/engine/lmx-engine"
+[ ! -f "$res/engine/lmx-tinyasr" ] || sign --identifier "$APP_ID.tinyasr" "$res/engine/lmx-tinyasr"
 find "$in/Frameworks" -type f \( -name '*.dylib' -o -name '*.so' -o -name chrome_crashpad_handler -o -name ShipIt \) -print0 | while IFS= read -r -d '' f; do sign "$f"; done
 for f in "$in/Frameworks/"*.framework; do sign "$f"; done
 for f in "$in/Frameworks/"*.app; do sign "$f"; done
