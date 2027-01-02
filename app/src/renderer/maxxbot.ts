@@ -9,6 +9,7 @@ import { makerMark } from './maker.js';
 import { ring } from './ring.js';
 import { scheduleEditor } from './schedule.js';
 import { select } from './select.js';
+import { showRunHistory } from './run-history.js';
 
 export interface Work {
   bot: string | null;
@@ -353,6 +354,7 @@ export function createMaxxBot(deps: MaxxDeps) {
       h('span', { class: 'mb-hello-face' }, face(look, asks.length ? 'ask' : names.length ? 'work' : 'sleep', 64)),
       h(goTo ? 'button' : 'div', goTo ? { class: 'mb-hello-text', type: 'button', onclick: goTo } : { class: 'mb-hello-text' }, h('h1', { title: `${who} ${does}`.trim() }, who ? h('span', null, who) : null, h('b', null, does)), live('mb-hello-sub', under)),
       h('div', { class: 'mb-hello-acts' },
+        h('button', { class: 'btn', type: 'button', onclick: () => showRunHistory(() => [...deps.bots(), ...deps.cycles()]) }, icon('clock', 15), 'Run history'),
         h('button', { class: 'btn btn-primary', type: 'button', onclick: () => newBot() }, icon('plus', 15), 'New bot'),
         h('button', { class: 'btn btn-primary', type: 'button', onclick: newCycle }, icon('plus', 15), 'New cycle')));
   }

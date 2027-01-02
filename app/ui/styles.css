@@ -2137,3 +2137,12 @@ body, button, a, label, summary { -webkit-user-select: none; user-select: none; 
 .msg, .side-panel pre, .side-panel code, .side-panel .md, .term-scroll, .think, .code-block pre { -webkit-user-select: text; user-select: text; }
 .msg button, .msg summary, .msg-actions, .msg-meta, .msg .avatar, .msg .code-head { -webkit-user-select: none; user-select: none; }
 input, textarea, [contenteditable="true"] { -webkit-user-select: text; user-select: text; }
+
+.mb-history { color: var(--text); background: var(--panel); border: 1px solid var(--line-2); border-radius: 16px; width: min(740px, 90vw); max-height: 85vh; padding: 20px; }
+.mb-history::backdrop { background: rgba(0, 0, 0, 0.55); }
+.mb-history header, .mb-history-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.mb-history header { justify-content: space-between; }
+.mb-history-filters input, .mb-history-filters select { border: 1px solid var(--line-2); background: var(--bg); color: var(--text); padding: 7px; border-radius: 8px; }
+.mb-history-list { max-height: 52vh; overflow-y: auto; }
+.mb-history-run { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; border-top: 1px solid var(--line); padding: 10px 0; overflow-wrap: anywhere; }
+.mb-history-run p { grid-column: 1 / -1; white-space: pre-wrap; margin: 4px 0; }

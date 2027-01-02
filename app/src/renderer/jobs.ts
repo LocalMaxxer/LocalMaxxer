@@ -1,3 +1,5 @@
+import type { RunHistory } from './run-history-data.js';
+
 export type ScheduleKind = 'manual' | 'once' | 'interval' | 'daily' | 'monthly' | 'loop' | 'cron';
 
 export interface Schedule {
@@ -41,6 +43,8 @@ export interface Job {
   lastStatus?: 'done' | 'error' | 'stopped' | 'ask';
   count: number;
   runs: string[];
+  history?: RunHistory[];
+  historyId?: string;
 }
 
 const MIN = 60_000;

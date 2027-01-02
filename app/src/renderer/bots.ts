@@ -1,4 +1,5 @@
 import { Job, Schedule } from './jobs.js';
+import type { RunHistory } from './run-history-data.js';
 import { Look, PLAIN, asLook } from './botface.js';
 
 export interface Bot extends Job {
@@ -31,6 +32,8 @@ export interface Cycle {
   lastStatus?: 'done' | 'error' | 'stopped' | 'ask';
   count: number;
   pinned?: number;
+  history?: RunHistory[];
+  historyId?: string;
 }
 
 export const ruler = (b: Bot, cycles: Cycle[]): Cycle | undefined => cycles.find((c) => c.steps.some((s) => s.bot === b.id));

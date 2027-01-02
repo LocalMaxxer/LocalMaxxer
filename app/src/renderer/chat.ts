@@ -18,6 +18,7 @@ import { primaryGpu } from './onboarding.js';
 import { VIDEO_FORMATS, describe, nextRun, videoWish } from './jobs.js';
 import { Baton, Bot, Cycle, botNote, newBot, newCycle, questionIn, ruler, upgrade } from './bots.js';
 import { Work, createMaxxBot } from './maxxbot.js';
+import { beginHistory, finishHistory } from './run-history-data.js';
 import { botAvatar } from './botface.js';
 import { askBox } from './ask.js';
 import { ClipItem, ClipRun, VideoEngine, chosenClip, clipDone, clipKind, clipName, CLIP_HOMES, clipHome, clipParts, clipReady, clipSize, clipVariants, createClipView, engineSeg, setClipVariant, startClipDownload } from './clips.js';
@@ -294,7 +295,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   let cycles: Cycle[] = store.load<Cycle[]>('cycles', []);
   let botRun: { bot: Bot; chat: Chat } | null = null;
   let asking: { chat: Chat; run: typeof cycleRun }[] = [];
-  let cycleRun: { cycle: Cycle; step: number; baton?: Baton } | null = null;
+  let cycleRun: { cycle: Cycle; step: number; historyId: string; baton?: Baton } | null = null;
   let before = new Set<string>();
   const pause = { since: 0, from: 0, read: 0, total: 0, again: false };
   const crew = createCrew(
@@ -303,7 +304,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       ({ active, botRun, cycleRun } = s);
       Object.assign(pause, s.pause);
     },
-    () => ({ active: null, botRun: null, cycleRun: null, pause: { since: 0, from: 0, read: 0, total: 0, again: false } }) as { active: Run | null; botRun: { bot: Bot; chat: Chat } | null; cycleRun: { cycle: Cycle; step: number; baton?: Baton } | null; pause: { since: number; from: number; read: number; total: number; again: boolean } },
+    () => ({ active: null, botRun: null, cycleRun: null, pause: { since: 0, from: 0, read: 0, total: 0, again: false } }) as { active: Run | null; botRun: { bot: Bot; chat: Chat } | null; cycleRun: { cycle: Cycle; step: number; historyId: string; baton?: Baton } | null; pause: { since: number; from: number; read: number; total: number; again: boolean } },
     (s) => !!(s.active || s.botRun || s.cycleRun),
     () => {
       if (face()) renderAll();
@@ -1360,19 +1361,19 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   }
 
   async function makeImage(prompt: string, width: number, height: number, jobId?: string, o: { ask?: string; thread?: string; editOf?: ImageItem; seed?: number; changed?: boolean } = {}) {
-    if (imageRun) return;
+    if (imageRun) return false;
     if (answering() || loading) {
       toast('The chat is busy right now. Make the image when it is done.');
-      return;
+      return false;
     }
     if (!imageReady()) {
       toast('Download the image model first.');
-      return;
+      return false;
     }
     const dir = imagesRoot ?? (imagesRoot = await window.lmx.imagesDir());
     if (!dir) {
       toast('Could not open the Images folder.');
-      return;
+      return false;
     }
     const id = newId('i');
     const ask = o.ask ?? prompt;
@@ -1389,6 +1390,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     void window.lmx.keepAwake(true);
     renderImages();
     renderControls();
+    return true;
   }
 
   function renderChatList() {
@@ -3683,6 +3685,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (!old.length) return;
     dropFiles(old.flatMap((c) => c.messages.flatMap((x) => x.files ?? [])));
     chats = chats.filter((c) => c.jobId !== b.id);
+    asking = asking.filter((a) => !old.includes(a.chat));
     if (current && old.includes(current)) current = null;
   };
   const maxx = createMaxxBot({
@@ -3856,11 +3859,14 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return false;
     }
     remember();
-    c.lastRun = Date.now();
+    const now = Date.now();
+    const historyId = newId('r');
+    beginHistory(c, historyId, now);
+    c.lastRun = now;
     c.count += 1;
     const first = jobs.find((b) => b.id === c.steps[0].bot)!;
     const ok = crew.fresh(() => {
-      cycleRun = { cycle: c, step: 0 };
+      cycleRun = { cycle: c, step: 0, historyId };
       store.save('cycles', cycles);
       if (busyBot(first.id)) nextUp(first, 700);
       else if (!runJob(first)) {
@@ -3892,10 +3898,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     window.setTimeout(go, ms);
   }
 
-  function endCycle(status: 'done' | 'error' | 'stopped') {
+  function endCycle(status: 'done' | 'error' | 'stopped', report?: string) {
     if (!cycleRun) return;
     cycleRun.cycle.lastEnd = Date.now();
     cycleRun.cycle.lastStatus = status;
+    finishHistory(cycleRun.cycle, status, cycleRun.cycle.lastEnd, report, cycleRun.historyId);
     cycleRun = null;
     store.save('cycles', cycles);
   }
@@ -3930,11 +3937,19 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (kind === 'image') {
       if (!imageReady()) return false;
       const s = SIZES.find((x) => x.id === j.size) ?? SIZES[0];
+      beginHistory(j, newId('r'), now);
       j.lastRun = now;
       j.count += 1;
       saveJobs();
       jobStarting = true;
-      void makeImage(j.prompt, s.w, s.h, j.id).finally(() => {
+      void makeImage(j.prompt, s.w, s.h, j.id).catch(() => false).then((started) => {
+        if (!started) {
+          j.lastEnd = Date.now();
+          j.lastStatus = 'error';
+          finishHistory(j, 'error', j.lastEnd, 'Could not start image generation.');
+          saveJobs();
+        }
+      }).finally(() => {
         jobStarting = false;
         renderChatList();
         if (view === 'job') renderJobView();
@@ -3948,6 +3963,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const stamp = new Date(now).toLocaleString(undefined, { weekday: 'long', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' });
     const ask = kind === 'video' ? j.prompt : `Do your job now. It is ${stamp}.`;
     const chat: Chat = { id: newId('c'), title: j.name, named: true, created: now, updated: now, model: m.id, ctx: j.context, pc: false, messages: [{ role: 'user', text: ask }], folder: kind === 'video' ? undefined : j.folder ?? draftFolder ?? undefined, jobId: j.id, tools: true, video: kind === 'video' || undefined, ...(kind === 'video' ? { vfmt: j.vfmt ?? 'tiktok', vlen: j.vlen ?? '5', vsound: j.vsound ?? 'on', voice: j.voice ?? 'off' } : {}) };
+    beginHistory(j, chat.id, now);
     j.lastRun = now;
     j.count += 1;
     j.runs = [];
@@ -3967,11 +3983,15 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return true;
     }
     jobStarting = true;
-    void window.lmx.videoWorkspace(chat.id).then(crew.mine((ws: string | null) => {
+    void window.lmx.videoWorkspace(chat.id).catch(() => null).then(crew.mine((ws: string | null) => {
       jobStarting = false;
       if (!ws || active || loading || imageRun) {
         j.lastStatus = 'error';
+        j.lastEnd = Date.now();
+        finishHistory(j, 'error', j.lastEnd, 'Could not prepare the video workspace.', chat.id);
+        if (cycleRun) endCycle('error', 'Could not prepare the video workspace.');
         saveJobs();
+        offload();
         if (view === 'job') renderJobView();
         return;
       }
@@ -3984,11 +4004,11 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
   function jobFinished(chat: Chat, msg: Msg, status: 'done' | 'error' | 'stopped') {
     if (!answering()) void window.lmx.keepAwake(false);
     const open = asking.find((a) => a.chat === chat);
-    if (!botRun && open && status !== 'stopped') {
+    if (!botRun && open) {
       const bot = jobs.find((x) => x.id === chat.jobId);
-      if (bot && !cycleRun) {
+      if (bot && !cycleRun && chats.includes(chat) && (!bot.historyId || bot.historyId === chat.id)) {
         botRun = { bot, chat };
-        cycleRun = open.run;
+        cycleRun = open.run && (!open.run.cycle.historyId || open.run.cycle.historyId === open.run.historyId) ? open.run : null;
       }
       asking = asking.filter((a) => a !== open);
     }
@@ -4007,6 +4027,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const asks = status === 'done' ? questionIn(said) : null;
     j.lastEnd = Date.now();
     j.lastStatus = asks ? 'ask' : status;
+    finishHistory(j, j.lastStatus, j.lastEnd, said, chat.id);
     if (status === 'done' && !asks && said) j.last = said.slice(0, 4000);
     saveJobs();
     if (asks) {
@@ -4017,6 +4038,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (cycleRun) {
         cycleRun.cycle.lastStatus = 'ask';
         cycleRun.cycle.lastEnd = Date.now();
+        finishHistory(cycleRun.cycle, 'ask', cycleRun.cycle.lastEnd, said, cycleRun.historyId);
         cycleRun = null;
         store.save('cycles', cycles);
       }
@@ -4033,10 +4055,10 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const nextBot = next ? jobs.find((b) => b.id === next.bot) : undefined;
     if (run && next && nextBot) {
       const files = [...new Set((msg.steps ?? []).filter((s) => s.t === 'tool' && s.status === 'done' && s.kind === 'edit' && s.path).map((s) => String(s.path)))];
-      cycleRun = { cycle: run.cycle, step: run.step + 1, baton: { from: j.name, message: run.cycle.steps[run.step].pass, result: said, files, earlier: run.baton ? [...(run.baton.earlier ?? []), { from: run.baton.from, result: run.baton.result, files: run.baton.files }] : [] } };
+      cycleRun = { cycle: run.cycle, step: run.step + 1, historyId: run.historyId, baton: { from: j.name, message: run.cycle.steps[run.step].pass, result: said, files, earlier: run.baton ? [...(run.baton.earlier ?? []), { from: run.baton.from, result: run.baton.result, files: run.baton.files }] : [] } };
       nextUp(nextBot, 400);
     } else {
-      if (run) endCycle(status);
+      if (run) endCycle(status, said);
       offload();
       if (status !== 'stopped') tellUser(j, status === 'done' ? said || 'The job is done.' : `${run ? `The cycle "${run.cycle.name}" stopped here. ` : ''}${j.name} could not finish. ${said.replace(/^⚠\s*/, '').slice(0, 400)}`.trim());
     }
@@ -4537,6 +4559,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
         if (job) {
           job.lastEnd = Date.now();
           job.lastStatus = m.type === 'error' ? 'error' : m.cancelled ? 'stopped' : 'done';
+          finishHistory(job, job.lastStatus, job.lastEnd, m.type === 'error' ? String(m.message ?? 'The image could not be made.') : m.cancelled ? '' : m.path ? 'Image created.' : '');
           if (m.type !== 'error' && !m.cancelled && m.path) job.runs = [`img:${run.id}`, ...job.runs].slice(0, 100);
           saveJobs();
           if (view === 'job') renderJobView();
