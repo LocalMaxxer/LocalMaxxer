@@ -144,6 +144,17 @@ export function scheduleEditor(job: { schedule: Schedule; enabled: boolean; last
   function draw() {
     const s = job.schedule;
     const rows = body();
+    if (s.kind !== 'manual' && s.kind !== 'loop') {
+      const setMissed = (policy?: Schedule['missedRuns']) => {
+        if (policy) s.missedRuns = policy;
+        else delete s.missedRuns;
+      };
+      rows.push(line('Missed runs', h('div', { class: 'sc-row' },
+        chip('Default', !s.missedRuns, () => setMissed()),
+        chip('Skip', s.missedRuns === 'skip', () => setMissed('skip')),
+        chip('Run once', s.missedRuns === 'run-once', () => setMissed('run-once')))),
+        line('', h('small', null, 'After reopening or resuming: skip overdue work, or run once rather than replay every missed time. Default keeps the usual six-hour window for repeating schedules.')));
+    }
     el.replaceChildren(
       h('div', { class: 'sc-kinds', role: 'radiogroup' }, ...KINDS.map(([k, ic, label]) => h('button', { class: `sc-kind ${s.kind === k ? 'on' : ''}`, type: 'button', role: 'radio', 'aria-checked': String(s.kind === k), onclick: () => {
         if (s.kind === k) return;
