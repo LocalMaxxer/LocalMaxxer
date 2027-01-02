@@ -81,6 +81,19 @@ const detailEl = (s: Step, text: string): HTMLElement => codePre(stepLines({ kin
 
 const openRows = new WeakSet<Step>();
 const rowStep = new WeakMap<HTMLElement, Step>();
+
+export function focusToolPrompt(host: HTMLElement, step: Step): boolean {
+  if (step.status !== 'ask' && step.status !== 'question') return false;
+  const row = Array.from(host.querySelectorAll<HTMLElement>('.tool-row')).find((r) => rowStep.get(r) === step);
+  if (!row) return false;
+  row.closest('.tool-group')?.classList.add('open');
+  if (step.status === 'ask') row.classList.add('open');
+  row.scrollIntoView({ block: 'center' });
+  // A notification may focus the question field or neutral detail toggle; never an approval button.
+  row.querySelector<HTMLElement>(step.status === 'question' ? '.ask-input' : '.tool-head')?.focus({ preventScroll: true });
+  return true;
+}
+
 const rowShape = new WeakMap<HTMLElement, string>();
 const rowText = new WeakMap<HTMLElement, string>();
 

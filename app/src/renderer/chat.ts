@@ -2,7 +2,7 @@ import { AgentSettings, Bench, DlState, HwReport, ModelRec, Plan, newId, on, req
 import { HubPick, bitsOf, fromDrive, hubId, inTurbo, tiers as sharedTiers, myTier, withBits } from './tiers.js';
 import { makerMark } from './maker.js';
 import { FileRef, drop as dropFiles, fileChip, forModel, fromDataUrl, ingest, missing as filesMissing, prefetch } from './files.js';
-import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, summary as stepSummary, toolGroup, toolRow } from './agent.js';
+import { EngineMsg, Step, ToolHandlers, agentHistory, type TurnNote, fileOf, patchToolGroup, patchToolRow, focusToolPrompt, summary as stepSummary, toolGroup, toolRow } from './agent.js';
 import { clear, fmt, h, icon, logo, pcMark, turboMark, fitRow, PC, KEY } from './dom.js';
 import { emptyCard, pixelText } from './empty.js';
 import { running, eyesOf, chooseFolder, downloadPanel, items, modelsFolder, onDownloads, ownModels, refresh as refreshDownloads, variantsOf, watch, hasQwen4 } from './downloads.js';
@@ -20,6 +20,7 @@ import { Baton, Bot, Cycle, botNote, newBot, newCycle, questionIn, ruler, upgrad
 import { Work, createMaxxBot } from './maxxbot.js';
 import { botAvatar } from './botface.js';
 import { askBox } from './ask.js';
+import { createAttention } from './attention.js';
 import { ClipItem, ClipRun, VideoEngine, chosenClip, clipDone, clipKind, clipName, CLIP_HOMES, clipHome, clipParts, clipReady, clipSize, clipVariants, createClipView, engineSeg, setClipVariant, startClipDownload } from './clips.js';
 import { sizeWord, faceName, factRow, factsOf } from './facts.js';
 import { playBotIntro } from './botintro.js';
@@ -3340,7 +3341,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (s) {
         s.status = 'ask';
         s.preview = m.preview;
-        if (botRun && botRun.chat === a.chat) tellUser(botRun.bot, `May I do this? ${stepTitle(s)}`, true);
+        if (botRun && botRun.chat === a.chat) attentionBot(botRun.bot, a.chat!, a.msg, s, a.id);
       }
     } else if (m.type === 'tool_start') {
       const s = find();
@@ -3350,7 +3351,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       if (s) {
         s.status = 'question';
         s.question = m.question;
-        if (botRun && botRun.chat === a.chat) tellUser(botRun.bot, String(m.question ?? ''), true);
+        if (botRun && botRun.chat === a.chat) attentionBot(botRun.bot, a.chat!, a.msg, s, a.id);
       }
     } else if (m.type === 'tool_result') {
       const s = find();
@@ -3683,6 +3684,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     if (!old.length) return;
     dropFiles(old.flatMap((c) => c.messages.flatMap((x) => x.files ?? [])));
     chats = chats.filter((c) => c.jobId !== b.id);
+    asking = asking.filter((a) => !old.includes(a.chat));
     if (current && old.includes(current)) current = null;
   };
   const maxx = createMaxxBot({
@@ -4022,7 +4024,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       }
       persist();
       offload();
-      tellUser(j, asks, true);
+      attentionBot(j, chat, msg);
       renderChatList();
       if (view === 'job') renderJobView();
       else if (current === chat) renderTranscript();
@@ -4042,6 +4044,53 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     }
     renderChatList();
     if (view === 'job') renderJobView();
+  }
+
+  const attention = createAttention();
+
+  function attentionBot(b: Bot, chat: Chat, msg: Msg, step?: Step, runId?: string) {
+    const status = step?.status;
+    if (step && (!step.call || (status !== 'ask' && status !== 'question'))) return;
+    const pending = () => chats.includes(chat) && jobs.some((j) => j.id === b.id) && (step
+      ? step.status === status && !!crew.find((s) => s.active?.id === runId && s.active?.chat === chat && !!s.active?.msg.steps?.includes(step))
+      : jobs.find((j) => j.id === b.id)?.lastStatus === 'ask' && chat.messages.at(-1) === msg);
+    const open = () => {
+      if (!pending() || held(open)) return;
+      window.focus();
+      sideMode = 'jobs';
+      appEl.classList.remove('rail-open');
+      current = chat;
+      showView('chat');
+      syncHud();
+      renderAll();
+      window.setTimeout(() => {
+        if (current !== chat || !pending()) return;
+        if (step) focusToolPrompt(msgs, step);
+        else {
+          msgs.querySelector(`[data-i="${chat.messages.indexOf(msg)}"]`)?.scrollIntoView({ block: 'center' });
+          input.focus({ preventScroll: true });
+        }
+      }, 0);
+    };
+    const token = attention.register({ key: JSON.stringify([b.id, chat.id, runId ?? '', step?.call ?? '', status ?? 'report', chat.messages.indexOf(msg)]), bot: b.id, pending, open });
+    if (!token) return;
+    const text = status === 'ask' ? 'An action needs your approval. Open MaxxBot to review it.' : 'A question needs your answer. Open MaxxBot to review it.';
+    const review = () => {
+      if (!attention.open(b.id, token)) toast('This request is no longer waiting for you.');
+    };
+    // A local action remains useful if the OS suppresses notifications.
+    notify(`${b.name}: ${text}`, { kind: 'info', ms: 15000, action: { label: 'Review', onClick: review } });
+    if (b.alert === 'screen') {
+      void window.lmx.alert({ id: b.id, name: b.name, label: b.label ?? '', look: b.look, text, ask: true, attention: token }).catch(() => {});
+    } else {
+      try {
+        if (Notification.permission !== 'denied') {
+          const n = new Notification(`${b.name} needs your attention`, { body: text });
+          n.onclick = review;
+        }
+      } catch {
+      }
+    }
   }
 
   function tellUser(b: Bot, text: string, ask = false) {
@@ -4601,6 +4650,12 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       }
     }
     if (m.type === 'bot_open') {
+      if (typeof m.attention === 'string') {
+        window.setTimeout(() => {
+          if (!attention.open(String(m.bot), m.attention)) toast('This request is no longer waiting for you.');
+        }, 0);
+        return;
+      }
       const b = jobs.find((x) => x.id === m.bot);
       if (b) {
         sideMode = 'jobs';
