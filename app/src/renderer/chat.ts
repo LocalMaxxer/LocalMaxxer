@@ -3197,7 +3197,16 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function run(chat: Chat, opts: RunOpts = {}) {
     const bot = chat.jobId ? jobs.find((b) => b.id === chat.jobId) : undefined;
-    if (bot) opts = { thinking: bot.thinking, perm: 'bypass', tools: true, model: botModel(bot)?.id, ...opts };
+    if (bot) {
+      const agentBot = (bot.kind ?? 'agent') === 'agent';
+      if (agentBot && bot.perm === 'ask' && !bot.folder) {
+        toast('Choose a folder for this bot before running it.');
+        if (botRun?.chat === chat) jobFinished(chat, { role: 'assistant', text: 'Choose a folder for this bot before running it.' }, 'error');
+        return;
+      }
+      opts = { thinking: bot.thinking, perm: agentBot ? bot.perm : 'bypass', tools: true, model: botModel(bot)?.id, ...opts };
+      if (agentBot && bot.perm === 'ask') { opts.perm = 'ask'; chat.folder = bot.folder; }
+    }
     if (bot && opts.note === undefined) {
       const own = botRun?.chat === chat;
       const baton = own && cycleRun?.baton ? cycleRun.baton : undefined;
@@ -3925,6 +3934,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
 
   function runJob(j: Bot): boolean {
     const kind = j.kind ?? 'agent';
+    if (kind === 'agent' && j.perm === 'ask' && !j.folder) { toast('Choose a folder for this bot before running it.'); return false; }
     if (active || botRun || (kind === 'image' && !freeNow()) || (!j.prompt.trim() && !j.skill)) return false;
     const now = Date.now();
     if (kind === 'image') {

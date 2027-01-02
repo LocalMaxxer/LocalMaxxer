@@ -1,6 +1,7 @@
 import { ModelRec, Skill } from './api.js';
 import { askBox } from './ask.js';
 import { Bot, Cycle, ruler } from './bots.js';
+import { exportBotTemplate, importBotTemplate } from './botTemplateDialog.js';
 import { ctxWord, factsOf } from './facts.js';
 import { COLORS, Look, Mood, PLAIN, botAvatar, cycleMark } from './botface.js';
 import { beat, h, icon, PC } from './dom.js';
@@ -264,6 +265,11 @@ export function createMaxxBot(deps: MaxxDeps) {
     return b;
   };
   const dropBot = (b: Bot) => { deps.removeBot(b); go({ at: 'home' }); };
+  const importTemplate = () => importBotTemplate(() => deps.blankBot().id, (b) => {
+    const saved = deps.putBot(b);
+    editBot(saved);
+    deps.toast('Template imported as a disabled bot.');
+  }, deps.toast);
   const dropCycle = (c: Cycle) => { deps.removeCycle(c); go({ at: 'home' }); };
 
   const goBtn = (name: string, id: string, on: boolean, start: () => void) => {
@@ -291,7 +297,7 @@ export function createMaxxBot(deps: MaxxDeps) {
       h('div', { class: 'mb-tt' },
         h('div', { class: 'mb-name', title: b.name }, h('b', null, b.name), b.label?.trim() ? h('span', null, b.label) : null),
         live(`mb-status ${b.lastStatus === 'ask' ? 'ask' : ''}`, () => status(b))),
-      h('span', { class: 'mb-tools' }, small('gear', 'Settings', () => editBot(b)), trash(b.name, () => dropBot(b))),
+      h('span', { class: 'mb-tools' }, small('gear', 'Settings', () => editBot(b)), (!b.kind || b.kind === 'agent') ? small('copy', 'Share bot template', () => exportBotTemplate(b, deps.toast)) : null, trash(b.name, () => dropBot(b))),
       goBtn(b.name, b.id, on, () => runBot(b)));
   }
 
@@ -354,7 +360,8 @@ export function createMaxxBot(deps: MaxxDeps) {
       h(goTo ? 'button' : 'div', goTo ? { class: 'mb-hello-text', type: 'button', onclick: goTo } : { class: 'mb-hello-text' }, h('h1', { title: `${who} ${does}`.trim() }, who ? h('span', null, who) : null, h('b', null, does)), live('mb-hello-sub', under)),
       h('div', { class: 'mb-hello-acts' },
         h('button', { class: 'btn btn-primary', type: 'button', onclick: () => newBot() }, icon('plus', 15), 'New bot'),
-        h('button', { class: 'btn btn-primary', type: 'button', onclick: newCycle }, icon('plus', 15), 'New cycle')));
+        h('button', { class: 'btn btn-primary', type: 'button', onclick: newCycle }, icon('plus', 15), 'New cycle'),
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: importTemplate }, 'Import template')));
   }
 
   function home(): HTMLElement[] {
@@ -366,6 +373,7 @@ export function createMaxxBot(deps: MaxxDeps) {
         h('h1', null, 'Make your first bot'),
         h('p', null, `Give it a job. It works on this ${PC} and tells you when it is done.`),
         h('button', { class: 'btn btn-primary btn-lg', type: 'button', onclick: () => newBot() }, icon('plus', 16), 'New bot'),
+        h('button', { class: 'btn btn-ghost', type: 'button', onclick: importTemplate }, 'Import template'),
       )];
     }
     const tab = (id: 'bots' | 'cycles', title: string, n: number) => h('button', { class: side === id ? 'on' : '', type: 'button', 'aria-pressed': String(side === id), onclick: () => { side = id; draw(); } }, `${title} ${n}`);
