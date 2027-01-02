@@ -10,13 +10,14 @@ export interface Alert {
   theme: string;
   trial?: boolean;
   ask?: boolean;
+  attention?: string;
 }
 
 export class BotAlerts {
   private line: Alert[] = [];
   private win: BrowserWindow | null = null;
 
-  constructor(private origin: string, private open: (id: string) => void) {
+  constructor(private origin: string, private open: (id: string, attention?: string) => void) {
     const mine = (e: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => !!this.win && e.sender === this.win.webContents;
     ipcMain.handle('alert:data', (e) => (mine(e) ? { ...this.line[0], more: this.line.length - 1 } : null));
     ipcMain.on('alert:close', (e) => mine(e) && this.next());
@@ -24,7 +25,7 @@ export class BotAlerts {
       if (!mine(e)) return;
       const a = this.line[0];
       this.next();
-      if (a) this.open(a.id);
+      if (a) this.open(a.id, a.attention);
     });
   }
 

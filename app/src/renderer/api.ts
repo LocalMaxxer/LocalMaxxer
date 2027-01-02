@@ -151,7 +151,7 @@ export interface LmxBridge {
   mediaUrl(p: string): Promise<string | null>;
   videosDir(): Promise<string | null>;
   existing(list: string[]): Promise<string[]>;
-  alert(a: { id: string; name: string; label: string; look: import('./botface.js').Look; text: string; trial?: boolean; ask?: boolean }): Promise<boolean>;
+  alert(a: { id: string; name: string; label: string; look: import('./botface.js').Look; text: string; trial?: boolean; ask?: boolean; attention?: string }): Promise<boolean>;
   botFolder(id: string, name: string): Promise<string | null>;
   skillSave(id: string | null, text: string): Promise<{ skill?: Skill; error?: string } | null>;
   skillRaw(id: string): Promise<string | null>;

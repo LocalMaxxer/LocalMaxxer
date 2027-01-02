@@ -1055,13 +1055,13 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       return r.filePaths.slice(0, 20).map(readAttachment);
     });
 
-    const alerts = new BotAlerts(ORIGIN, (id) => {
+    const alerts = new BotAlerts(ORIGIN, (id, attention) => {
       if (win && !win.isDestroyed()) {
         if (win.isMinimized()) win.restore();
         win.show();
         win.focus();
       }
-      toUI({ type: 'bot_open', bot: id });
+      toUI({ type: 'bot_open', bot: id, ...(attention ? { attention } : {}) });
     });
     app.on('before-quit', () => alerts.clear());
     ipcMain.handle('lmx:alert', (e, a: unknown) => {
@@ -1070,7 +1070,7 @@ ipcMain.handle('lmx:videoPrefs', (e, p: unknown) => {
       if (typeof x.id !== 'string' || typeof x.name !== 'string' || typeof x.text !== 'string') return false;
       const l = (x.look ?? {}) as Record<string, unknown>;
       const n = (k: string) => (typeof l[k] === 'number' ? (l[k] as number) : 0);
-      alerts.show({ id: x.id, name: x.name.slice(0, 60), label: String(x.label ?? '').slice(0, 80), look: { color: n('color') }, text: x.text.slice(0, 40000), theme: lightTheme ? 'light' : 'dark', trial: x.trial === true, ask: x.ask === true });
+      alerts.show({ id: x.id, name: x.name.slice(0, 60), label: String(x.label ?? '').slice(0, 80), look: { color: n('color') }, text: x.text.slice(0, 40000), theme: lightTheme ? 'light' : 'dark', trial: x.trial === true, ask: x.ask === true, ...(x.ask === true && typeof x.attention === 'string' && x.attention.length <= 100 ? { attention: x.attention } : {}) });
       return true;
     });
     ipcMain.handle('lmx:botFolder', async (e, id: unknown, name: unknown) => {
