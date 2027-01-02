@@ -26,7 +26,7 @@ import { playBotIntro } from './botintro.js';
 import { overButtons } from './cover.js';
 import { askPin, confirmPanic, lockOrSetup, setupPin } from './lock.js';
 import { createCrew } from './crew.js';
-import { RunLimit, checkRunLimits } from './run-limit.js';
+import { RunLimit, checkRunLimits, runMinutes } from './run-limit.js';
 import { BrowserInfo, MediaItem, PanelTask, TaskStep, TermEntry, createPanel } from './panel.js';
 import { ImageItem, ImageMode, ImageRun, SIZES, chosenImage, createImageView, IMAGE_HOMES, imageDone, imageHome, imageKind, imageName, imageParts, imageVariants, imageReady, imageSize, mergePrompt, setImageVariant, startImageDownload, threadOf } from './images.js';
 import { createImport, pickModel } from './importer.js';
@@ -932,7 +932,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
     const now = Date.now();
     const live = jobs.find((x) => x.id === b.id);
     if (!live) {
-      const fresh: Bot = { ...b, created: now, since: now };
+      const fresh: Bot = { ...b, maxRunMinutes: runMinutes(b.maxRunMinutes), created: now, since: now };
       jobs.unshift(fresh);
       saveJobs();
       if (!fresh.folder) {
@@ -945,7 +945,7 @@ export function runMain(root: HTMLElement, ctx: MainCtx, onRescan: () => void): 
       return fresh;
     }
     const again = JSON.stringify([live.schedule, live.enabled]) !== JSON.stringify([b.schedule, b.enabled]);
-    Object.assign(live, { name: b.name, label: b.label, look: b.look, prompt: b.prompt, skill: b.skill, skillName: b.skillName, schedule: b.schedule, enabled: b.enabled, model: b.model, context: b.context, thinking: b.thinking, folder: b.folder, alert: b.alert }, again ? { since: now, count: 0 } : {});
+    Object.assign(live, { name: b.name, label: b.label, look: b.look, prompt: b.prompt, skill: b.skill, skillName: b.skillName, schedule: b.schedule, enabled: b.enabled, model: b.model, context: b.context, thinking: b.thinking, folder: b.folder, alert: b.alert, maxRunMinutes: runMinutes(b.maxRunMinutes) }, again ? { since: now, count: 0 } : {});
     for (const c of chats) if (c.jobId === live.id) c.title = live.name;
     saveJobs();
     return live;
