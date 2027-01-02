@@ -1,5 +1,5 @@
 import { h, icon } from './dom.js';
-import { Job, Schedule, ScheduleKind, clock, nextRun, whenText } from './jobs.js';
+import { Job, Schedule, ScheduleKind, clock, nextRun, whenText, parseTime, scheduleIssue } from './jobs.js';
 
 const HOUR = 3_600_000;
 const HALF = new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions().hour12 === true;
@@ -9,7 +9,7 @@ const EVERY: [string, number, Schedule['unit']][] = [['15 min', 15, 'minutes'], 
 const two = (n: number): string => String(n).padStart(2, '0');
 
 function timePick(value: string, set: (v: string) => void, drop?: () => void): HTMLElement {
-  let [hh, mm] = value.split(':').map(Number);
+  let [hh, mm] = parseTime(value) ?? [9, 0];
   const face = h('span', null, clock(value));
   const pop = h('div', { class: 'tp hidden' });
   const root = h('div', { class: 'sc-time' },
@@ -73,7 +73,7 @@ export function scheduleEditor(job: { schedule: Schedule; enabled: boolean; last
     const s = job.schedule;
     const n = s.kind === 'manual' ? null : nextRun({ ...job, prompt: 'x', enabled: true, count: 0, created: Date.now() } as unknown as Job, false);
     const timed = s.kind !== 'manual';
-    next.replaceChildren(icon(timed ? 'clock' : 'play', 14), h('span', null, !timed ? 'Runs when you press Run' : !job.enabled ? 'Paused' : n === null ? 'Pick a time in the future' : `Next: ${whenText(n)}`),
+    next.replaceChildren(icon(timed ? 'clock' : 'play', 14), h('span', null, !timed ? 'Runs when you press Run' : !job.enabled ? 'Paused' : scheduleIssue(s) ?? (n === null ? 'Pick a time in the future' : `Next: ${whenText(n)}`)),
       ...(timed ? [h('button', { class: `switch ${job.enabled ? 'on' : ''}`, role: 'switch', 'aria-checked': String(job.enabled), 'aria-label': 'Schedule', type: 'button', title: job.enabled ? 'Pause the schedule' : 'Turn the schedule on', onclick: () => { job.enabled = !job.enabled; save(); } }, h('span', { class: 'knob' }))] : []));
   };
   const chip = (label: string, on: boolean, fn: () => void) => h('button', { class: `chip2 ${on ? 'on' : ''}`, type: 'button', 'aria-pressed': String(on), onclick: () => { fn(); save(); draw(); } }, label);
@@ -114,7 +114,7 @@ export function scheduleEditor(job: { schedule: Schedule; enabled: boolean; last
           draw();
         } }, h('span', { class: 'long' }, name), h('span', { class: 'short' }, name.slice(0, 3)))))),
         line('Time', ...times.map((t, i) => timePick(t, (v) => { times[i] = v; save(); }, times.length > 1 ? () => { times.splice(i, 1); save(); draw(); } : undefined)),
-          h('button', { class: 'sc-plus', type: 'button', title: 'Add a time', 'aria-label': 'Add a time', onclick: () => { const last = Number(times[times.length - 1].slice(0, 2)); times.push(`${two((last + 3) % 24)}:00`); save(); draw(); } }, icon('plus', 15))),
+          h('button', { class: 'sc-plus', type: 'button', title: 'Add a time', 'aria-label': 'Add a time', onclick: () => { const last = parseTime(times[times.length - 1])?.[0] ?? 9; times.push(`${two((last + 3) % 24)}:00`); save(); draw(); } }, icon('plus', 15))),
       ];
     }
     if (s.kind === 'monthly') {
