@@ -2,6 +2,7 @@ import { spawn, ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isTiny, transcribe } from './tinyasr';
 
 const MAX_FRAME = 16 * 1024 * 1024;
 
@@ -120,8 +121,20 @@ export class EngineProcess extends EventEmitter {
     }
   }
 
+  private tiny(m: { id?: unknown; pcm?: unknown; lang?: unknown }): void {
+    transcribe(path.join(path.dirname(this.exe), 'lmx-tinyasr'), this.env.LMX_MODELS ?? '', Buffer.from(String(m.pcm ?? ''), 'base64'), String(m.lang ?? 'uz')).then(
+      (r) => this.emit('message', { type: 'transcript', id: m.id, ...r }),
+      (e) => this.emit('message', { type: 'error', id: m.id, message: e instanceof Error ? e.message : String(e) }),
+    );
+  }
+
   send(msg: unknown): boolean {
     if (!this.child) return false;
+    const m = msg as { type?: unknown; variant?: unknown; id?: unknown; pcm?: unknown; lang?: unknown } | null;
+    if (m?.type === 'transcribe' && isTiny(m.variant)) {
+      this.tiny(m);
+      return true;
+    }
     const body = Buffer.from(JSON.stringify(msg), 'utf8');
     if (body.length > MAX_FRAME) return false;
     const head = Buffer.alloc(4);

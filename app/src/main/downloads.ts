@@ -3,6 +3,9 @@ import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { Readable } from 'node:stream';
+import { createGunzip } from 'node:zlib';
 import type { ModelInfo } from './finder';
 
 export interface FileSpec {
@@ -10,6 +13,7 @@ export interface FileSpec {
   bytes: number;
   sha256: string;
   url?: string;
+  gz?: boolean;
 }
 
 export interface VariantSpec {
@@ -131,6 +135,16 @@ VARIANTS.push(
   { model: 'whisper', id: 'small', label: 'Whisper Small', note: '488 MB · more accurate, still quick', ...WHISPER, dir: 'small', files: [{ path: 'ggml-small.bin', bytes: 487601967, sha256: '1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b' }] },
   { model: 'whisper', id: 'turbo', label: 'Whisper Large v3 Turbo', note: '574 MB · most accurate, slower on CPU', ...WHISPER, dir: 'turbo', files: [{ path: 'ggml-large-v3-turbo-q5_0.bin', bytes: 574041195, sha256: '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2' }] },
 );
+
+if (process.platform === 'darwin' && process.arch === 'arm64') {
+  VARIANTS.push({
+    model: 'whisper', id: 'uz', label: 'TinyASR Uzbek', note: '41 MB · made for Uzbek, very fast', repo: 'TelegramMessenger/TinyASR', revision: '92e3cd22052e233b2eec70f91f5fafb6ceda338b', dir: 'uz',
+    files: [
+      { path: 'models/uz.tzf', bytes: 39151265, sha256: '1d792a998e99f902e9fb5222efcbf9c0672bcd933f7b547f796dc5e29586058a', gz: true },
+      { path: 'models/silero_vad.onnx', bytes: 2204103, sha256: 'f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31', gz: true },
+    ],
+  });
+}
 
 VARIANTS.push(
   { model: 'lfm2.5-8b-a1b', id: 'LiquidAI-Q4_K_M', label: 'Q4_K_M · 4-bit', note: 'Q4_K_M from LiquidAI · 5.2 GB', repo: 'LiquidAI/LFM2.5-8B-A1B-GGUF', revision: '49c14831707011e64d70b2ebd8462ba08d608434', dir: 'LiquidAI-Q4_K_M', files: [{ path: 'LFM2.5-8B-A1B-Q4_K_M.gguf', bytes: 5155564768, sha256: '4923ec14f06b968b74d663e5949867d2d9c3bf13a20b8be1a9f9af39989b2bb0' }] },
@@ -779,6 +793,57 @@ export class Downloads extends EventEmitter {
     this.tell(s);
   }
 
+  private async unpack(l: Live): Promise<void> {
+    const v = l.variant;
+    const dir = this.dirOf(v);
+    const stop = new AbortController();
+    const watch = setInterval(() => {
+      if (l.stopping || Date.now() - l.heard > SILENT_MS - 3000) stop.abort();
+    }, 300);
+    const tmp = (f: FileSpec) => path.join(dir, nameOf(f) + '.part');
+    try {
+      let done = 0;
+      for (const f of v.files) {
+        const r = await fetch(`${fileUrl(v, f)}.gz`, { signal: stop.signal });
+        if (!r.ok || !r.body) throw new Error(`The download failed (${r.status}). Try again.`);
+        const raw = Readable.fromWeb(r.body as Parameters<typeof Readable.fromWeb>[0], { signal: stop.signal });
+        const plain = createGunzip();
+        raw.on('error', (e) => plain.destroy(e));
+        const hash = createHash('sha256');
+        const out = await fsp.open(tmp(f), 'w');
+        let got = 0;
+        try {
+          for await (const d of raw.pipe(plain) as AsyncIterable<Buffer>) {
+            got += d.length;
+            if (got > f.bytes) break;
+            hash.update(d);
+            await out.writeFile(d);
+            l.heard = Date.now();
+            if (l.heard - l.beat > POLL_MS) {
+              l.beat = l.heard;
+              Object.assign(l.state, { status: 'downloading', done: done + got });
+              this.tell(l.state);
+            }
+          }
+        } finally {
+          await out.close();
+        }
+        if (got !== f.bytes || hash.digest('hex') !== f.sha256) throw new Error('The download was damaged. Try again.');
+        done += got;
+      }
+      for (const f of v.files) await fsp.rename(tmp(f), path.join(dir, nameOf(f)));
+      const m: Manifest = { repo: v.repo, revision: v.revision, files: v.files.map((f) => ({ file: nameOf(f), bytes: f.bytes, sha256: f.sha256 })) };
+      await fsp.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(m));
+      await this.finish(l, 'done', null);
+    } catch (e) {
+      for (const f of v.files) await fsp.rm(tmp(f), { force: true }).catch(() => {});
+      if (l.stopping) await this.finish(l, 'paused', null);
+      else await this.finish(l, 'error', stop.signal.aborted ? STOPPED : e instanceof Error ? e.message : String(e));
+    } finally {
+      clearInterval(watch);
+    }
+  }
+
   async start(model: string, variant: string, recheck = false): Promise<void> {
     const v = this.find(model, variant);
     if (!v || this.live.has(key(v))) return;
@@ -806,6 +871,10 @@ export class Downloads extends EventEmitter {
         await fail(`Not enough disk space. This needs ${((need + 1e9) / 1e9).toFixed(1)} GB free and the drive has ${(free / 1e9).toFixed(1)} GB.`, { need: need + 1e9, free });
         await fsp.rmdir(this.dirOf(v)).catch(() => {});
         await fsp.rmdir(path.dirname(this.dirOf(v))).catch(() => {});
+        return;
+      }
+      if (v.files.some((f) => f.gz)) {
+        await this.unpack(l);
         return;
       }
       await fsp.mkdir(this.paths.home(), { recursive: true });
