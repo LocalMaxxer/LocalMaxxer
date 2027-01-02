@@ -52,43 +52,46 @@ export function newJob(id: string, folder: string | null, perm: 'bypass' | 'ask'
   return { id, name: 'New job', prompt: '', folder: folder ?? undefined, thinking: false, perm, enabled: true, schedule: { kind: 'daily', times: ['07:00'], days: [] }, created: Date.now(), count: 0, runs: [] };
 }
 
-function hm(t: string): [number, number] {
+export function parseTime(t: string): [number, number] | null {
+  if (typeof t !== 'string') return null;
   const m = /^(\d{1,2}):(\d{2})$/.exec(t.trim());
-  return m ? [Math.min(23, Number(m[1])), Math.min(59, Number(m[2]))] : [7, 0];
+  if (!m) return null;
+  const hh = Number(m[1]), mm = Number(m[2]);
+  return hh <= 23 && mm <= 59 ? [hh, mm] : null;
 }
 
-function parseField(f: string, lo: number, hi: number, names?: string[]): Set<number> | null {
+function parseField(f: string, lo: number, hi: number, names?: string[], sunday = false): Set<number> | null {
   const out = new Set<number>();
   for (const part of f.toLowerCase().split(',')) {
-    const [rangeRaw, stepRaw] = part.split('/');
-    const step = stepRaw ? Number(stepRaw) : 1;
-    if (!Number.isInteger(step) || step < 1) return null;
-    const val = (s: string) => {
+    const pieces = part.split('/');
+    if (pieces.length > 2 || pieces.some((piece) => !piece)) return null;
+    const [rangeRaw, stepRaw] = pieces;
+    if (stepRaw !== undefined && !/^\d+$/.test(stepRaw)) return null;
+    const step = stepRaw === undefined ? 1 : Number(stepRaw);
+    if (!Number.isSafeInteger(step) || step < 1) return null;
+    const val = (v: string) => {
       if (names) {
-        const i = names.findIndex((n) => n.toLowerCase() === s.slice(0, 3));
+        const i = names.findIndex((name) => name === v || name.slice(0, 3) === v);
         if (i >= 0) return i + (lo === 1 ? 1 : 0);
       }
-      const n = Number(s);
-      return Number.isInteger(n) ? n : NaN;
+      return /^\d+$/.test(v) ? Number(v) : NaN;
     };
     let a: number;
     let b: number;
     if (rangeRaw === '*') {
       a = lo;
-      b = hi;
+      b = sunday ? 6 : hi;
     } else if (rangeRaw.includes('-')) {
-      const [x, y] = rangeRaw.split('-');
-      a = val(x);
-      b = val(y);
+      const range = rangeRaw.split('-');
+      if (range.length !== 2) return null;
+      a = val(range[0]);
+      b = val(range[1]);
     } else {
       a = val(rangeRaw);
-      b = stepRaw ? hi : a;
+      b = stepRaw === undefined ? a : hi;
     }
-    if (Number.isNaN(a) || Number.isNaN(b)) return null;
-    if (hi === 6 && b === 7) b = 6;
-    if (hi === 6 && a === 7) a = 0;
-    if (a < lo || b > hi || a > b) return null;
-    for (let v = a; v <= b; v += step) out.add(v);
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < lo || b > hi || a > b) return null;
+    for (let v = a; v <= b; v += step) out.add(sunday && v === 7 ? 0 : v);
   }
   return out.size ? out : null;
 }
@@ -103,18 +106,20 @@ interface Cron {
   dowAny: boolean;
 }
 
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const DOWS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const MONTHS = ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'];
+const DOWS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 
 export function parseCron(expr: string): Cron | null {
   const alias: Record<string, string> = { '@hourly': '0 * * * *', '@daily': '0 0 * * *', '@midnight': '0 0 * * *', '@weekly': '0 0 * * 0', '@monthly': '0 0 1 * *', '@yearly': '0 0 1 1 *', '@annually': '0 0 1 1 *' };
-  const f = (alias[expr.trim().toLowerCase()] ?? expr).trim().split(/\s+/);
+  if (typeof expr !== 'string') return null;
+  const normalized = expr.trim().toLowerCase();
+  const f = (Object.hasOwn(alias, normalized) ? alias[normalized] : normalized).split(/\s+/);
   if (f.length !== 5) return null;
   const min = parseField(f[0], 0, 59);
   const hour = parseField(f[1], 0, 23);
   const dom = parseField(f[2], 1, 31);
   const mon = parseField(f[3], 1, 12, MONTHS);
-  const dow = parseField(f[4], 0, 6, DOWS);
+  const dow = parseField(f[4], 0, 7, DOWS, true);
   if (!min || !hour || !dom || !mon || !dow) return null;
   return { min, hour, dom, mon, dow, domAny: f[2] === '*', dowAny: f[4] === '*' };
 }
@@ -140,10 +145,21 @@ function cronNext(c: Cron, after: number): number | null {
   return null;
 }
 
+export function scheduleIssue(s: Schedule): string | null {
+  if (s.kind === 'daily' && s.times?.some((t) => !parseTime(t))) return 'Choose a valid daily time';
+  if (s.kind === 'monthly') {
+    if (s.dom !== undefined && (!Number.isInteger(s.dom) || s.dom < 1 || s.dom > 31)) return 'Choose a valid day of the month';
+    if (s.times?.some((t) => !parseTime(t))) return 'Choose a valid monthly time';
+  }
+  if (s.kind === 'cron' && !parseCron(s.cron ?? '')) return 'Enter a valid cron expression';
+  return null;
+}
+
 function after(s: Schedule, from: number): number | null {
+  if (scheduleIssue(s)) return null;
   if (s.kind === 'interval') return from + Math.max(1, s.every ?? 1) * (s.unit === 'days' ? 24 * HOUR : s.unit === 'hours' ? HOUR : MIN);
   if (s.kind === 'daily') {
-    const times = (s.times?.length ? s.times : ['07:00']).map(hm).sort((a, b) => a[0] * 60 + a[1] - (b[0] * 60 + b[1]));
+    const times = (s.times?.length ? s.times : ['07:00']).map(parseTime).filter((t): t is [number, number] => t !== null).sort((a, b) => a[0] * 60 + a[1] - (b[0] * 60 + b[1]));
     const base = new Date(from);
     for (let i = 0; i < 9; i++) {
       const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + i);
@@ -156,7 +172,9 @@ function after(s: Schedule, from: number): number | null {
     return null;
   }
   if (s.kind === 'monthly') {
-    const [hh, mm] = hm(s.times?.[0] ?? '09:00');
+    const time = parseTime(s.times?.[0] ?? '09:00');
+    if (!time) return null;
+    const [hh, mm] = time;
     const base = new Date(from);
     for (let i = 0; i < 14; i++) {
       const y = base.getFullYear();
@@ -188,7 +206,9 @@ export function nextRun(job: Job, running: boolean, now = Date.now()): number | 
 }
 
 export const clock = (t: string): string => {
-  const [hh, mm] = hm(t);
+  const time = parseTime(t);
+  if (!time) return 'Invalid time';
+  const [hh, mm] = time;
   return new Date(2000, 0, 1, hh, mm).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
 };
 
@@ -196,6 +216,8 @@ const ordinal = (n: number) => `${n}${n % 10 === 1 && n !== 11 ? 'st' : n % 10 =
 
 export function describe(s: Schedule): string {
   if (s.kind === 'manual') return 'Instantly';
+  const issue = scheduleIssue(s);
+  if (issue) return issue;
   const times = (s.times?.length ? s.times : ['07:00']).map(clock).join(', ');
   if (s.kind === 'once') return s.at ? `Once, ${new Date(s.at).toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : 'Once (pick a time)';
   if (s.kind === 'interval') return `Every ${s.every ?? 1} ${(s.unit ?? 'minutes').replace(/s$/, (s.every ?? 1) === 1 ? '' : 's')}${s.maxRuns ? ` · ${s.maxRuns} times` : ''}`;
